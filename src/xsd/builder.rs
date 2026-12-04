@@ -20,14 +20,15 @@ use crate::error::{XmlError, XmlResult};
 
 use super::composition::{process_schema_composition, CompositionState};
 use super::facet_resolution::{
-    resolve_inline_simple_types_in_attributes, resolve_inline_simple_types_in_content_model,
-    resolve_inline_simple_types_in_type_ref, resolve_named_simple_types, TypeKey,
+    collect_simple_type_meta, resolve_inline_simple_types_in_attributes,
+    resolve_inline_simple_types_in_content_model, resolve_inline_simple_types_in_type_ref,
+    resolve_named_simple_types,
 };
 use super::parser::{
     parse_attribute_group_def, parse_complex_type, parse_element_decl, parse_model_group_def,
     parse_simple_type, resolve_type_name,
 };
-use super::types::{AttributeDecl, BuiltInType, SimpleTypeDef, TypeDef, TypeRef, XsdValidator};
+use super::types::{AttributeDecl, BuiltInType, TypeDef, TypeRef, XsdValidator};
 use super::{is_xs_element, XS_NAMESPACE};
 
 impl XsdValidator {
@@ -277,11 +278,7 @@ impl XsdValidator {
                                 for gc in schema_doc.children(child) {
                                     if let Some(NodeKind::Element(ge)) = schema_doc.node_kind(gc) {
                                         if is_xs_element(ge) && ge.name.local_name == "simpleType" {
-                                            let td = parse_simple_type(
-                                                schema_doc,
-                                                gc,
-                                                &validator.target_namespace,
-                                            )?;
+                                            let td = parse_simple_type(schema_doc, gc)?;
                                             inline_type = Some(TypeRef::Inline(Box::new(td)));
                                         }
                                     }
@@ -416,8 +413,7 @@ impl XsdValidator {
                         }
                     }
                     "simpleType" => {
-                        let type_def =
-                            parse_simple_type(schema_doc, child, &validator.target_namespace)?;
+                        let type_def = parse_simple_type(schema_doc, child)?;
                         if let TypeDef::Simple(ref st) = type_def {
                             if let Some(name) = &st.name {
                                 let key = (validator.target_namespace.clone(), name.clone());
@@ -448,11 +444,7 @@ impl XsdValidator {
                                             if is_xs_element(ge)
                                                 && ge.name.local_name == "simpleType"
                                             {
-                                                let td = parse_simple_type(
-                                                    schema_doc,
-                                                    gc,
-                                                    &validator.target_namespace,
-                                                )?;
+                                                let td = parse_simple_type(schema_doc, gc)?;
                                                 inline_type = Some(TypeRef::Inline(Box::new(td)));
                                             }
                                         }
@@ -535,46 +527,39 @@ impl XsdValidator {
         if state.depth == 0 {
             resolve_named_simple_types(&mut validator.types)?;
 
-            let named_simple_types: HashMap<TypeKey, SimpleTypeDef> = validator
-                .types
-                .iter()
-                .filter_map(|(k, td)| match td {
-                    TypeDef::Simple(st) => Some((k.clone(), st.clone())),
-                    TypeDef::Complex(_) => None,
-                })
-                .collect();
+            let named_simple_meta = collect_simple_type_meta(&validator.types);
 
             for elem_decl in validator.elements.values_mut() {
                 resolve_inline_simple_types_in_type_ref(
                     &mut elem_decl.type_ref,
-                    &named_simple_types,
+                    &named_simple_meta,
                 )?;
             }
 
             for attr_decl in validator.global_attributes.values_mut() {
                 resolve_inline_simple_types_in_type_ref(
                     &mut attr_decl.type_ref,
-                    &named_simple_types,
+                    &named_simple_meta,
                 )?;
             }
 
             for ag in validator.attribute_groups.values_mut() {
-                resolve_inline_simple_types_in_attributes(&mut ag.attributes, &named_simple_types)?;
+                resolve_inline_simple_types_in_attributes(&mut ag.attributes, &named_simple_meta)?;
             }
 
             for mg in validator.model_groups.values_mut() {
-                resolve_inline_simple_types_in_content_model(&mut mg.content, &named_simple_types)?;
+                resolve_inline_simple_types_in_content_model(&mut mg.content, &named_simple_meta)?;
             }
 
             for td in validator.types.values_mut() {
                 if let TypeDef::Complex(ct) = td {
                     resolve_inline_simple_types_in_attributes(
                         &mut ct.attributes,
-                        &named_simple_types,
+                        &named_simple_meta,
                     )?;
                     resolve_inline_simple_types_in_content_model(
                         &mut ct.content,
-                        &named_simple_types,
+                        &named_simple_meta,
                     )?;
                 }
             }

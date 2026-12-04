@@ -125,8 +125,7 @@ pub(super) fn parse_element_decl(
                         block_default_rst,
                     )?));
                 } else if child_elem.name.local_name == "simpleType" {
-                    inline_type =
-                        TypeRef::Inline(Box::new(parse_simple_type(doc, child, schema_target_ns)?));
+                    inline_type = TypeRef::Inline(Box::new(parse_simple_type(doc, child)?));
                 }
             }
         }
@@ -280,6 +279,8 @@ pub(super) fn resolve_type_name(
     type_name: &str,
     target_ns: &Option<String>,
 ) -> XmlResult<TypeRef> {
+    // Strip surrounding XML whitespace per QName whitespace-collapse semantics.
+    let type_name = type_name.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
     // Check for xs: prefix
     let (prefix, local) = if let Some(colon) = type_name.find(':') {
         (&type_name[..colon], &type_name[colon + 1..])
@@ -1224,11 +1225,7 @@ fn parse_attribute_decl(
         for child in doc.children(node) {
             if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
                 if is_xs_element(child_elem) && child_elem.name.local_name == "simpleType" {
-                    found_inline = Some(TypeRef::Inline(Box::new(parse_simple_type(
-                        doc,
-                        child,
-                        schema_target_ns,
-                    )?)));
+                    found_inline = Some(TypeRef::Inline(Box::new(parse_simple_type(doc, child)?)));
                     break;
                 }
             }
@@ -1255,19 +1252,35 @@ fn parse_attribute_decl(
 /// Resolve a QName attribute (`base` or `itemType`) on an XSD simple-type
 /// derivation element to an expanded `(namespace_uri, local_name)` pair.
 ///
-/// Prefixed QNames must resolve against in-scope namespace declarations;
-/// undeclared prefixes fail closed with a validation error.
+/// Strips surrounding XML whitespace (`#x20`, `#x9`, `#xD`, `#xA`) per QName
+/// whitespace-collapse semantics. Prefixed QNames must resolve against
+/// in-scope namespace declarations; undeclared prefixes fail closed with a
+/// validation error. Unprefixed QNames resolve to the in-scope default
+/// namespace, or `None` (no namespace) when no default namespace is bound
+/// (chameleon includes requalify `None` references during composition).
 fn resolve_simple_type_qname(
     doc: &Document,
     node: NodeId,
     qname: &str,
-    schema_target_ns: &Option<String>,
     attr_name: &str,
 ) -> XmlResult<(Option<String>, String)> {
+    let trimmed = qname.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    if trimmed.is_empty() {
+        return Err(XmlError::validation(format!(
+            "Empty {} QName '{}'",
+            attr_name, qname
+        )));
+    }
     let resolver = build_resolver_for_node(doc, node);
-    if let Some(colon) = qname.find(':') {
-        let prefix = &qname[..colon];
-        let local = &qname[colon + 1..];
+    if let Some(colon) = trimmed.find(':') {
+        let prefix = &trimmed[..colon];
+        let local = &trimmed[colon + 1..];
+        if prefix.is_empty() || local.is_empty() || local.contains(':') {
+            return Err(XmlError::validation(format!(
+                "Invalid {} QName '{}'",
+                attr_name, qname
+            )));
+        }
         let ns_uri = resolver.resolve(prefix).ok_or_else(|| {
             XmlError::validation(format!(
                 "Undeclared namespace prefix '{}' in {} QName '{}'",
@@ -1278,9 +1291,9 @@ fn resolve_simple_type_qname(
     } else {
         let ns_uri = resolver
             .resolve_default()
-            .map(|s| s.to_string())
-            .or_else(|| schema_target_ns.clone());
-        Ok((ns_uri, qname.to_string()))
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        Ok((ns_uri, trimmed.to_string()))
     }
 }
 
@@ -1293,11 +1306,7 @@ fn resolve_simple_type_qname(
 /// - All facets: length, minLength, maxLength, pattern, enumeration, min/maxInclusive,
 ///   min/maxExclusive, totalDigits, fractionDigits, whiteSpace
 /// - Derived list types: NMTOKENS, IDREFS, ENTITIES
-pub(super) fn parse_simple_type(
-    doc: &Document,
-    node: NodeId,
-    schema_target_ns: &Option<String>,
-) -> XmlResult<TypeDef> {
+pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeDef> {
     let elem = doc
         .element(node)
         .ok_or_else(|| XmlError::validation("Expected element node for simpleType"))?;
@@ -1321,13 +1330,8 @@ pub(super) fn parse_simple_type(
                 // This is a list type
                 is_list = true;
                 if let Some(item_type_name) = child_elem.get_attribute("itemType") {
-                    let (item_ns, local) = resolve_simple_type_qname(
-                        doc,
-                        child,
-                        item_type_name,
-                        schema_target_ns,
-                        "itemType",
-                    )?;
+                    let (item_ns, local) =
+                        resolve_simple_type_qname(doc, child, item_type_name, "itemType")?;
                     if item_ns.as_deref() == Some(XS_NAMESPACE) {
                         if let Some(bt) = parse_builtin_type(&local) {
                             item_type = Some(bt);
@@ -1349,7 +1353,7 @@ pub(super) fn parse_simple_type(
                                 && inner_elem.name.local_name == "simpleType"
                             {
                                 if let TypeDef::Simple(inner_st) =
-                                    parse_simple_type(doc, inner_child, schema_target_ns)?
+                                    parse_simple_type(doc, inner_child)?
                                 {
                                     if let Some(bref) = inner_st.base_type_ref {
                                         item_type = None;
@@ -1368,7 +1372,7 @@ pub(super) fn parse_simple_type(
             } else if child_elem.name.local_name == "restriction" {
                 if let Some(base_name) = child_elem.get_attribute("base") {
                     let (base_ns, local) =
-                        resolve_simple_type_qname(doc, child, base_name, schema_target_ns, "base")?;
+                        resolve_simple_type_qname(doc, child, base_name, "base")?;
                     if base_ns.as_deref() == Some(XS_NAMESPACE) {
                         if let Some(bt) = parse_builtin_type(&local) {
                             if matches!(local.as_str(), "NMTOKENS" | "IDREFS" | "ENTITIES") {
@@ -1396,7 +1400,7 @@ pub(super) fn parse_simple_type(
                                 && inner_elem.name.local_name == "simpleType"
                             {
                                 if let TypeDef::Simple(inner_st) =
-                                    parse_simple_type(doc, inner_child, schema_target_ns)?
+                                    parse_simple_type(doc, inner_child)?
                                 {
                                     base = inner_st.base;
                                     is_list = inner_st.is_list;
