@@ -396,10 +396,10 @@ pub(crate) struct SimpleTypeDef {
     pub(super) item_type: Option<BuiltInType>,
     /// For list types, facets inherited from the item type (when item type is a user-defined simple type).
     pub(super) item_facets: Vec<Facet>,
-    /// Non-builtin base type local name, for resolving list inheritance.
-    pub(super) _base_type_local: Option<String>,
-    /// Non-builtin item type local name, for resolving in post-processing.
-    pub(super) _item_type_local: Option<String>,
+    /// Non-builtin base type expanded QName `(namespace, local_name)`, resolved during build.
+    pub(super) base_type_ref: Option<(Option<String>, String)>,
+    /// Non-builtin item type expanded QName `(namespace, local_name)`, resolved during build.
+    pub(super) item_type_ref: Option<(Option<String>, String)>,
 }
 
 /// Built-in XSD datatypes.

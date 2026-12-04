@@ -125,7 +125,8 @@ pub(super) fn parse_element_decl(
                         block_default_rst,
                     )?));
                 } else if child_elem.name.local_name == "simpleType" {
-                    inline_type = TypeRef::Inline(Box::new(parse_simple_type(doc, child)?));
+                    inline_type =
+                        TypeRef::Inline(Box::new(parse_simple_type(doc, child, schema_target_ns)?));
                 }
             }
         }
@@ -1223,7 +1224,11 @@ fn parse_attribute_decl(
         for child in doc.children(node) {
             if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
                 if is_xs_element(child_elem) && child_elem.name.local_name == "simpleType" {
-                    found_inline = Some(TypeRef::Inline(Box::new(parse_simple_type(doc, child)?)));
+                    found_inline = Some(TypeRef::Inline(Box::new(parse_simple_type(
+                        doc,
+                        child,
+                        schema_target_ns,
+                    )?)));
                     break;
                 }
             }
@@ -1247,16 +1252,52 @@ fn parse_attribute_decl(
     })
 }
 
+/// Resolve a QName attribute (`base` or `itemType`) on an XSD simple-type
+/// derivation element to an expanded `(namespace_uri, local_name)` pair.
+///
+/// Prefixed QNames must resolve against in-scope namespace declarations;
+/// undeclared prefixes fail closed with a validation error.
+fn resolve_simple_type_qname(
+    doc: &Document,
+    node: NodeId,
+    qname: &str,
+    schema_target_ns: &Option<String>,
+    attr_name: &str,
+) -> XmlResult<(Option<String>, String)> {
+    let resolver = build_resolver_for_node(doc, node);
+    if let Some(colon) = qname.find(':') {
+        let prefix = &qname[..colon];
+        let local = &qname[colon + 1..];
+        let ns_uri = resolver.resolve(prefix).ok_or_else(|| {
+            XmlError::validation(format!(
+                "Undeclared namespace prefix '{}' in {} QName '{}'",
+                prefix, attr_name, qname
+            ))
+        })?;
+        Ok((Some(ns_uri.to_string()), local.to_string()))
+    } else {
+        let ns_uri = resolver
+            .resolve_default()
+            .map(|s| s.to_string())
+            .or_else(|| schema_target_ns.clone());
+        Ok((ns_uri, qname.to_string()))
+    }
+}
+
 /// Parse an `<xs:simpleType>` declaration into a `TypeDef::Simple`.
 ///
 /// Handles:
-/// - `<xs:list itemType="...">` — sets `is_list` and `item_type`
+/// - `<xs:list itemType="...">` or inline `<xs:list><xs:simpleType>`
 /// - `<xs:restriction base="...">` — resolves built-in or user-defined base types
 /// - Inline `<xs:simpleType>` base within restriction (no `base` attribute)
 /// - All facets: length, minLength, maxLength, pattern, enumeration, min/maxInclusive,
 ///   min/maxExclusive, totalDigits, fractionDigits, whiteSpace
 /// - Derived list types: NMTOKENS, IDREFS, ENTITIES
-pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeDef> {
+pub(super) fn parse_simple_type(
+    doc: &Document,
+    node: NodeId,
+    schema_target_ns: &Option<String>,
+) -> XmlResult<TypeDef> {
     let elem = doc
         .element(node)
         .ok_or_else(|| XmlError::validation("Expected element node for simpleType"))?;
@@ -1266,9 +1307,10 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
     let mut facets = Vec::new();
     let mut is_list = false;
     let mut item_type = None;
-    let mut item_type_local: Option<String> = None;
-    // Store the non-builtin base type local name for later resolution
-    let mut base_type_local: Option<String> = None;
+    let mut item_facets = Vec::new();
+    let mut item_type_ref: Option<(Option<String>, String)> = None;
+    // Store non-builtin base type expanded QName for post-build resolution.
+    let mut base_type_ref: Option<(Option<String>, String)> = None;
 
     for child in doc.children(node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
@@ -1279,59 +1321,72 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                 // This is a list type
                 is_list = true;
                 if let Some(item_type_name) = child_elem.get_attribute("itemType") {
-                    let (prefix, local) = if let Some(colon) = item_type_name.find(':') {
-                        (&item_type_name[..colon], &item_type_name[colon + 1..])
+                    let (item_ns, local) = resolve_simple_type_qname(
+                        doc,
+                        child,
+                        item_type_name,
+                        schema_target_ns,
+                        "itemType",
+                    )?;
+                    if item_ns.as_deref() == Some(XS_NAMESPACE) {
+                        if let Some(bt) = parse_builtin_type(&local) {
+                            item_type = Some(bt);
+                        } else {
+                            item_type = None;
+                            item_type_ref = Some((item_ns, local));
+                        }
                     } else {
-                        ("", item_type_name)
-                    };
-                    let resolver = build_resolver_for_node(doc, child);
-                    let item_is_xs = if prefix.is_empty() {
-                        resolver.resolve_default().map(|s| s.as_ref()) == Some(XS_NAMESPACE)
-                    } else {
-                        resolver.resolve(prefix).map(|s| s.as_ref()) == Some(XS_NAMESPACE)
-                    };
-                    item_type = if item_is_xs {
-                        parse_builtin_type(local)
-                    } else {
-                        None
-                    };
-                    if item_type.is_none() {
-                        // User-defined item type — store name for later resolution
-                        item_type = Some(BuiltInType::String);
-                        item_type_local = Some(local.to_string());
+                        // User-defined item type — preserve expanded QName and
+                        // do not install a String fallback.
+                        item_type = None;
+                        item_type_ref = Some((item_ns, local));
+                    }
+                } else {
+                    // Check for inline <simpleType> child as list item type
+                    for inner_child in doc.children(child) {
+                        if let Some(NodeKind::Element(inner_elem)) = doc.node_kind(inner_child) {
+                            if is_xs_element(inner_elem)
+                                && inner_elem.name.local_name == "simpleType"
+                            {
+                                if let TypeDef::Simple(inner_st) =
+                                    parse_simple_type(doc, inner_child, schema_target_ns)?
+                                {
+                                    if let Some(bref) = inner_st.base_type_ref {
+                                        item_type = None;
+                                        item_type_ref = Some(bref);
+                                        item_facets = inner_st.facets;
+                                    } else {
+                                        item_type = Some(inner_st.base);
+                                        item_facets = inner_st.facets;
+                                    }
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
             } else if child_elem.name.local_name == "restriction" {
                 if let Some(base_name) = child_elem.get_attribute("base") {
-                    let (prefix, local) = if let Some(colon) = base_name.find(':') {
-                        (&base_name[..colon], &base_name[colon + 1..])
-                    } else {
-                        ("", base_name)
-                    };
-                    let resolver = build_resolver_for_node(doc, child);
-                    let base_is_xs = if prefix.is_empty() {
-                        resolver.resolve_default().map(|s| s.as_ref()) == Some(XS_NAMESPACE)
-                    } else {
-                        resolver.resolve(prefix).map(|s| s.as_ref()) == Some(XS_NAMESPACE)
-                    };
-                    if base_is_xs {
-                        // Explicitly in XSD namespace: built-in type
-                        if matches!(local, "NMTOKENS" | "IDREFS" | "ENTITIES") {
-                            is_list = true;
-                            item_type = match local {
-                                "NMTOKENS" => Some(BuiltInType::NMTOKEN),
-                                "IDREFS" => Some(BuiltInType::IDREF),
-                                "ENTITIES" => Some(BuiltInType::ENTITY),
-                                _ => None,
-                            };
+                    let (base_ns, local) =
+                        resolve_simple_type_qname(doc, child, base_name, schema_target_ns, "base")?;
+                    if base_ns.as_deref() == Some(XS_NAMESPACE) {
+                        if let Some(bt) = parse_builtin_type(&local) {
+                            if matches!(local.as_str(), "NMTOKENS" | "IDREFS" | "ENTITIES") {
+                                is_list = true;
+                                item_type = match local.as_str() {
+                                    "NMTOKENS" => Some(BuiltInType::NMTOKEN),
+                                    "IDREFS" => Some(BuiltInType::IDREF),
+                                    "ENTITIES" => Some(BuiltInType::ENTITY),
+                                    _ => None,
+                                };
+                            }
+                            base = bt;
+                        } else {
+                            base_type_ref = Some((base_ns, local));
                         }
-                        base = parse_builtin_type(local).unwrap_or(BuiltInType::String);
-                    } else if prefix.is_empty() {
-                        // Unprefixed without XS default namespace: user-defined type
-                        base_type_local = Some(local.to_string());
                     } else {
-                        // Non-builtin base type — store for later resolution
-                        base_type_local = Some(local.to_string());
+                        // User-defined base type — preserve expanded QName for resolution.
+                        base_type_ref = Some((base_ns, local));
                     }
                 } else {
                     // No base attribute — check for inline <simpleType> child as base type
@@ -1340,13 +1395,16 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                             if is_xs_element(inner_elem)
                                 && inner_elem.name.local_name == "simpleType"
                             {
-                                if let Ok(TypeDef::Simple(inner_st)) =
-                                    parse_simple_type(doc, inner_child)
+                                if let TypeDef::Simple(inner_st) =
+                                    parse_simple_type(doc, inner_child, schema_target_ns)?
                                 {
                                     base = inner_st.base;
                                     is_list = inner_st.is_list;
                                     item_type = inner_st.item_type;
-                                    item_type_local = inner_st._item_type_local.clone();
+                                    item_facets = inner_st.item_facets;
+                                    base_type_ref = inner_st.base_type_ref;
+                                    item_type_ref = inner_st.item_type_ref;
+                                    facets.extend(inner_st.facets);
                                 }
                                 break;
                             }
@@ -1428,8 +1486,8 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
         facets,
         is_list,
         item_type,
-        item_facets: Vec::new(),
-        _base_type_local: base_type_local,
-        _item_type_local: item_type_local,
+        item_facets,
+        base_type_ref,
+        item_type_ref,
     }))
 }

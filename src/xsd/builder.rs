@@ -12,7 +12,7 @@
 //!   4. List-type resolution passes (base-type propagation, item-type facets,
 //!      inline list-type facets in elements and content-model particles)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::dom::{Document, NodeKind};
@@ -20,13 +20,14 @@ use crate::error::{XmlError, XmlResult};
 
 use super::composition::{process_schema_composition, CompositionState};
 use super::facet_resolution::{
-    resolve_content_model_list_item_facets, resolve_inline_list_item_facets, ListBasesMap,
+    resolve_inline_simple_types_in_attributes, resolve_inline_simple_types_in_content_model,
+    resolve_inline_simple_types_in_type_ref, resolve_named_simple_types, TypeKey,
 };
 use super::parser::{
     parse_attribute_group_def, parse_complex_type, parse_element_decl, parse_model_group_def,
     parse_simple_type, resolve_type_name,
 };
-use super::types::{AttributeDecl, BuiltInType, Facet, TypeDef, TypeRef, XsdValidator};
+use super::types::{AttributeDecl, BuiltInType, SimpleTypeDef, TypeDef, TypeRef, XsdValidator};
 use super::{is_xs_element, XS_NAMESPACE};
 
 impl XsdValidator {
@@ -276,9 +277,12 @@ impl XsdValidator {
                                 for gc in schema_doc.children(child) {
                                     if let Some(NodeKind::Element(ge)) = schema_doc.node_kind(gc) {
                                         if is_xs_element(ge) && ge.name.local_name == "simpleType" {
-                                            if let Ok(td) = parse_simple_type(schema_doc, gc) {
-                                                inline_type = Some(TypeRef::Inline(Box::new(td)));
-                                            }
+                                            let td = parse_simple_type(
+                                                schema_doc,
+                                                gc,
+                                                &validator.target_namespace,
+                                            )?;
+                                            inline_type = Some(TypeRef::Inline(Box::new(td)));
                                         }
                                     }
                                 }
@@ -412,7 +416,8 @@ impl XsdValidator {
                         }
                     }
                     "simpleType" => {
-                        let type_def = parse_simple_type(schema_doc, child)?;
+                        let type_def =
+                            parse_simple_type(schema_doc, child, &validator.target_namespace)?;
                         if let TypeDef::Simple(ref st) = type_def {
                             if let Some(name) = &st.name {
                                 let key = (validator.target_namespace.clone(), name.clone());
@@ -443,10 +448,12 @@ impl XsdValidator {
                                             if is_xs_element(ge)
                                                 && ge.name.local_name == "simpleType"
                                             {
-                                                if let Ok(td) = parse_simple_type(schema_doc, gc) {
-                                                    inline_type =
-                                                        Some(TypeRef::Inline(Box::new(td)));
-                                                }
+                                                let td = parse_simple_type(
+                                                    schema_doc,
+                                                    gc,
+                                                    &validator.target_namespace,
+                                                )?;
+                                                inline_type = Some(TypeRef::Inline(Box::new(td)));
                                             }
                                         }
                                     }
@@ -517,171 +524,59 @@ impl XsdValidator {
         }
         debug_log!("substitution_groups: {:?}", validator.substitution_groups);
 
-        // Resolution pass: propagate list type info from base types to derived types.
-        // Types that restrict a list type inherit is_list and item_type.
-        let type_keys: Vec<_> = validator.types.keys().cloned().collect();
-        for key in &type_keys {
-            let base_local = {
-                if let Some(TypeDef::Simple(st)) = validator.types.get(key) {
-                    st._base_type_local.clone()
-                } else {
-                    None
-                }
-            };
-            if let Some(base_name) = base_local {
-                // Look up the base type in the same namespace
-                let base_key = (key.0.clone(), base_name);
-                let (is_list, item_type) = {
-                    if let Some(TypeDef::Simple(base_st)) = validator.types.get(&base_key) {
-                        (base_st.is_list, base_st.item_type.clone())
-                    } else {
-                        (false, None)
-                    }
-                };
-                if is_list {
-                    if let Some(TypeDef::Simple(st)) = validator.types.get_mut(key) {
-                        st.is_list = true;
-                        if st.item_type.is_none() {
-                            st.item_type = item_type;
-                        }
-                    }
-                }
-            }
-        }
+        // Simple-type resolution (run once on the fully composed top-level
+        // schema so partial included/redefined modules can reference parent
+        // or sibling types and chameleon fixups run first):
+        //   1. Resolve all named simpleType `base_type_ref` and `item_type_ref`
+        //      chains across namespaces, inheriting base types, facets, and
+        //      list metadata, and rejecting cycles or unresolved references.
+        //   2. Resolve all inline simpleTypes in global elements, global
+        //      attributes, attribute groups, model groups, and complex types.
+        if state.depth == 0 {
+            resolve_named_simple_types(&mut validator.types)?;
 
-        // Resolution pass 2: resolve item type facets for list types whose item type
-        // is a user-defined simple type (not a built-in).
-        let type_keys2: Vec<_> = validator.types.keys().cloned().collect();
-        for key in &type_keys2 {
-            let item_local = {
-                if let Some(TypeDef::Simple(st)) = validator.types.get(key) {
-                    st._item_type_local.clone()
-                } else {
-                    None
-                }
-            };
-            if let Some(item_name) = item_local {
-                // Look up the item type in the same namespace
-                let item_key = (key.0.clone(), item_name);
-                let resolved = {
-                    if let Some(TypeDef::Simple(item_st)) = validator.types.get(&item_key) {
-                        Some((item_st.base.clone(), item_st.facets.clone()))
-                    } else {
-                        None
-                    }
-                };
-                if let Some((item_base, item_facets)) = resolved {
-                    if let Some(TypeDef::Simple(st)) = validator.types.get_mut(key) {
-                        st.item_type = Some(item_base);
-                        st.item_facets = item_facets;
-                    }
-                }
-            }
-        }
-
-        // Resolution pass 2b: derived list types (a `<restriction base="SomeList">`)
-        // inherit the item type and item-level facets of the list they restrict.
-        // Pass 1 propagates `is_list`/`item_type` but runs before pass 2 resolves
-        // the base's item facets, so item-level constraints (e.g. a pattern on a
-        // user-defined item type) would otherwise be silently dropped on a derived
-        // list type — accepting items the base would reject. Walk each restriction
-        // chain to the underlying `<list>` declaration (whose item meta pass 2 has
-        // fully resolved) and copy it down.
-        let derived_meta = type_keys2
-            .iter()
-            .filter_map(|key| {
-                // Only derived list types: a list reached via restriction, not
-                // a direct `<list>` declaration (which pass 2 already handles).
-                let is_derived_list = matches!(
-                    validator.types.get(key),
-                    Some(TypeDef::Simple(st))
-                        if st.is_list
-                            && st._base_type_local.is_some()
-                            && st._item_type_local.is_none()
-                );
-                if !is_derived_list {
-                    return None;
-                }
-                // Follow the base chain to the root list; its resolved item
-                // meta is the deepest list reached.
-                let mut cur = key.clone();
-                let mut seen = HashSet::new();
-                let mut meta = None;
-                while seen.insert(cur.clone()) {
-                    match validator.types.get(&cur) {
-                        Some(TypeDef::Simple(st)) if st.is_list => {
-                            meta = Some((st.item_type.clone(), st.item_facets.clone()));
-                            match &st._base_type_local {
-                                Some(base_local) => cur = (cur.0.clone(), base_local.clone()),
-                                None => break,
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-                meta.map(|(it, ifac)| (key.clone(), it, ifac))
-            })
-            .collect::<Vec<_>>();
-        for (key, item_type, item_facets) in derived_meta {
-            if let Some(TypeDef::Simple(st)) = validator.types.get_mut(&key) {
-                if item_type.is_some() {
-                    st.item_type = item_type;
-                }
-                st.item_facets = item_facets;
-            }
-        }
-
-        // Resolution pass 3: resolve item type facets for inline list types embedded in
-        // element declarations (both global elements and particles inside complex types).
-        // Collect resolved item types from the types map first.
-        let resolved_items: HashMap<(Option<String>, String), (BuiltInType, Vec<Facet>)> =
-            validator
+            let named_simple_types: HashMap<TypeKey, SimpleTypeDef> = validator
                 .types
                 .iter()
-                .filter_map(|(k, td)| {
-                    if let TypeDef::Simple(st) = td {
-                        Some((k.clone(), (st.base.clone(), st.facets.clone())))
-                    } else {
-                        None
-                    }
+                .filter_map(|(k, td)| match td {
+                    TypeDef::Simple(st) => Some((k.clone(), st.clone())),
+                    TypeDef::Complex(_) => None,
                 })
                 .collect();
 
-        // Named simple types that are list types, so an inline type restricting
-        // one can inherit `is_list`/`item_type`/`item_facets` (issue #12). Built
-        // after the named-type list-resolution passes above, so the entries
-        // already carry resolved item types.
-        let list_bases: ListBasesMap = validator
-            .types
-            .iter()
-            .filter_map(|(k, td)| match td {
-                TypeDef::Simple(st) if st.is_list => {
-                    Some((k.clone(), (st.item_type.clone(), st.item_facets.clone())))
+            for elem_decl in validator.elements.values_mut() {
+                resolve_inline_simple_types_in_type_ref(
+                    &mut elem_decl.type_ref,
+                    &named_simple_types,
+                )?;
+            }
+
+            for attr_decl in validator.global_attributes.values_mut() {
+                resolve_inline_simple_types_in_type_ref(
+                    &mut attr_decl.type_ref,
+                    &named_simple_types,
+                )?;
+            }
+
+            for ag in validator.attribute_groups.values_mut() {
+                resolve_inline_simple_types_in_attributes(&mut ag.attributes, &named_simple_types)?;
+            }
+
+            for mg in validator.model_groups.values_mut() {
+                resolve_inline_simple_types_in_content_model(&mut mg.content, &named_simple_types)?;
+            }
+
+            for td in validator.types.values_mut() {
+                if let TypeDef::Complex(ct) = td {
+                    resolve_inline_simple_types_in_attributes(
+                        &mut ct.attributes,
+                        &named_simple_types,
+                    )?;
+                    resolve_inline_simple_types_in_content_model(
+                        &mut ct.content,
+                        &named_simple_types,
+                    )?;
                 }
-                _ => None,
-            })
-            .collect();
-
-        // Resolve inline list types in global element declarations
-        for elem_decl in validator.elements.values_mut() {
-            resolve_inline_list_item_facets(
-                &mut elem_decl.type_ref,
-                &resolved_items,
-                &list_bases,
-                &validator.target_namespace,
-            );
-        }
-
-        // Resolve inline list types in complex type content models
-        let type_keys3: Vec<_> = validator.types.keys().cloned().collect();
-        for key in type_keys3 {
-            if let Some(TypeDef::Complex(ct)) = validator.types.get_mut(&key) {
-                resolve_content_model_list_item_facets(
-                    &mut ct.content,
-                    &resolved_items,
-                    &list_bases,
-                    &validator.target_namespace,
-                );
             }
         }
 

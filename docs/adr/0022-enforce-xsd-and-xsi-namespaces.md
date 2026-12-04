@@ -71,12 +71,18 @@ expanded namespace URIs, not by lexical prefix names:
   through the same entry point, composed schema documents get the same check
   automatically.
 - **Schema element & QName resolution (`src/xsd/builder.rs`,
-  `src/xsd/composition.rs`, `src/xsd/parser.rs`):** replace all
-  `xs`/`xsd` prefix fallbacks with `is_xs_element`, gate inline `simpleType`,
-  `list`, `restriction`, facet elements, and ancestor `schema` lookups with
-  `is_xs_element`, and resolve prefixed type QNames in `resolve_type_name`,
-  `list/@itemType`, and `restriction/@base` via `build_resolver_for_node`
-  against `XS_NAMESPACE`.
+  `src/xsd/composition.rs`, `src/xsd/parser.rs`, `src/xsd/facet_resolution.rs`,
+  `src/xsd/types.rs`):** replace all `xs`/`xsd` prefix fallbacks with
+  `is_xs_element`, gate inline `simpleType`, `list`, `restriction`, facet
+  elements, and ancestor `schema` lookups with `is_xs_element`, and resolve
+  prefixed type QNames in `resolve_type_name`, `list/@itemType`, and
+  `restriction/@base` via `build_resolver_for_node` against `XS_NAMESPACE`.
+  Preserve expanded `(namespace_uri, local_name)` QNames on `SimpleTypeDef`
+  (`base_type_ref`, `item_type_ref`) across named and inline simple types,
+  inherit resolved base types, facets, and list metadata through derivation
+  chains (including cross-namespace imports and chameleon includes), and fail
+  closed on unbound prefixes, unresolved references, or cycles instead of
+  retaining a `String` fallback.
 - **Instance `xsi:*` handling (`src/xsd/validation.rs`):** remove the
   `prefix == Some("xsi")` fallbacks in `resolve_xsi_type`, `xsi:nil` handling,
   and attribute/wildcard filtering so only attributes in
@@ -101,5 +107,7 @@ expanded namespace URIs, not by lexical prefix names:
 - Regression coverage in `tests/xsd_conformance.rs`:
   `xsd_schema_root_must_be_xs_schema`,
   `xsd_ignores_non_xs_children_with_xs_or_xsd_prefix`,
-  `xsi_attributes_require_xsi_namespace`, and
-  `xsd_include_and_import_reject_invalid_schema_root`.
+  `xsi_attributes_require_xsi_namespace`,
+  `xsd_include_and_import_reject_invalid_schema_root`,
+  `xsd_simple_type_base_and_list_item_preserve_qnames_and_inherit_facets`, and
+  `xsd_simple_type_rejects_unbound_unresolved_and_cyclic_references`.

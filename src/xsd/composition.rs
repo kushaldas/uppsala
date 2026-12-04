@@ -482,8 +482,11 @@ fn merge_external_declarations(validator: &mut XsdValidator, ext: &XsdValidator,
         let mut new_attr = attr.clone();
         // Chameleon: global attributes take on the including schema's target
         // namespace, matching their re-keyed lookup entry.
-        if chameleon && new_attr.namespace.is_none() {
-            new_attr.namespace = target_ns.clone();
+        if chameleon {
+            if new_attr.namespace.is_none() {
+                new_attr.namespace = target_ns.clone();
+            }
+            chameleon_fixup_type_ref(&mut new_attr.type_ref, &target_ns);
         }
         validator
             .global_attributes
@@ -550,8 +553,17 @@ fn chameleon_fixup_type_def(td: &mut TypeDef, target_ns: &Option<String>) {
             chameleon_fixup_attribute_decls(&mut ct.attributes, target_ns);
             chameleon_fixup_content_model(&mut ct.content, target_ns);
         }
-        TypeDef::Simple(_) => {
-            // Simple types don't reference namespaced components that need fixing
+        TypeDef::Simple(ref mut st) => {
+            if let Some((ref mut ns, _)) = st.base_type_ref {
+                if ns.is_none() {
+                    *ns = target_ns.clone();
+                }
+            }
+            if let Some((ref mut ns, _)) = st.item_type_ref {
+                if ns.is_none() {
+                    *ns = target_ns.clone();
+                }
+            }
         }
     }
 }
@@ -567,6 +579,7 @@ fn chameleon_fixup_attribute_decls(attributes: &mut [AttributeDecl], target_ns: 
         if (attr.is_ref || attr.qualified) && attr.namespace.is_none() {
             attr.namespace = target_ns.clone();
         }
+        chameleon_fixup_type_ref(&mut attr.type_ref, target_ns);
     }
 }
 
@@ -625,10 +638,23 @@ fn process_redefine_children(
 
             match child_elem.name.local_name.as_ref() {
                 "simpleType" => {
-                    let type_def = parse_simple_type(doc, child)?;
-                    if let TypeDef::Simple(ref st) = type_def {
-                        if let Some(name) = &st.name {
+                    let mut type_def = parse_simple_type(doc, child, &target_ns)?;
+                    if let TypeDef::Simple(ref mut st) = type_def {
+                        if let Some(name) = st.name.clone() {
                             let key = (target_ns.clone(), name.clone());
+                            // Self-referencing simpleType redefine: save the original
+                            // definition under a unique key and point the redefined
+                            // type's `base_type_ref` at it.
+                            if let Some(ref base) = st.base_type_ref {
+                                if base.1 == name && base.0 == target_ns {
+                                    let old_key =
+                                        (target_ns.clone(), format!("__redefine_base_{}", name));
+                                    if let Some(old_td) = validator.types.get(&key).cloned() {
+                                        validator.types.insert(old_key.clone(), old_td);
+                                    }
+                                    st.base_type_ref = Some(old_key);
+                                }
+                            }
                             validator.types.insert(key, type_def);
                         }
                     }

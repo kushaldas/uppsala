@@ -1353,3 +1353,195 @@ fn xsd_include_and_import_reject_invalid_schema_root() {
         );
     }
 }
+
+#[test]
+fn xsd_simple_type_base_and_list_item_preserve_qnames_and_inherit_facets() {
+    // 1. No-target-namespace schema defining `integer` as a restriction of
+    //    `s:integer` (with `s` bound to XSD), then restricting `base="integer"`
+    //    in both named and inline simpleTypes (PR #79 review comment 2).
+    let no_tns_schema = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:simpleType name="integer">
+               <s:restriction base="s:integer">
+                 <s:minInclusive value="10"/>
+               </s:restriction>
+             </s:simpleType>
+             <s:simpleType name="DerivedInt">
+               <s:restriction base="integer">
+                 <s:maxInclusive value="20"/>
+               </s:restriction>
+             </s:simpleType>
+             <s:element name="named" type="DerivedInt"/>
+             <s:element name="inline">
+               <s:simpleType>
+                 <s:restriction base="integer">
+                   <s:maxInclusive value="20"/>
+                 </s:restriction>
+               </s:simpleType>
+             </s:element>
+           </s:schema>"#,
+    )
+    .unwrap();
+    let v = uppsala::XsdValidator::from_schema(&no_tns_schema).unwrap();
+    for tag in ["named", "inline"] {
+        assert!(v
+            .validate(&parse(&format!("<{tag}>15</{tag}>")).unwrap())
+            .is_empty());
+        assert!(!v
+            .validate(&parse(&format!("<{tag}>abc</{tag}>")).unwrap())
+            .is_empty());
+        assert!(!v
+            .validate(&parse(&format!("<{tag}>5</{tag}>")).unwrap())
+            .is_empty());
+        assert!(!v
+            .validate(&parse(&format!("<{tag}>25</{tag}>")).unwrap())
+            .is_empty());
+    }
+
+    // 2. Imported namespace bound to `xs` defining an integer-derived `integer`
+    //    type, while the main schema defines a same-named string-derived `integer`
+    //    type in its own targetNamespace. Both `list/@itemType="xs:integer"` and
+    //    `restriction/@base="xs:integer"` (named and inline, element and attribute)
+    //    must resolve to the imported `{urn:num}integer` rather than falling back
+    //    to String or selecting `{urn:main}integer` (PR #79 review comments 1 & 2).
+    let dir = import_test_dir("simple_type_qnames");
+    let imported_path = dir.join("num.xsd");
+    std::fs::write(
+        &imported_path,
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:num">
+             <s:simpleType name="integer">
+               <s:restriction base="s:integer">
+                 <s:minInclusive value="10"/>
+               </s:restriction>
+             </s:simpleType>
+           </s:schema>"#,
+    )
+    .unwrap();
+
+    let main_path = dir.join("main.xsd");
+    let main_xml = r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema"
+                                xmlns:xs="urn:num"
+                                xmlns:tns="urn:main"
+                                targetNamespace="urn:main"
+                                elementFormDefault="qualified">
+             <s:import namespace="urn:num" schemaLocation="num.xsd"/>
+             <s:simpleType name="integer">
+               <s:restriction base="s:string"/>
+             </s:simpleType>
+             <s:simpleType name="NamedList">
+               <s:list itemType="xs:integer"/>
+             </s:simpleType>
+             <s:simpleType name="NamedDerived">
+               <s:restriction base="xs:integer">
+                 <s:maxInclusive value="20"/>
+               </s:restriction>
+             </s:simpleType>
+             <s:element name="namedList" type="tns:NamedList"/>
+             <s:element name="inlineList">
+               <s:simpleType>
+                 <s:list itemType="xs:integer"/>
+               </s:simpleType>
+             </s:element>
+             <s:element name="namedDerived" type="tns:NamedDerived"/>
+             <s:element name="inlineDerived">
+               <s:simpleType>
+                 <s:restriction base="xs:integer">
+                   <s:maxInclusive value="20"/>
+                 </s:restriction>
+               </s:simpleType>
+             </s:element>
+             <s:element name="withAttr">
+               <s:complexType>
+                 <s:attribute name="nums">
+                   <s:simpleType>
+                     <s:list itemType="xs:integer"/>
+                   </s:simpleType>
+                 </s:attribute>
+               </s:complexType>
+             </s:element>
+           </s:schema>"#;
+    std::fs::write(&main_path, main_xml).unwrap();
+    let main_doc = parse(main_xml).unwrap();
+    let v_imp =
+        uppsala::XsdValidator::from_schema_with_base_path(&main_doc, Some(&main_path)).unwrap();
+
+    for tag in ["namedList", "inlineList"] {
+        assert!(v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">10 20</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">10 abc</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">5 20</{tag}>"#)).unwrap())
+            .is_empty());
+    }
+    for tag in ["namedDerived", "inlineDerived"] {
+        assert!(v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">15</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">abc</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">5</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">25</{tag}>"#)).unwrap())
+            .is_empty());
+    }
+    assert!(v_imp
+        .validate(&parse(r#"<withAttr xmlns="urn:main" nums="10 25"/>"#).unwrap())
+        .is_empty());
+    assert!(!v_imp
+        .validate(&parse(r#"<withAttr xmlns="urn:main" nums="10 nope"/>"#).unwrap())
+        .is_empty());
+    assert!(!v_imp
+        .validate(&parse(r#"<withAttr xmlns="urn:main" nums="5 25"/>"#).unwrap())
+        .is_empty());
+}
+
+#[test]
+fn xsd_simple_type_rejects_unbound_unresolved_and_cyclic_references() {
+    for bad_schema in [
+        // Unbound prefix in list itemType (named & inline)
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:simpleType name="L"><s:list itemType="unbound:Int"/></s:simpleType>
+           </s:schema>"#,
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:element name="e"><s:simpleType><s:list itemType="unbound:Int"/></s:simpleType></s:element>
+           </s:schema>"#,
+        // Unresolved itemType (bound foreign prefix and XSD prefix)
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema" xmlns:f="urn:missing">
+             <s:simpleType name="L"><s:list itemType="f:Int"/></s:simpleType>
+           </s:schema>"#,
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:element name="e"><s:simpleType><s:list itemType="s:NotABuiltin"/></s:simpleType></s:element>
+           </s:schema>"#,
+        // Unbound prefix in restriction base (named & inline)
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:simpleType name="R"><s:restriction base="unbound:Int"/></s:simpleType>
+           </s:schema>"#,
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:element name="e"><s:simpleType><s:restriction base="unbound:Int"/></s:simpleType></s:element>
+           </s:schema>"#,
+        // Unresolved restriction base (named & inline)
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema" xmlns:f="urn:missing">
+             <s:simpleType name="R"><s:restriction base="f:Int"/></s:simpleType>
+           </s:schema>"#,
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:element name="e"><s:simpleType><s:restriction base="NoSuchLocalType"/></s:simpleType></s:element>
+           </s:schema>"#,
+        // Circular simpleType restriction
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:simpleType name="A"><s:restriction base="B"/></s:simpleType>
+             <s:simpleType name="B"><s:restriction base="A"/></s:simpleType>
+           </s:schema>"#,
+    ] {
+        let doc = parse(bad_schema).unwrap();
+        assert!(
+            uppsala::XsdValidator::from_schema(&doc).is_err(),
+            "expected error for invalid simpleType reference: {bad_schema}"
+        );
+    }
+}
