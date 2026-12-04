@@ -113,18 +113,9 @@ impl XPathValue {
 }
 
 /// Get the string-value of a node per XPath 1.0 rules.
+#[inline]
 pub(crate) fn string_value_of_node(doc: &Document<'_>, id: NodeId) -> String {
-    match doc.node_kind(id) {
-        Some(NodeKind::Document) | Some(NodeKind::Element(_)) => doc.text_content_deep(id),
-        Some(NodeKind::Text(t)) => t.to_string(),
-        Some(NodeKind::CData(t)) => t.to_string(),
-        Some(NodeKind::Comment(c)) => c.to_string(),
-        Some(NodeKind::ProcessingInstruction(pi)) => {
-            pi.data.as_ref().map(|d| d.to_string()).unwrap_or_default()
-        }
-        Some(NodeKind::Attribute(_, v)) => v.to_string(),
-        None => String::new(),
-    }
+    doc.node_string_value(id)
 }
 
 /// Resolves XPath variable references (`$name`) to values.
@@ -565,26 +556,24 @@ impl PatternDispatch {
         if self.any_node {
             return true;
         }
-        match doc.node_kind(node) {
-            Some(NodeKind::Element(e)) => {
+        match doc.node_kind_tag(node) {
+            Some(crate::compact::KIND_ELEMENT) => {
                 self.any_element
-                    || self
-                        .elem_names
-                        .iter()
-                        .any(|n| n.as_str() == e.name.local_name.as_ref())
+                    || doc
+                        .elem_or_attr_name_ns(node)
+                        .is_some_and(|(loc, _)| self.elem_names.iter().any(|n| n.as_str() == loc))
             }
-            Some(NodeKind::Attribute(q, _)) => {
+            Some(crate::compact::KIND_ATTRIBUTE) => {
                 self.any_attribute
-                    || self
-                        .attr_names
-                        .iter()
-                        .any(|n| n.as_str() == q.local_name.as_ref())
+                    || doc
+                        .elem_or_attr_name_ns(node)
+                        .is_some_and(|(loc, _)| self.attr_names.iter().any(|n| n.as_str() == loc))
             }
-            Some(NodeKind::Text(_)) | Some(NodeKind::CData(_)) => self.text,
-            Some(NodeKind::Comment(_)) => self.comment,
-            Some(NodeKind::ProcessingInstruction(_)) => self.pi,
-            Some(NodeKind::Document) => self.document,
-            None => false,
+            Some(crate::compact::KIND_TEXT) | Some(crate::compact::KIND_CDATA) => self.text,
+            Some(crate::compact::KIND_COMMENT) => self.comment,
+            Some(crate::compact::KIND_PI) => self.pi,
+            Some(crate::compact::KIND_DOCUMENT) => self.document,
+            _ => false,
         }
     }
 }
@@ -756,7 +745,7 @@ fn matches_steps(
     // when the node-test passed *and* predicates remain (which may be positional
     // and so need the full set for `position()`/`last()`).
     if matches!(last.axis, Axis::Child | Axis::Attribute) {
-        let is_attr = matches!(ctx.doc.node_kind(node), Some(NodeKind::Attribute(_, _)));
+        let is_attr = ctx.doc.node_kind_tag(node) == Some(crate::compact::KIND_ATTRIBUTE);
         let on_axis = match last.axis {
             Axis::Attribute => is_attr,
             _ => !is_attr, // Axis::Child
@@ -811,7 +800,7 @@ fn matches_steps(
         // Outermost step matched. For an absolute pattern, the node it was
         // selected from must be the document root.
         return Ok(if absolute {
-            matches!(ctx.doc.node_kind(parent), Some(NodeKind::Document))
+            ctx.doc.node_kind_tag(parent) == Some(crate::compact::KIND_DOCUMENT)
         } else {
             true
         });
@@ -2555,35 +2544,27 @@ impl<'t> ResolvedTest<'t> {
     /// arena (never produced by the axes) fails rather than panicking.
     #[inline]
     fn matches(&self, node: NodeId, doc: &Document<'_>) -> bool {
-        if matches!(self, ResolvedTest::AnyNode) {
-            return true;
-        }
-        let kind = match doc.node_kind(node) {
-            Some(k) => k,
-            None => return false,
-        };
-        // Elements and attributes share the name tests; every other kind has
-        // no name and fails them.
-        let qname = match kind {
-            NodeKind::Element(e) => Some(&e.name),
-            NodeKind::Attribute(qn, _) => Some(qn),
-            _ => None,
-        };
         match self {
             ResolvedTest::AnyNode => true,
-            ResolvedTest::Wildcard => qname.is_some(),
-            ResolvedTest::Name(name) => {
-                qname.is_some_and(|q| q.namespace_uri.is_none() && *q.local_name == **name)
-            }
-            ResolvedTest::QName { ns, local } => qname.is_some_and(|q| {
-                *q.local_name == **local && q.namespace_uri.as_deref() == Some(*ns)
-            }),
-            ResolvedTest::NsWildcard(ns) => {
-                qname.is_some_and(|q| q.namespace_uri.as_deref() == Some(*ns))
-            }
-            ResolvedTest::Text => matches!(kind, NodeKind::Text(_) | NodeKind::CData(_)),
-            ResolvedTest::Comment => matches!(kind, NodeKind::Comment(_)),
-            ResolvedTest::Pi => matches!(kind, NodeKind::ProcessingInstruction(_)),
+            ResolvedTest::Wildcard => matches!(
+                doc.node_kind_tag(node),
+                Some(crate::compact::KIND_ELEMENT | crate::compact::KIND_ATTRIBUTE)
+            ),
+            ResolvedTest::Name(name) => doc
+                .elem_or_attr_name_ns(node)
+                .is_some_and(|(loc, ns)| ns.is_none() && loc == *name),
+            ResolvedTest::QName { ns, local } => doc
+                .elem_or_attr_name_ns(node)
+                .is_some_and(|(loc, uri)| loc == *local && uri == Some(*ns)),
+            ResolvedTest::NsWildcard(ns) => doc
+                .elem_or_attr_name_ns(node)
+                .is_some_and(|(_, uri)| uri == Some(*ns)),
+            ResolvedTest::Text => matches!(
+                doc.node_kind_tag(node),
+                Some(crate::compact::KIND_TEXT | crate::compact::KIND_CDATA)
+            ),
+            ResolvedTest::Comment => doc.node_kind_tag(node) == Some(crate::compact::KIND_COMMENT),
+            ResolvedTest::Pi => doc.node_kind_tag(node) == Some(crate::compact::KIND_PI),
             ResolvedTest::Never => false,
         }
     }
@@ -3035,7 +3016,7 @@ fn local_order_key(
     node: NodeId,
     order: &mut SiblingOrderIndex,
 ) -> (u8, usize) {
-    if matches!(doc.node_kind(node), Some(NodeKind::Attribute(_, _))) {
+    if doc.node_kind_tag(node) == Some(crate::compact::KIND_ATTRIBUTE) {
         (0, order.attr_pos(doc, parent, node).unwrap_or(usize::MAX))
     } else {
         (1, order.child_pos(doc, parent, node).unwrap_or(usize::MAX))
@@ -3090,7 +3071,7 @@ fn document_order_key(
             return (1, Vec::new(), node.index());
         };
 
-        if matches!(doc.node_kind(current), Some(NodeKind::Attribute(_, _))) {
+        if doc.node_kind_tag(current) == Some(crate::compact::KIND_ATTRIBUTE) {
             let Some(index) = order.attr_pos(doc, parent, current) else {
                 return (1, Vec::new(), node.index());
             };

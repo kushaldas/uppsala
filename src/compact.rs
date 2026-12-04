@@ -1,0 +1,4001 @@
+//! Compact flat-arena DOM storage for parsed XML documents.
+//!
+//! Parsed documents are stored in contiguous, mostly `Copy` arrays plus a
+//! single bump-allocated `String` for entity-expanded text/attributes:
+//!
+//! - `nodes`: 40-byte [`CompactNode`] entries (vs. 160-byte `NodeData`)
+//! - `attrs`: 16-byte [`CompactAttr`] entries (vs. 96-byte `Attribute`, and zero
+//!   per-element `Vec` heap allocations)
+//! - `ns_decls`: 12-byte [`CompactNsDecl`] entries + sparse `ns_decl_ranges`
+//! - `namespaces`: deduplicated/interned namespace URI table indexed by 12-bit `u16`
+//! - `owned_strings`: single bump buffer for all entity/CR-normalized strings
+//!
+//! All read-only DOM queries, tree navigation, text/attribute accessors,
+//! XPath preparation, and serialization operate directly on this compact layout.
+//! Legacy [`Document::node_kind`] / [`Document::element`] references materialize
+//! individual nodes on demand into `view_cache`, and any tree/node mutation
+//! transparently promotes the storage to mutable `Vec<NodeData>`.
+
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
+use crate::dom::{
+    Attribute, Document, Element, NodeData, NodeId, NodeKind, OptNodeId, ProcessingInstruction,
+    QName, XmlDeclaration,
+};
+use crate::error::XmlError;
+use crate::namespace::{XMLNS_NAMESPACE, XML_NAMESPACE};
+use crate::parser::{
+    is_xml_char, parse_cdata, parse_comment, parse_doctype, parse_name, parse_pi,
+    parse_quoted_value_with_entities, parse_reference_into, parse_xml_declaration, scan_name_fast,
+    Cursor, EntityCache, EntityMap,
+};
+
+pub(crate) const KIND_DOCUMENT: u8 = 0;
+pub(crate) const KIND_ELEMENT: u8 = 1;
+pub(crate) const KIND_TEXT: u8 = 2;
+pub(crate) const KIND_CDATA: u8 = 3;
+pub(crate) const KIND_COMMENT: u8 = 4;
+pub(crate) const KIND_PI: u8 = 5;
+pub(crate) const KIND_ATTRIBUTE: u8 = 6;
+
+pub(crate) const FLAG_OWNED_STR: u8 = 1;
+pub(crate) const FLAG_PI_HAS_DATA: u8 = 2;
+pub(crate) const FLAG_HAS_NS_DECLS: u8 = 4;
+
+pub(crate) const VAL_OWNED_BIT: u32 = 1u32 << 31;
+/// 12-bit sentinel for "no namespace" (up to 4,095 distinct namespace URIs).
+pub(crate) const NS_NONE: u16 = 0x0FFF;
+pub(crate) const COLON_NONE: u16 = u16::MAX;
+pub(crate) const IDX_NONE: u32 = u32::MAX;
+
+const ATTR_NAME_LEN_MAX: usize = 0x0FFF;
+const ATTR_COLON_NONE: u8 = 0xFF;
+const ELEM_ATTR_START_MAX: usize = (1 << 22) - 1;
+const ELEM_ATTR_LEN_MAX: usize = (1 << 10) - 1;
+
+/// 40-byte `Copy` node record stored in `CompactTree::nodes`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompactNode {
+    pub kind: u8,
+    pub flags: u8,
+    pub ns_id: u16,
+    pub parent: u32,
+    pub first_child: u32,
+    pub last_child: u32,
+    pub next_sibling: u32,
+    pub prev_sibling: u32,
+    pub byte_pos: u32,
+    pub byte_end_pos: u32,
+    /// - `Element`: low 22 bits = `attr_start`, high 10 bits = `attr_len`.
+    /// - `Text`/`CData`/`Comment` (when `FLAG_OWNED_STR`): start offset in `owned_strings`.
+    /// - `PI` (when `FLAG_PI_HAS_DATA`): index into `CompactTree::pi_data`.
+    /// - `Attribute`: index into `CompactTree::attrs`.
+    pub aux1: u32,
+    /// - `Element`: low 16 bits = raw name length, high 16 bits = colon offset (`COLON_NONE` if none).
+    /// - `Text`/`CData`/`Comment` (when `FLAG_OWNED_STR`): byte length in `owned_strings`.
+    /// - `PI`: target byte length (`target_start == byte_pos + 2`).
+    pub aux2: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<CompactNode>() == 40);
+
+impl CompactNode {
+    #[inline(always)]
+    pub(crate) fn pack_elem_attrs(start: usize, len: usize) -> u32 {
+        (start as u32) | ((len as u32) << 22)
+    }
+
+    #[inline(always)]
+    pub(crate) fn elem_attr_start(self) -> usize {
+        (self.aux1 & 0x003F_FFFF) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn elem_attr_len(self) -> usize {
+        (self.aux1 >> 22) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn pack_elem_name(name_len: u16, colon_off: u16) -> u32 {
+        (name_len as u32) | ((colon_off as u32) << 16)
+    }
+
+    #[inline(always)]
+    pub(crate) fn elem_name_start(self) -> usize {
+        self.byte_pos as usize + 1
+    }
+
+    #[inline(always)]
+    pub(crate) fn elem_name_len(self) -> usize {
+        (self.aux2 & 0xFFFF) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn elem_colon_off(self) -> u16 {
+        (self.aux2 >> 16) as u16
+    }
+
+    #[inline(always)]
+    pub(crate) fn parent_opt(self) -> Option<NodeId> {
+        if self.parent == IDX_NONE {
+            None
+        } else {
+            Some(NodeId(self.parent as usize))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn first_child_opt(self) -> Option<NodeId> {
+        if self.first_child == IDX_NONE {
+            None
+        } else {
+            Some(NodeId(self.first_child as usize))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn last_child_opt(self) -> Option<NodeId> {
+        if self.last_child == IDX_NONE {
+            None
+        } else {
+            Some(NodeId(self.last_child as usize))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn next_sibling_opt(self) -> Option<NodeId> {
+        if self.next_sibling == IDX_NONE {
+            None
+        } else {
+            Some(NodeId(self.next_sibling as usize))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn prev_sibling_opt(self) -> Option<NodeId> {
+        if self.prev_sibling == IDX_NONE {
+            None
+        } else {
+            Some(NodeId(self.prev_sibling as usize))
+        }
+    }
+}
+
+/// 16-byte `Copy` attribute record stored in `CompactTree::attrs`.
+///
+/// Power-of-two size gives `shl 4` indexing and clean 2x `u64` writes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompactAttr {
+    pub name_start: u32,
+    pub val_start: u32,
+    /// Low 31 bits = byte length; top bit (`VAL_OWNED_BIT`) = stored in `owned_strings`.
+    pub val_len: u32,
+    /// Bits `0..12`: `name_len` (0..4095)
+    /// Bits `12..20`: `colon_off` (`0..254`, `ATTR_COLON_NONE = 255`)
+    /// Bits `20..32`: `ns_id` (`0..4094`, `NS_NONE = 4095`)
+    pub meta: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<CompactAttr>() == 16);
+
+impl CompactAttr {
+    #[inline(always)]
+    pub(crate) fn new(
+        name_start: u32,
+        name_len: usize,
+        colon_off: u8,
+        val_start: u32,
+        val_len: u32,
+        ns_id: u16,
+    ) -> Self {
+        CompactAttr {
+            name_start,
+            val_start,
+            val_len,
+            meta: (name_len as u32) | ((colon_off as u32) << 12) | ((ns_id as u32) << 20),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn name_len(self) -> usize {
+        (self.meta & 0x0FFF) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn colon_off(self) -> u8 {
+        ((self.meta >> 12) & 0xFF) as u8
+    }
+
+    #[inline(always)]
+    pub(crate) fn ns_id(self) -> u16 {
+        (self.meta >> 20) as u16
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_ns_id(&mut self, ns_id: u16) {
+        self.meta = (self.meta & 0x000F_FFFF) | ((ns_id as u32) << 20);
+    }
+
+    #[inline(always)]
+    pub(crate) fn raw_name(self, input: &str) -> &str {
+        let s = self.name_start as usize;
+        &input[s..s + self.name_len()]
+    }
+
+    #[inline(always)]
+    pub(crate) fn local_name(self, input: &str) -> &str {
+        let raw = self.raw_name(input);
+        let c = self.colon_off();
+        if c == ATTR_COLON_NONE {
+            raw
+        } else {
+            &raw[c as usize + 1..]
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn prefix(self, input: &str) -> Option<&str> {
+        let c = self.colon_off();
+        if c == ATTR_COLON_NONE {
+            None
+        } else {
+            Some(&self.raw_name(input)[..c as usize])
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn value_str<'s>(self, input: &'s str, owned: &'s str) -> &'s str {
+        let start = self.val_start as usize;
+        let len = (self.val_len & !VAL_OWNED_BIT) as usize;
+        if (self.val_len & VAL_OWNED_BIT) == 0 {
+            &input[start..start + len]
+        } else {
+            &owned[start..start + len]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn value_cow<'a>(self, input: &'a str, owned: &str) -> Cow<'a, str> {
+        let start = self.val_start as usize;
+        let len = (self.val_len & !VAL_OWNED_BIT) as usize;
+        if (self.val_len & VAL_OWNED_BIT) == 0 {
+            Cow::Borrowed(&input[start..start + len])
+        } else {
+            Cow::Owned(owned[start..start + len].to_string())
+        }
+    }
+}
+
+/// 12-byte `Copy` namespace declaration record stored in `CompactTree::ns_decls`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompactNsDecl {
+    pub prefix_start: u32,
+    pub prefix_len: u32,
+    /// Index into `CompactTree::namespaces`, or `NS_NONE` for an empty URI (`xmlns=""`).
+    pub ns_id: u16,
+    pub _pad: u16,
+}
+
+impl CompactNsDecl {
+    #[inline(always)]
+    pub(crate) fn prefix(self, input: &str) -> &str {
+        if self.prefix_len == 0 {
+            ""
+        } else {
+            let s = self.prefix_start as usize;
+            &input[s..s + self.prefix_len as usize]
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn prefix_bytes(self, bytes: &[u8]) -> &[u8] {
+        if self.prefix_len == 0 {
+            b""
+        } else {
+            let s = self.prefix_start as usize;
+            &bytes[s..s + self.prefix_len as usize]
+        }
+    }
+}
+
+/// Sparse side-table entry mapping an element `node_id` to its slice of `ns_decls`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NsDeclRange {
+    pub node_id: u32,
+    pub start: u32,
+    pub len: u32,
+}
+
+/// Flat-arena DOM representation created by the fast parser.
+#[derive(Debug)]
+pub(crate) struct CompactTree<'a> {
+    pub nodes: Vec<CompactNode>,
+    pub attrs: Vec<CompactAttr>,
+    pub ns_decls: Vec<CompactNsDecl>,
+    pub ns_decl_ranges: Vec<NsDeclRange>,
+    pub pi_data: Vec<(u32, u32)>,
+    pub namespaces: Vec<Cow<'a, str>>,
+    pub owned_strings: String,
+    /// On-demand per-node `NodeKind<'a>` view cache for `Document::node_kind`
+    /// and `Document::element`. Never allocated unless those methods are called.
+    ///
+    /// Stored with lifetime erased to `'static` so `CompactTree<'a>` (and thus
+    /// `Document<'a>`) remains covariant in `'a` despite `OnceLock`'s internal
+    /// `UnsafeCell`. Borrowed slices stored here point into the document's own
+    /// `input: &'a str`, are never exposed as `'static`, and are only returned
+    /// re-narrowed to `&NodeKind<'a>`.
+    pub view_cache: OnceLock<Box<[OnceLock<NodeKind<'static>>]>>,
+}
+
+impl<'a> Clone for CompactTree<'a> {
+    fn clone(&self) -> Self {
+        CompactTree {
+            nodes: self.nodes.clone(),
+            attrs: self.attrs.clone(),
+            ns_decls: self.ns_decls.clone(),
+            ns_decl_ranges: self.ns_decl_ranges.clone(),
+            pi_data: self.pi_data.clone(),
+            namespaces: self.namespaces.clone(),
+            owned_strings: self.owned_strings.clone(),
+            view_cache: OnceLock::new(),
+        }
+    }
+}
+
+impl<'a> CompactTree<'a> {
+    pub(crate) fn with_capacity(node_cap: usize, attr_cap: usize) -> Self {
+        let mut nodes = Vec::new();
+        let _ = nodes.try_reserve(node_cap.saturating_add(1));
+        nodes.push(CompactNode {
+            kind: KIND_DOCUMENT,
+            flags: 0,
+            ns_id: NS_NONE,
+            parent: IDX_NONE,
+            first_child: IDX_NONE,
+            last_child: IDX_NONE,
+            next_sibling: IDX_NONE,
+            prev_sibling: IDX_NONE,
+            byte_pos: 0,
+            byte_end_pos: 0,
+            aux1: 0,
+            aux2: 0,
+        });
+        let mut attrs = Vec::new();
+        let _ = attrs.try_reserve(attr_cap);
+        CompactTree {
+            nodes,
+            attrs,
+            ns_decls: Vec::new(),
+            ns_decl_ranges: Vec::new(),
+            pi_data: Vec::new(),
+            namespaces: Vec::new(),
+            owned_strings: String::new(),
+            view_cache: OnceLock::new(),
+        }
+    }
+
+    /// Intern a namespace URI, returning its 12-bit `u16` index, or `None` if
+    /// the table has reached `NS_NONE` (4,095) distinct URIs.
+    #[inline]
+    pub(crate) fn intern_namespace(&mut self, uri: Cow<'a, str>) -> Option<u16> {
+        let ub = uri.as_bytes();
+        for (i, existing) in self.namespaces.iter().enumerate() {
+            let eb = existing.as_bytes();
+            if eb.len() == ub.len() && eq_same_len(eb, ub) {
+                return Some(i as u16);
+            }
+        }
+        let idx = self.namespaces.len();
+        if idx >= NS_NONE as usize {
+            return None;
+        }
+        if self.namespaces.capacity() == 0 {
+            self.namespaces.reserve(8);
+        }
+        self.namespaces.push(uri);
+        Some(idx as u16)
+    }
+
+    #[inline(always)]
+    pub(crate) fn ensure_owned_capacity(&mut self, hint: usize) {
+        if self.owned_strings.capacity() == 0 {
+            self.owned_strings.reserve(hint.clamp(256, 4096));
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn find_namespace_id(&self, uri: &str) -> Option<u16> {
+        let ub = uri.as_bytes();
+        for (i, existing) in self.namespaces.iter().enumerate() {
+            if existing.as_bytes() == ub {
+                return Some(i as u16);
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub(crate) fn ns_uri_cow(&self, ns_id: u16) -> Option<Cow<'a, str>> {
+        if ns_id == NS_NONE {
+            None
+        } else {
+            self.namespaces.get(ns_id as usize).cloned()
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn elem_local_name<'s>(&self, node: CompactNode, input: &'s str) -> &'s str {
+        let start = node.elem_name_start();
+        let raw = &input[start..start + node.elem_name_len()];
+        let colon = node.elem_colon_off();
+        if colon == COLON_NONE {
+            raw
+        } else {
+            &raw[colon as usize + 1..]
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn elem_prefix<'s>(&self, node: CompactNode, input: &'s str) -> Option<&'s str> {
+        let colon = node.elem_colon_off();
+        if colon == COLON_NONE {
+            None
+        } else {
+            let start = node.elem_name_start();
+            Some(&input[start..start + colon as usize])
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn text_str<'s>(&'s self, node: CompactNode, input: &'s str) -> &'s str {
+        if (node.flags & FLAG_OWNED_STR) != 0 {
+            let start = node.aux1 as usize;
+            let len = node.aux2 as usize;
+            &self.owned_strings[start..start + len]
+        } else if node.kind == KIND_TEXT {
+            &input[node.byte_pos as usize..node.byte_end_pos as usize]
+        } else if node.kind == KIND_CDATA {
+            &input[node.byte_pos as usize + 9..node.byte_end_pos as usize - 3]
+        } else {
+            &input[node.byte_pos as usize + 4..node.byte_end_pos as usize - 3]
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn elem_attrs(&self, node: CompactNode) -> &[CompactAttr] {
+        let start = node.elem_attr_start();
+        let len = node.elem_attr_len();
+        &self.attrs[start..start + len]
+    }
+
+    #[inline(always)]
+    pub(crate) fn elem_ns_decls(&self, node_id: u32, node: CompactNode) -> &[CompactNsDecl] {
+        if (node.flags & FLAG_HAS_NS_DECLS) == 0 {
+            return &[];
+        }
+        for r in &self.ns_decl_ranges {
+            if r.node_id == node_id {
+                let s = r.start as usize;
+                return &self.ns_decls[s..s + r.len as usize];
+            }
+        }
+        &[]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_nodes(&mut self, additional: usize) {
+        self.nodes.reserve(additional);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_attrs(&mut self) {
+        self.attrs.reserve(1);
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_attr(&mut self, attr: CompactAttr) {
+        let len = self.attrs.len();
+        if len == self.attrs.capacity() {
+            self.grow_attrs();
+        }
+        // SAFETY: `len < self.attrs.capacity()` after `grow_attrs`.
+        unsafe {
+            self.attrs.as_mut_ptr().add(len).write(attr);
+            self.attrs.set_len(len + 1);
+        }
+    }
+
+    /// Link and append a new `CompactNode` under `parent` in one shot.
+    #[inline(always)]
+    pub(crate) fn push_child(&mut self, parent: u32, mut node: CompactNode) -> u32 {
+        let len = self.nodes.len();
+        if len == self.nodes.capacity() {
+            self.grow_nodes(1);
+        }
+        let id = len as u32;
+        // SAFETY: `parent` is always a valid existing node index (< len),
+        // `prev` (if not IDX_NONE) is < len, and `len < capacity`.
+        unsafe {
+            let base = self.nodes.as_mut_ptr();
+            let p = &mut *base.add(parent as usize);
+            let prev = p.last_child;
+            p.last_child = id;
+            if prev == IDX_NONE {
+                p.first_child = id;
+            } else {
+                (*base.add(prev as usize)).next_sibling = id;
+            }
+            node.parent = parent;
+            node.prev_sibling = prev;
+            base.add(len).write(node);
+            self.nodes.set_len(len + 1);
+        }
+        id
+    }
+
+    /// Link and append an element node AND its first text child in one shot
+    /// (1 capacity check, 2 sequential writes, zero parent-reload for the text child).
+    #[inline(always)]
+    pub(crate) fn push_elem_and_text(
+        &mut self,
+        parent: u32,
+        mut elem: CompactNode,
+        text_start: u32,
+        text_end: u32,
+    ) -> u32 {
+        let len = self.nodes.len();
+        if len + 2 > self.nodes.capacity() {
+            self.grow_nodes(2);
+        }
+        let elem_id = len as u32;
+        let text_id = elem_id + 1;
+        // SAFETY: `parent < len`, `prev < len` if != IDX_NONE, and `len + 2 <= capacity`.
+        unsafe {
+            let base = self.nodes.as_mut_ptr();
+            let p = &mut *base.add(parent as usize);
+            let prev = p.last_child;
+            p.last_child = elem_id;
+            if prev == IDX_NONE {
+                p.first_child = elem_id;
+            } else {
+                (*base.add(prev as usize)).next_sibling = elem_id;
+            }
+            elem.parent = parent;
+            elem.prev_sibling = prev;
+            elem.first_child = text_id;
+            elem.last_child = text_id;
+            base.add(len).write(elem);
+            base.add(len + 1).write(CompactNode {
+                kind: KIND_TEXT,
+                flags: 0,
+                ns_id: NS_NONE,
+                parent: elem_id,
+                first_child: IDX_NONE,
+                last_child: IDX_NONE,
+                next_sibling: IDX_NONE,
+                prev_sibling: IDX_NONE,
+                byte_pos: text_start,
+                byte_end_pos: text_end,
+                aux1: 0,
+                aux2: 0,
+            });
+            self.nodes.set_len(len + 2);
+        }
+        elem_id
+    }
+
+    /// Look up or materialize the `NodeKind<'a>` for a single node index `idx`.
+    #[inline]
+    pub(crate) fn get_node_kind(&self, input: &'a str, idx: usize) -> Option<&NodeKind<'a>> {
+        if idx >= self.nodes.len() {
+            return None;
+        }
+        let cache = self.view_cache.get_or_init(|| {
+            let mut v = Vec::with_capacity(self.nodes.len());
+            v.resize_with(self.nodes.len(), OnceLock::new);
+            v.into_boxed_slice()
+        });
+        let entry: &NodeKind<'static> = cache[idx].get_or_init(|| {
+            let kind: NodeKind<'a> = self.materialize_node_kind(input, idx);
+            // SAFETY: `NodeKind<'a>` and `NodeKind<'static>` have identical
+            // memory layout. Any borrowed slices inside `kind` live for `'a`,
+            // which outlives `self`; `Drop` of `Cow::Borrowed` does not read
+            // the referent, and we only ever hand out `&NodeKind<'a>` below.
+            unsafe { std::mem::transmute::<NodeKind<'a>, NodeKind<'static>>(kind) }
+        });
+        // SAFETY: re-narrow the lifetime back to `'a` before exposing to callers.
+        Some(unsafe { std::mem::transmute::<&NodeKind<'static>, &NodeKind<'a>>(entry) })
+    }
+
+    /// Materialize one `CompactNode` into a full [`NodeKind<'a>`].
+    pub(crate) fn materialize_node_kind(&self, input: &'a str, idx: usize) -> NodeKind<'a> {
+        let node = self.nodes[idx];
+        match node.kind {
+            KIND_DOCUMENT => NodeKind::Document,
+            KIND_ELEMENT => {
+                let name = QName {
+                    namespace_uri: self.ns_uri_cow(node.ns_id),
+                    prefix: self.elem_prefix(node, input).map(Cow::Borrowed),
+                    local_name: Cow::Borrowed(self.elem_local_name(node, input)),
+                };
+                let compact_attrs = self.elem_attrs(node);
+                let mut attributes = Vec::with_capacity(compact_attrs.len());
+                for &a in compact_attrs {
+                    attributes.push(Attribute {
+                        name: QName {
+                            namespace_uri: self.ns_uri_cow(a.ns_id()),
+                            prefix: a.prefix(input).map(Cow::Borrowed),
+                            local_name: Cow::Borrowed(a.local_name(input)),
+                        },
+                        value: a.value_cow(input, &self.owned_strings),
+                    });
+                }
+                let compact_decls = self.elem_ns_decls(idx as u32, node);
+                let mut namespace_declarations = Vec::with_capacity(compact_decls.len());
+                for &d in compact_decls {
+                    let uri = if d.ns_id == NS_NONE {
+                        Cow::Borrowed("")
+                    } else {
+                        self.namespaces[d.ns_id as usize].clone()
+                    };
+                    namespace_declarations.push((Cow::Borrowed(d.prefix(input)), uri));
+                }
+                NodeKind::Element(Element {
+                    name,
+                    attributes,
+                    namespace_declarations,
+                })
+            }
+            KIND_TEXT => NodeKind::Text(self.materialize_text_cow(node, input)),
+            KIND_CDATA => NodeKind::CData(self.materialize_text_cow(node, input)),
+            KIND_COMMENT => NodeKind::Comment(self.materialize_text_cow(node, input)),
+            KIND_PI => {
+                let ts = node.byte_pos as usize + 2;
+                let target = Cow::Borrowed(&input[ts..ts + node.aux2 as usize]);
+                let data = if (node.flags & FLAG_PI_HAS_DATA) != 0 {
+                    let (ds, dl) = self.pi_data[node.aux1 as usize];
+                    Some(Cow::Borrowed(
+                        &input[ds as usize..ds as usize + dl as usize],
+                    ))
+                } else {
+                    None
+                };
+                NodeKind::ProcessingInstruction(ProcessingInstruction { target, data })
+            }
+            KIND_ATTRIBUTE => {
+                let a = self.attrs[node.aux1 as usize];
+                let qname = QName {
+                    namespace_uri: self.ns_uri_cow(a.ns_id()),
+                    prefix: a.prefix(input).map(Cow::Borrowed),
+                    local_name: Cow::Borrowed(a.local_name(input)),
+                };
+                NodeKind::Attribute(qname, a.value_cow(input, &self.owned_strings))
+            }
+            _ => NodeKind::Document,
+        }
+    }
+
+    #[inline]
+    fn materialize_text_cow(&self, node: CompactNode, input: &'a str) -> Cow<'a, str> {
+        if (node.flags & FLAG_OWNED_STR) != 0 {
+            let start = node.aux1 as usize;
+            let len = node.aux2 as usize;
+            Cow::Owned(self.owned_strings[start..start + len].to_string())
+        } else if node.kind == KIND_TEXT {
+            Cow::Borrowed(&input[node.byte_pos as usize..node.byte_end_pos as usize])
+        } else if node.kind == KIND_CDATA {
+            Cow::Borrowed(&input[node.byte_pos as usize + 9..node.byte_end_pos as usize - 3])
+        } else {
+            Cow::Borrowed(&input[node.byte_pos as usize + 4..node.byte_end_pos as usize - 3])
+        }
+    }
+
+    /// Convert the entire compact tree into a mutable `Vec<NodeData<'a>>`
+    /// preserving every `NodeId` 1-for-1.
+    pub(crate) fn into_mutable(self, input: &'a str) -> Vec<NodeData<'a>> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        for i in 0..self.nodes.len() {
+            let cn = self.nodes[i];
+            let kind = self.materialize_node_kind(input, i);
+            let to_opt = |v: u32| {
+                if v == IDX_NONE {
+                    OptNodeId::NONE
+                } else {
+                    OptNodeId::some(NodeId(v as usize))
+                }
+            };
+            out.push(NodeData {
+                kind,
+                parent: to_opt(cn.parent),
+                first_child: to_opt(cn.first_child),
+                last_child: to_opt(cn.last_child),
+                next_sibling: to_opt(cn.next_sibling),
+                prev_sibling: to_opt(cn.prev_sibling),
+                byte_pos: cn.byte_pos as usize,
+                byte_end_pos: cn.byte_end_pos as usize,
+            });
+        }
+        out
+    }
+}
+
+// ─── Fast direct-to-compact-arena parser ────────────────────────
+
+/// Inline fast byte-slice equality for equal-length slices, avoiding libc
+/// `memcmp` PLT calls for the 2-32 byte tag names and prefixes common in SAML.
+#[inline(always)]
+fn eq_same_len(a: &[u8], b: &[u8]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    let len = a.len();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    // SAFETY: both slices have length `len`, so every unaligned read stays
+    // strictly within `0..len`.
+    unsafe {
+        if len <= 32 {
+            if len >= 16 {
+                return (pa as *const u128).read_unaligned()
+                    == (pb as *const u128).read_unaligned()
+                    && (pa.add(len - 16) as *const u128).read_unaligned()
+                        == (pb.add(len - 16) as *const u128).read_unaligned();
+            }
+            if len >= 8 {
+                return (pa as *const u64).read_unaligned() == (pb as *const u64).read_unaligned()
+                    && (pa.add(len - 8) as *const u64).read_unaligned()
+                        == (pb.add(len - 8) as *const u64).read_unaligned();
+            }
+            if len >= 4 {
+                return (pa as *const u32).read_unaligned() == (pb as *const u32).read_unaligned()
+                    && (pa.add(len - 4) as *const u32).read_unaligned()
+                        == (pb.add(len - 4) as *const u32).read_unaligned();
+            }
+            if len >= 2 {
+                return (pa as *const u16).read_unaligned() == (pb as *const u16).read_unaligned()
+                    && *pa.add(len - 1) == *pb.add(len - 1);
+            }
+            return len == 0 || *pa == *pb;
+        }
+    }
+    a == b
+}
+
+/// 16-byte open-element frame stored as two `u64` words to eliminate Intel
+/// store-to-load forwarding stalls.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CompactOpen {
+    /// Low 32 bits = `node_id`, high 32 bits = `parent_id`.
+    id_parent: u64,
+    /// Low 32 bits = `name_start`, bits 32..48 = `name_len`, bit 63 = `pushed_ns`.
+    name_meta: u64,
+}
+
+const OPEN_NS_BIT_64: u64 = 1u64 << 63;
+
+impl CompactOpen {
+    const ZERO: Self = CompactOpen {
+        id_parent: 0,
+        name_meta: 0,
+    };
+
+    #[inline(always)]
+    fn node_id(self) -> u32 {
+        self.id_parent as u32
+    }
+
+    #[inline(always)]
+    fn parent_id(self) -> u32 {
+        (self.id_parent >> 32) as u32
+    }
+
+    #[inline(always)]
+    fn name_start(self) -> usize {
+        (self.name_meta as u32) as usize
+    }
+
+    #[inline(always)]
+    fn name_len(self) -> usize {
+        ((self.name_meta >> 32) & 0xFFFF) as usize
+    }
+
+    #[inline(always)]
+    fn pushed_ns(self) -> bool {
+        (self.name_meta as i64) < 0
+    }
+}
+
+struct InlineStack<T: Copy, const N: usize> {
+    inline: [T; N],
+    len: usize,
+    overflow: Vec<T>,
+}
+
+impl<T: Copy, const N: usize> InlineStack<T, N> {
+    #[inline(always)]
+    fn new(default: T) -> Self {
+        InlineStack {
+            inline: [default; N],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    fn push(&mut self, val: T) {
+        if self.len < N {
+            self.inline[self.len] = val;
+            self.len += 1;
+        } else {
+            self.push_overflow(val);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_overflow(&mut self, val: T) {
+        self.overflow.push(val);
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        if self.len <= N {
+            self.len -= 1;
+            Some(self.inline[self.len])
+        } else {
+            self.pop_overflow()
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_overflow(&mut self) -> Option<T> {
+        self.len -= 1;
+        self.overflow.pop()
+    }
+}
+
+impl InlineStack<CompactOpen, 16> {
+    #[inline(always)]
+    fn push_open(
+        &mut self,
+        node_id: u32,
+        parent_id: u32,
+        name_start: u32,
+        name_len: u16,
+        pushed_ns: bool,
+    ) {
+        let id_parent = (node_id as u64) | ((parent_id as u64) << 32);
+        let name_meta = (name_start as u64)
+            | ((name_len as u64) << 32)
+            | if pushed_ns { OPEN_NS_BIT_64 } else { 0 };
+        let len = self.len;
+        if len < 16 {
+            let slot = &mut self.inline[len];
+            slot.id_parent = id_parent;
+            slot.name_meta = name_meta;
+            self.len = len + 1;
+        } else {
+            self.push_overflow(CompactOpen {
+                id_parent,
+                name_meta,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NsBinding<'a> {
+    prefix: &'a [u8],
+    ns_id: u16,
+}
+
+impl<'a> NsBinding<'a> {
+    const EMPTY: Self = NsBinding {
+        prefix: b"",
+        ns_id: NS_NONE,
+    };
+}
+
+/// Outcome of attempting a compact parse: either a finished `Document`, a real
+/// XML error, or `Overflow` (input/table exceeded compact bounds, signaling the
+/// caller to re-parse with the unbounded mutable DOM builder).
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum CompactOutcome<'a> {
+    Ok(Document<'a>),
+    Err(XmlError),
+    Overflow,
+}
+
+#[derive(Clone, Copy)]
+enum FastErr {
+    Xml,
+    Overflow,
+}
+
+struct CompactParser<'a> {
+    cursor: Cursor<'a>,
+    tree: CompactTree<'a>,
+    xml_declaration: Option<XmlDeclaration<'a>>,
+    doctype: Option<Cow<'a, str>>,
+    ns_aware: bool,
+    max_depth: u32,
+    forbid_dtd: bool,
+    forbid_entities: bool,
+    seen_doctype: bool,
+    entities: EntityMap,
+    entity_cache: EntityCache,
+    entity_budget: usize,
+    /// Current parent node id (`0` = Document root when `open` is empty).
+    cur_parent: u32,
+    /// Open element stack (inline for depth <= 16 -> 0 heap allocs on SAML).
+    open: InlineStack<CompactOpen, 16>,
+    /// Compact namespace bindings stack (inline for <= 16 bindings -> 0 heap allocs!).
+    ns_bindings: InlineStack<NsBinding<'a>, 16>,
+    ns_scope_marks: InlineStack<u32, 16>,
+    default_ns_id: u16,
+    default_ns_stack: InlineStack<u16, 16>,
+    /// 1-entry MRU prefix cache: `(prefix_bytes, ns_id)` (byte slice avoids UTF-8 boundary checks!).
+    cache_prefix: &'a [u8],
+    cache_ns_id: u16,
+    last_error: Option<XmlError>,
+}
+
+impl<'a> CompactParser<'a> {
+    #[cold]
+    #[inline(never)]
+    fn fail<T>(&mut self, err: XmlError) -> Result<T, FastErr> {
+        self.last_error = Some(err);
+        Err(FastErr::Xml)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_parse<T>(&mut self, msg: &str) -> Result<T, FastErr> {
+        let err = XmlError::parse(msg, self.cursor.line(), self.cursor.column());
+        self.last_error = Some(err);
+        Err(FastErr::Xml)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_wf<T>(&mut self, msg: &str) -> Result<T, FastErr> {
+        let err = XmlError::well_formedness(msg, self.cursor.line(), self.cursor.column());
+        self.last_error = Some(err);
+        Err(FastErr::Xml)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_eof<T>(&mut self) -> Result<T, FastErr> {
+        self.last_error = Some(XmlError::UnexpectedEof);
+        Err(FastErr::Xml)
+    }
+
+    #[inline(always)]
+    fn current_parent(&self) -> u32 {
+        self.cur_parent
+    }
+
+    #[inline(always)]
+    fn resolve_prefix(&mut self, pb: &'a [u8], err_pos: usize) -> Result<u16, FastErr> {
+        let cb = self.cache_prefix;
+        if pb.len() == cb.len() && !cb.is_empty() && eq_same_len(pb, cb) {
+            return Ok(self.cache_ns_id);
+        }
+        self.resolve_prefix_miss(pb, err_pos, true)
+    }
+
+    #[inline(always)]
+    fn resolve_attr_prefix(&mut self, pb: &'a [u8], err_pos: usize) -> Result<u16, FastErr> {
+        let cb = self.cache_prefix;
+        if pb.len() == cb.len() && !cb.is_empty() && eq_same_len(pb, cb) {
+            return Ok(self.cache_ns_id);
+        }
+        self.resolve_prefix_miss(pb, err_pos, false)
+    }
+
+    #[inline(never)]
+    fn resolve_prefix_miss(
+        &mut self,
+        pb: &'a [u8],
+        err_pos: usize,
+        update_cache: bool,
+    ) -> Result<u16, FastErr> {
+        let len = self.ns_bindings.len();
+        if len > 16 {
+            for b in self.ns_bindings.overflow.iter().rev() {
+                if b.prefix.len() == pb.len() && eq_same_len(b.prefix, pb) {
+                    if update_cache {
+                        self.cache_prefix = pb;
+                        self.cache_ns_id = b.ns_id;
+                    }
+                    return Ok(b.ns_id);
+                }
+            }
+            for i in (0..16).rev() {
+                let b = self.ns_bindings.inline[i];
+                if b.prefix.len() == pb.len() && eq_same_len(b.prefix, pb) {
+                    if update_cache {
+                        self.cache_prefix = pb;
+                        self.cache_ns_id = b.ns_id;
+                    }
+                    return Ok(b.ns_id);
+                }
+            }
+        } else {
+            for i in (0..len).rev() {
+                let b = self.ns_bindings.inline[i];
+                if b.prefix.len() == pb.len() && eq_same_len(b.prefix, pb) {
+                    if update_cache {
+                        self.cache_prefix = pb;
+                        self.cache_ns_id = b.ns_id;
+                    }
+                    return Ok(b.ns_id);
+                }
+            }
+        }
+        if pb == b"xml" {
+            let id = self
+                .tree
+                .intern_namespace(Cow::Borrowed(XML_NAMESPACE))
+                .ok_or(FastErr::Overflow)?;
+            if update_cache {
+                self.cache_prefix = pb;
+                self.cache_ns_id = id;
+            }
+            return Ok(id);
+        }
+        if pb == b"xmlns" {
+            let id = self
+                .tree
+                .intern_namespace(Cow::Borrowed(XMLNS_NAMESPACE))
+                .ok_or(FastErr::Overflow)?;
+            if update_cache {
+                self.cache_prefix = pb;
+                self.cache_ns_id = id;
+            }
+            return Ok(id);
+        }
+        self.cursor.pos = err_pos;
+        let pfx_str = std::str::from_utf8(pb).unwrap_or("");
+        let err = XmlError::namespace(
+            format!("Undeclared namespace prefix: {}", pfx_str),
+            self.cursor.line(),
+            self.cursor.column(),
+        );
+        self.fail(err)
+    }
+
+    #[inline(always)]
+    fn pop_ns_scope(&mut self) {
+        let Some(mark) = self.ns_scope_marks.pop() else {
+            return;
+        };
+        let mark = mark as usize;
+        let old_len = self.ns_bindings.len();
+        let cb = self.cache_prefix;
+        if !cb.is_empty() {
+            let mut invalidated = false;
+            for i in mark..old_len {
+                let b = if i < 16 {
+                    self.ns_bindings.inline[i]
+                } else {
+                    self.ns_bindings.overflow[i - 16]
+                };
+                if b.prefix.len() == cb.len() && eq_same_len(b.prefix, cb) {
+                    invalidated = true;
+                    break;
+                }
+            }
+            if invalidated {
+                self.cache_prefix = b"";
+                self.cache_ns_id = NS_NONE;
+            }
+        }
+        self.ns_bindings.len = mark;
+        if mark <= 16 {
+            if !self.ns_bindings.overflow.is_empty() {
+                self.ns_bindings.overflow.clear();
+            }
+        } else {
+            self.ns_bindings.overflow.truncate(mark - 16);
+        }
+        self.default_ns_id = self.default_ns_stack.pop().unwrap_or(NS_NONE);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_xmlns_compact(
+        &mut self,
+        attr_name: &'a str,
+        attr_name_start: usize,
+        attr_value: Cow<'a, str>,
+        ns_decl_start: usize,
+    ) -> Result<(), FastErr> {
+        let input = self.cursor.input;
+        if attr_name.len() == 5 {
+            for d in &self.tree.ns_decls[ns_decl_start..] {
+                if d.prefix_len == 0 {
+                    let err = XmlError::well_formedness(
+                        format!("Duplicate attribute: {}", attr_name),
+                        self.cursor.line(),
+                        self.cursor.column(),
+                    );
+                    return self.fail(err);
+                }
+            }
+            if &*attr_value == XML_NAMESPACE || &*attr_value == XMLNS_NAMESPACE {
+                let err = XmlError::namespace(
+                    "Reserved namespace must not be declared as the default namespace",
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            let ns_id = if attr_value.is_empty() {
+                NS_NONE
+            } else {
+                self.tree
+                    .intern_namespace(attr_value)
+                    .ok_or(FastErr::Overflow)?
+            };
+            if self.tree.ns_decls.capacity() == 0 {
+                self.tree.ns_decls.reserve(16);
+            }
+            self.tree.ns_decls.push(CompactNsDecl {
+                prefix_start: 0,
+                prefix_len: 0,
+                ns_id,
+                _pad: 0,
+            });
+            Ok(())
+        } else {
+            let prefix = &attr_name[6..];
+            if prefix == "xmlns" {
+                let err = XmlError::namespace(
+                    "The prefix 'xmlns' must not be declared",
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            if !crate::writer::is_valid_xml_ncname(prefix) {
+                let err = XmlError::namespace(
+                    format!("Invalid namespace declaration name: {}", attr_name),
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            if prefix == "xml" && &*attr_value != XML_NAMESPACE {
+                let err = XmlError::namespace(
+                    "The prefix 'xml' must not be bound to any other namespace",
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            if prefix != "xml" && &*attr_value == XML_NAMESPACE {
+                let err = XmlError::namespace(
+                    "The XML namespace must not be bound to another prefix",
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            if &*attr_value == XMLNS_NAMESPACE {
+                let err = XmlError::namespace(
+                    "The xmlns namespace must not be declared",
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            for d in &self.tree.ns_decls[ns_decl_start..] {
+                if d.prefix(input) == prefix {
+                    let err = XmlError::well_formedness(
+                        format!("Duplicate attribute: {}", attr_name),
+                        self.cursor.line(),
+                        self.cursor.column(),
+                    );
+                    return self.fail(err);
+                }
+            }
+            let ns_id = if attr_value.is_empty() {
+                NS_NONE
+            } else {
+                self.tree
+                    .intern_namespace(attr_value)
+                    .ok_or(FastErr::Overflow)?
+            };
+            if self.tree.ns_decls.capacity() == 0 {
+                self.tree
+                    .ns_decls
+                    .reserve((input.len() / 512).clamp(16, 128));
+            }
+            self.tree.ns_decls.push(CompactNsDecl {
+                prefix_start: (attr_name_start + 6) as u32,
+                prefix_len: prefix.len() as u32,
+                ns_id,
+                _pad: 0,
+            });
+            Ok(())
+        }
+    }
+
+    /// Cold path for resolving prefixed attributes and checking duplicates when
+    /// at least one attribute on the element has a namespace prefix.
+    #[cold]
+    #[inline(never)]
+    fn resolve_and_dedup_prefixed_attrs(
+        &mut self,
+        attr_start: usize,
+        attr_end: usize,
+        byte_end: usize,
+        pushed_ns: bool,
+    ) -> Result<(), FastErr> {
+        let input = self.cursor.input;
+        let bytes = input.as_bytes();
+        for i in attr_start..attr_end {
+            let mut a = self.tree.attrs[i];
+            let a_colon = a.colon_off();
+            let a_ns_id = if self.ns_aware && a_colon != ATTR_COLON_NONE {
+                let ns = a.name_start as usize;
+                let pfx = &bytes[ns..ns + a_colon as usize];
+                match self.resolve_attr_prefix(pfx, byte_end) {
+                    Ok(id) => {
+                        a.set_ns_id(id);
+                        self.tree.attrs[i] = a;
+                        id
+                    }
+                    Err(e) => {
+                        if pushed_ns {
+                            self.pop_ns_scope();
+                        }
+                        return Err(e);
+                    }
+                }
+            } else {
+                NS_NONE
+            };
+
+            let (a_loc_start, a_loc_len) = if self.ns_aware && a_colon != ATTR_COLON_NONE {
+                (
+                    a.name_start as usize + a_colon as usize + 1,
+                    a.name_len() - a_colon as usize - 1,
+                )
+            } else {
+                (a.name_start as usize, a.name_len())
+            };
+
+            for j in attr_start..i {
+                let ex = self.tree.attrs[j];
+                if ex.ns_id() == a_ns_id {
+                    let ex_colon = ex.colon_off();
+                    let (ex_loc_start, ex_loc_len) = if self.ns_aware && ex_colon != ATTR_COLON_NONE
+                    {
+                        (
+                            ex.name_start as usize + ex_colon as usize + 1,
+                            ex.name_len() - ex_colon as usize - 1,
+                        )
+                    } else {
+                        (ex.name_start as usize, ex.name_len())
+                    };
+                    if ex_loc_len == a_loc_len
+                        && eq_same_len(
+                            &bytes[ex_loc_start..ex_loc_start + ex_loc_len],
+                            &bytes[a_loc_start..a_loc_start + a_loc_len],
+                        )
+                    {
+                        if pushed_ns {
+                            self.pop_ns_scope();
+                        }
+                        self.cursor.pos = byte_end;
+                        let err_qname = QName {
+                            namespace_uri: self.tree.ns_uri_cow(a_ns_id),
+                            prefix: if self.ns_aware && a_colon != ATTR_COLON_NONE {
+                                Some(Cow::Borrowed(
+                                    &input[a.name_start as usize
+                                        ..a.name_start as usize + a_colon as usize],
+                                ))
+                            } else {
+                                None
+                            },
+                            local_name: Cow::Borrowed(&input[a_loc_start..a_loc_start + a_loc_len]),
+                        };
+                        let err = XmlError::well_formedness(
+                            format!("Duplicate attribute: {}", err_qname),
+                            self.cursor.line(),
+                            self.cursor.column(),
+                        );
+                        return self.fail(err);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_dup_unprefixed_attr<T>(
+        &mut self,
+        name_start: usize,
+        name_len: usize,
+        byte_end: usize,
+        pushed_ns: bool,
+    ) -> Result<T, FastErr> {
+        if pushed_ns {
+            self.pop_ns_scope();
+        }
+        self.cursor.pos = byte_end;
+        let name = &self.cursor.input[name_start..name_start + name_len];
+        let err = XmlError::well_formedness(
+            format!("Duplicate attribute: {}", name),
+            self.cursor.line(),
+            self.cursor.column(),
+        );
+        self.fail(err)
+    }
+
+    #[inline(always)]
+    fn scan_start_element_generic(&mut self) -> Result<(), FastErr> {
+        let mut pos = self.cursor.pos;
+        let res = self.scan_start_element_impl_generic(&mut pos);
+        self.cursor.pos = pos;
+        res
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_end_element_slow(&mut self, open: CompactOpen) -> Result<(), FastErr> {
+        if let Err(e) = self.cursor.expect("</") {
+            return self.fail(e);
+        }
+        let end_tag_name = match parse_name(&mut self.cursor) {
+            Ok(n) => n,
+            Err(e) => return self.fail(e),
+        };
+        self.cursor.skip_whitespace();
+        if let Err(e) = self.cursor.expect(">") {
+            return self.fail(e);
+        }
+        let exp_start = open.name_start();
+        let expected = &self.cursor.input[exp_start..exp_start + open.name_len()];
+        if &*end_tag_name != expected {
+            let err = XmlError::well_formedness(
+                format!(
+                    "Mismatched end tag: expected </{}>, found </{}>",
+                    expected, end_tag_name
+                ),
+                self.cursor.line(),
+                self.cursor.column(),
+            );
+            return self.fail(err);
+        }
+        self.tree.nodes[open.node_id() as usize].byte_end_pos = self.cursor.pos as u32;
+        if open.pushed_ns() {
+            self.pop_ns_scope();
+        }
+        Ok(())
+    }
+
+    /// Slow text path (entities `&`, `\r`, `]`, or non-ASCII): resumes directly
+    /// at `first_clean_end` (skipping the already-verified clean ASCII prefix
+    /// `first_start..first_clean_end`), handles predefined entities inline, and
+    /// appends into `self.tree.owned_strings` with ZERO per-node allocation.
+    #[inline(never)]
+    fn scan_text_slow(
+        &mut self,
+        first_start: usize,
+        first_clean_end: usize,
+    ) -> Result<(), FastErr> {
+        let mut mode: u8 = if first_clean_end > first_start { 1 } else { 0 };
+        let mut node_start: usize = first_start;
+        let mut owned_start: usize = 0;
+        self.cursor.pos = first_clean_end;
+        let mut skip_first_scan = true;
+
+        loop {
+            let bytes = self.cursor.input.as_bytes();
+            if !skip_first_scan {
+                if self.cursor.pos >= bytes.len() {
+                    return self.fail_eof();
+                }
+                let scan_start = self.cursor.pos;
+                let (adv, is_lt) = crate::simd::scan_content_clean(&bytes[scan_start..]);
+                let i = scan_start + adv;
+                if adv > 0 {
+                    match mode {
+                        0 => {
+                            mode = 1;
+                            node_start = scan_start;
+                        }
+                        1 => {}
+                        _ => {
+                            self.tree
+                                .owned_strings
+                                .push_str(&self.cursor.input[scan_start..i]);
+                        }
+                    }
+                    self.cursor.pos = i;
+                }
+                if is_lt {
+                    // `bytes[self.cursor.pos] == b'<'` is guaranteed!
+                    let end = self.cursor.pos;
+                    match mode {
+                        1 if node_start < end => {
+                            let parent = self.current_parent();
+                            self.tree.push_child(
+                                parent,
+                                CompactNode {
+                                    kind: KIND_TEXT,
+                                    flags: 0,
+                                    ns_id: NS_NONE,
+                                    parent: IDX_NONE,
+                                    first_child: IDX_NONE,
+                                    last_child: IDX_NONE,
+                                    next_sibling: IDX_NONE,
+                                    prev_sibling: IDX_NONE,
+                                    byte_pos: node_start as u32,
+                                    byte_end_pos: end as u32,
+                                    aux1: 0,
+                                    aux2: 0,
+                                },
+                            );
+                        }
+                        2 => {
+                            let owned_end = self.tree.owned_strings.len();
+                            if owned_end > owned_start {
+                                if owned_end >= (VAL_OWNED_BIT as usize) {
+                                    return Err(FastErr::Overflow);
+                                }
+                                let parent = self.current_parent();
+                                self.tree.push_child(
+                                    parent,
+                                    CompactNode {
+                                        kind: KIND_TEXT,
+                                        flags: FLAG_OWNED_STR,
+                                        ns_id: NS_NONE,
+                                        parent: IDX_NONE,
+                                        first_child: IDX_NONE,
+                                        last_child: IDX_NONE,
+                                        next_sibling: IDX_NONE,
+                                        prev_sibling: IDX_NONE,
+                                        byte_pos: node_start as u32,
+                                        byte_end_pos: end as u32,
+                                        aux1: owned_start as u32,
+                                        aux2: (owned_end - owned_start) as u32,
+                                    },
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Ok(());
+                }
+            }
+            skip_first_scan = false;
+
+            if self.cursor.pos >= bytes.len() {
+                return self.fail_eof();
+            }
+
+            match bytes[self.cursor.pos] {
+                b'<' => {
+                    let end = self.cursor.pos;
+                    match mode {
+                        1 if node_start < end => {
+                            let parent = self.current_parent();
+                            self.tree.push_child(
+                                parent,
+                                CompactNode {
+                                    kind: KIND_TEXT,
+                                    flags: 0,
+                                    ns_id: NS_NONE,
+                                    parent: IDX_NONE,
+                                    first_child: IDX_NONE,
+                                    last_child: IDX_NONE,
+                                    next_sibling: IDX_NONE,
+                                    prev_sibling: IDX_NONE,
+                                    byte_pos: node_start as u32,
+                                    byte_end_pos: end as u32,
+                                    aux1: 0,
+                                    aux2: 0,
+                                },
+                            );
+                        }
+                        2 => {
+                            let owned_end = self.tree.owned_strings.len();
+                            if owned_end > owned_start {
+                                if owned_end >= (VAL_OWNED_BIT as usize) {
+                                    return Err(FastErr::Overflow);
+                                }
+                                let parent = self.current_parent();
+                                self.tree.push_child(
+                                    parent,
+                                    CompactNode {
+                                        kind: KIND_TEXT,
+                                        flags: FLAG_OWNED_STR,
+                                        ns_id: NS_NONE,
+                                        parent: IDX_NONE,
+                                        first_child: IDX_NONE,
+                                        last_child: IDX_NONE,
+                                        next_sibling: IDX_NONE,
+                                        prev_sibling: IDX_NONE,
+                                        byte_pos: node_start as u32,
+                                        byte_end_pos: end as u32,
+                                        aux1: owned_start as u32,
+                                        aux2: (owned_end - owned_start) as u32,
+                                    },
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Ok(());
+                }
+                b'&' => {
+                    let before_pos = self.cursor.pos;
+                    if mode == 0 {
+                        mode = 2;
+                        node_start = before_pos;
+                        self.tree.ensure_owned_capacity(bytes.len() / 16);
+                        owned_start = self.tree.owned_strings.len();
+                    } else if mode == 1 {
+                        mode = 2;
+                        self.tree.ensure_owned_capacity(bytes.len() / 16);
+                        owned_start = self.tree.owned_strings.len();
+                        self.tree
+                            .owned_strings
+                            .push_str(&self.cursor.input[node_start..before_pos]);
+                    }
+                    let rem = &bytes[before_pos + 1..];
+                    if rem.len() >= 3 {
+                        match rem[0] {
+                            b'a' if rem.starts_with(b"amp;") => {
+                                self.cursor.pos = before_pos + 5;
+                                self.tree.owned_strings.push('&');
+                                continue;
+                            }
+                            b'l' if rem.starts_with(b"lt;") => {
+                                self.cursor.pos = before_pos + 4;
+                                self.tree.owned_strings.push('<');
+                                continue;
+                            }
+                            b'g' if rem.starts_with(b"gt;") => {
+                                self.cursor.pos = before_pos + 4;
+                                self.tree.owned_strings.push('>');
+                                continue;
+                            }
+                            b'q' if rem.starts_with(b"quot;") => {
+                                self.cursor.pos = before_pos + 6;
+                                self.tree.owned_strings.push('"');
+                                continue;
+                            }
+                            b'a' if rem.starts_with(b"apos;") => {
+                                self.cursor.pos = before_pos + 6;
+                                self.tree.owned_strings.push('\'');
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Err(e) = parse_reference_into(
+                        &mut self.cursor,
+                        &self.entities,
+                        &mut self.entity_cache,
+                        &mut self.entity_budget,
+                        &mut self.tree.owned_strings,
+                    ) {
+                        return self.fail(e);
+                    }
+                }
+                b'\r' => {
+                    let before_pos = self.cursor.pos;
+                    self.cursor.pos += 1;
+                    if self.cursor.peek_byte() == Some(b'\n') {
+                        self.cursor.pos += 1;
+                    }
+                    if mode == 0 {
+                        mode = 2;
+                        node_start = before_pos;
+                        self.tree.ensure_owned_capacity(bytes.len() / 16);
+                        owned_start = self.tree.owned_strings.len();
+                    } else if mode == 1 {
+                        mode = 2;
+                        self.tree.ensure_owned_capacity(bytes.len() / 16);
+                        owned_start = self.tree.owned_strings.len();
+                        self.tree
+                            .owned_strings
+                            .push_str(&self.cursor.input[node_start..before_pos]);
+                    }
+                    self.tree.owned_strings.push('\n');
+                }
+                b']' => {
+                    if self.cursor.starts_with("]]>") {
+                        return self.fail_wf("']]>' not allowed in element content");
+                    }
+                    match mode {
+                        0 => {
+                            mode = 1;
+                            node_start = self.cursor.pos;
+                        }
+                        1 => {}
+                        _ => self.tree.owned_strings.push(']'),
+                    }
+                    self.cursor.pos += 1;
+                }
+                _ => {
+                    let Some(tail) = self.cursor.input.get(self.cursor.pos..) else {
+                        return self.fail_wf(
+                            "Parser stopped at a non-character boundary while scanning text",
+                        );
+                    };
+                    let Some(ch) = tail.chars().next() else {
+                        return self.fail_eof();
+                    };
+                    if !is_xml_char(ch) {
+                        self.cursor.pos = node_start;
+                        let msg = format!("Invalid XML character U+{:04X}", ch as u32);
+                        return self.fail_wf(&msg);
+                    }
+                    let before_pos = self.cursor.pos;
+                    self.cursor.pos += ch.len_utf8();
+                    match mode {
+                        0 => {
+                            mode = 1;
+                            node_start = before_pos;
+                        }
+                        1 => {}
+                        _ => self.tree.owned_strings.push(ch),
+                    }
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_comment(&mut self) -> Result<(), FastErr> {
+        let start = self.cursor.pos;
+        let content = match parse_comment(&mut self.cursor) {
+            Ok(c) => c,
+            Err(e) => return self.fail(e),
+        };
+        let end = self.cursor.pos;
+        let (a1, a2, flags) = match content {
+            Cow::Borrowed(_) => (0u32, 0u32, 0u8),
+            Cow::Owned(s) => {
+                self.tree.ensure_owned_capacity(256);
+                let off = self.tree.owned_strings.len();
+                self.tree.owned_strings.push_str(&s);
+                (off as u32, s.len() as u32, FLAG_OWNED_STR)
+            }
+        };
+        let parent = self.current_parent();
+        self.tree.push_child(
+            parent,
+            CompactNode {
+                kind: KIND_COMMENT,
+                flags,
+                ns_id: NS_NONE,
+                parent: IDX_NONE,
+                first_child: IDX_NONE,
+                last_child: IDX_NONE,
+                next_sibling: IDX_NONE,
+                prev_sibling: IDX_NONE,
+                byte_pos: start as u32,
+                byte_end_pos: end as u32,
+                aux1: a1,
+                aux2: a2,
+            },
+        );
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_cdata(&mut self) -> Result<(), FastErr> {
+        let start = self.cursor.pos;
+        let content = match parse_cdata(&mut self.cursor) {
+            Ok(c) => c,
+            Err(e) => return self.fail(e),
+        };
+        let end = self.cursor.pos;
+        let (a1, a2, flags) = match content {
+            Cow::Borrowed(_) => (0u32, 0u32, 0u8),
+            Cow::Owned(s) => {
+                self.tree.ensure_owned_capacity(256);
+                let off = self.tree.owned_strings.len();
+                self.tree.owned_strings.push_str(&s);
+                (off as u32, s.len() as u32, FLAG_OWNED_STR)
+            }
+        };
+        let parent = self.current_parent();
+        self.tree.push_child(
+            parent,
+            CompactNode {
+                kind: KIND_CDATA,
+                flags,
+                ns_id: NS_NONE,
+                parent: IDX_NONE,
+                first_child: IDX_NONE,
+                last_child: IDX_NONE,
+                next_sibling: IDX_NONE,
+                prev_sibling: IDX_NONE,
+                byte_pos: start as u32,
+                byte_end_pos: end as u32,
+                aux1: a1,
+                aux2: a2,
+            },
+        );
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_pi(&mut self) -> Result<(), FastErr> {
+        let start = self.cursor.pos;
+        let pi = match parse_pi(&mut self.cursor) {
+            Ok(p) => p,
+            Err(e) => return self.fail(e),
+        };
+        let end = self.cursor.pos;
+        let base = self.cursor.input.as_ptr() as usize;
+        let tl = match pi.target {
+            Cow::Borrowed(s) => s.len() as u32,
+            Cow::Owned(_) => return Err(FastErr::Overflow),
+        };
+        let (flags, a1) = match pi.data {
+            Some(Cow::Borrowed(s)) => {
+                let idx = self.tree.pi_data.len() as u32;
+                self.tree
+                    .pi_data
+                    .push(((s.as_ptr() as usize - base) as u32, s.len() as u32));
+                (FLAG_PI_HAS_DATA, idx)
+            }
+            Some(Cow::Owned(_)) => return Err(FastErr::Overflow),
+            None => (0u8, 0u32),
+        };
+        let parent = self.current_parent();
+        self.tree.push_child(
+            parent,
+            CompactNode {
+                kind: KIND_PI,
+                flags,
+                ns_id: NS_NONE,
+                parent: IDX_NONE,
+                first_child: IDX_NONE,
+                last_child: IDX_NONE,
+                next_sibling: IDX_NONE,
+                prev_sibling: IDX_NONE,
+                byte_pos: start as u32,
+                byte_end_pos: end as u32,
+                aux1: a1,
+                aux2: tl,
+            },
+        );
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_bang(&mut self) -> Result<(), FastErr> {
+        if self.cursor.starts_with("<![CDATA[") {
+            self.scan_cdata()
+        } else if self.cursor.starts_with("<!--") {
+            self.scan_comment()
+        } else {
+            self.scan_start_element_generic()
+        }
+    }
+
+    fn run(&mut self) -> Result<(), FastErr> {
+        // 1. Start: BOM + optional XML declaration
+        self.cursor.skip_bom();
+        if self.cursor.starts_with("<?xml ")
+            || self.cursor.starts_with("<?xml\t")
+            || self.cursor.starts_with("<?xml\r")
+            || self.cursor.starts_with("<?xml\n")
+        {
+            match parse_xml_declaration(&mut self.cursor) {
+                Ok(decl) => self.xml_declaration = Some(decl),
+                Err(e) => return self.fail(e),
+            }
+        }
+
+        // 2. Prolog: whitespace, comments, PIs, DOCTYPE, root start element
+        loop {
+            self.cursor.skip_whitespace();
+            if self.cursor.is_eof() {
+                return self.fail(XmlError::well_formedness(
+                    "Document must have a root element",
+                    0,
+                    0,
+                ));
+            }
+            let bytes = self.cursor.input.as_bytes();
+            if bytes[self.cursor.pos] == b'<' {
+                match bytes.get(self.cursor.pos + 1).copied() {
+                    Some(b'!') => {
+                        if self.cursor.starts_with("<!--") {
+                            self.scan_comment()?;
+                            continue;
+                        }
+                        if self.cursor.starts_with("<!DOCTYPE") {
+                            if self.forbid_dtd {
+                                return self.fail_parse(
+                                    "DOCTYPE declarations are not allowed (forbid_dtd)",
+                                );
+                            }
+                            if self.seen_doctype {
+                                return self.fail_wf("Only one DOCTYPE declaration is allowed");
+                            }
+                            let start = self.cursor.pos;
+                            if let Err(e) = parse_doctype(
+                                &mut self.cursor,
+                                &mut self.entities,
+                                &mut self.entity_budget,
+                                self.forbid_entities,
+                                self.max_depth,
+                            ) {
+                                return self.fail(e);
+                            }
+                            self.seen_doctype = true;
+                            self.doctype =
+                                Some(Cow::Borrowed(&self.cursor.input[start..self.cursor.pos]));
+                            continue;
+                        }
+                    }
+                    Some(b'?') => {
+                        self.scan_pi()?;
+                        continue;
+                    }
+                    _ => {}
+                }
+                break;
+            }
+            return self.fail_wf("Content found outside of root element");
+        }
+
+        // 3. Root start element + Tight Content loop
+        self.scan_start_element_generic()?;
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[cfg(all(
+                target_feature = "avx2",
+                target_feature = "bmi1",
+                target_feature = "bmi2"
+            ))]
+            {
+                // SAFETY: AVX2 + BMI1 + BMI2 enabled at compile time.
+                unsafe { self.run_content_avx2()? };
+            }
+            #[cfg(not(all(
+                target_feature = "avx2",
+                target_feature = "bmi1",
+                target_feature = "bmi2"
+            )))]
+            {
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("bmi1")
+                    && std::arch::is_x86_feature_detected!("bmi2")
+                {
+                    // SAFETY: AVX2 + BMI1 + BMI2 detected at runtime.
+                    unsafe { self.run_content_avx2()? };
+                } else {
+                    self.run_content_generic()?;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.run_content_generic()?;
+        }
+
+        // 4. Trailing: whitespace, comments, PIs until EOF
+        loop {
+            self.cursor.skip_whitespace();
+            if self.cursor.is_eof() {
+                break;
+            }
+            if self.cursor.starts_with("<!--") {
+                self.scan_comment()?;
+                continue;
+            }
+            if self.cursor.starts_with("<?") {
+                self.scan_pi()?;
+                continue;
+            }
+            if self.cursor.starts_with("<") {
+                return self.fail_wf("Only one root element is allowed");
+            }
+            return self.fail_wf("Content found outside of root element");
+        }
+
+        if !self.open.is_empty() {
+            return self.fail_eof();
+        }
+        self.tree.nodes[0].byte_end_pos = self.cursor.input.len() as u32;
+        Ok(())
+    }
+}
+
+/// Fast ASCII name-start byte check (`A-Z`, `a-z`, `_`, `:`).
+#[inline(always)]
+fn is_ascii_name_start(b: u8) -> bool {
+    (b | 0x20).wrapping_sub(b'a') < 26 || b == b'_' || b == b':'
+}
+
+/// Generic fallback scanner helpers (used on non-AVX2 CPUs and cold paths).
+#[inline(always)]
+fn scan_tag_name_generic(cursor: &mut Cursor<'_>, name_start: usize) -> (usize, u16) {
+    cursor.pos = name_start;
+    let (end, colon) = scan_name_fast(cursor);
+    let colon_u16 = if colon == usize::MAX {
+        COLON_NONE
+    } else {
+        colon as u16
+    };
+    (end, colon_u16)
+}
+
+/// Fast ASCII NCName scan for generic path.
+#[inline(always)]
+fn scan_ncname_generic(data: &[u8]) -> usize {
+    crate::simd::scan_ncname_continuation(data)
+}
+
+#[inline(always)]
+fn scan_attr_dquote_generic(data: &[u8]) -> Option<usize> {
+    crate::simd::scan_attr_clean(data, b'"')
+}
+
+macro_rules! impl_compact_hot_paths {
+    (
+        $(#[$meta:meta])*
+        [$($qual:ident)?],
+        $run_root_fn:ident,
+        $run_fn:ident,
+        $start_fn:ident,
+        $attrs_fn:ident,
+        $scan_tag_name:expr,
+        $scan_ncname:expr,
+        $scan_attr_dquote:expr,
+        $scan_attr_any:expr,
+        $scan_content:expr
+    ) => {
+        impl<'a> CompactParser<'a> {
+            $(#[$meta])*
+            #[allow(dead_code)]
+            #[inline(never)]
+            $($qual)? fn $run_root_fn(&mut self) -> Result<(), FastErr> {
+                let mut pos = self.cursor.pos;
+                self.$start_fn(&mut pos)?;
+                self.cursor.pos = pos;
+                self.$run_fn()
+            }
+
+            $(#[$meta])*
+            #[inline]
+            $($qual)? fn $start_fn(&mut self, pos_ref: &mut usize) -> Result<(), FastErr> {
+                let depth = self.open.len() as u32;
+                if depth >= self.max_depth {
+                    self.cursor.pos = *pos_ref;
+                    let err = XmlError::parse(
+                        format!(
+                            "Element nesting exceeds maximum depth of {}",
+                            self.max_depth
+                        ),
+                        self.cursor.line(),
+                        self.cursor.column(),
+                    );
+                    return self.fail(err);
+                }
+
+                let bytes = self.cursor.input.as_bytes();
+                let start_pos = *pos_ref;
+                let name_start = start_pos + 1;
+
+                let (name_end, tag_colon_u16) = $scan_tag_name(&mut self.cursor, name_start);
+                if name_end == 0 {
+                    self.cursor.pos = name_start;
+                    return self.fail_parse("Expected XML name");
+                }
+                let name_len = name_end - name_start;
+                if name_len > u16::MAX as usize {
+                    return Err(FastErr::Overflow);
+                }
+                let pos = name_end;
+
+                // Super-fast path for attribute-less elements (`<saml:Subject>`,
+                // `<saml:Issuer>`, `<saml:AttributeStatement>`, `<ds:KeyInfo>`, ...).
+                if pos < bytes.len() {
+                    let nb = bytes[pos];
+                    if nb == b'>' {
+                        let byte_end = pos + 1;
+                        let ns_id = if self.ns_aware {
+                            if tag_colon_u16 != COLON_NONE {
+                                self.resolve_prefix(
+                                    &bytes[name_start..name_start + tag_colon_u16 as usize],
+                                    byte_end,
+                                )?
+                            } else {
+                                self.default_ns_id
+                            }
+                        } else {
+                            NS_NONE
+                        };
+                        let parent = self.cur_parent;
+
+                        // Fused leaf-element & immediate-text fast path!
+                        if byte_end < bytes.len() && bytes[byte_end] != b'<' {
+                            let (adv, is_lt) = $scan_content(&bytes[byte_end..]);
+                            let text_end = byte_end + adv;
+                            if is_lt {
+                                let close_after_name = text_end + 2 + name_len;
+                                if close_after_name < bytes.len()
+                                    && bytes[text_end + 1] == b'/'
+                                    && bytes[close_after_name] == b'>'
+                                    && eq_same_len(
+                                        &bytes[text_end + 2..close_after_name],
+                                        &bytes[name_start..name_start + name_len],
+                                    )
+                                {
+                                    // Fused `<tag>clean_text</tag>` — never touches `self.open`!
+                                    let close_end = close_after_name + 1;
+                                    self.tree.push_elem_and_text(
+                                        parent,
+                                        CompactNode {
+                                            kind: KIND_ELEMENT,
+                                            flags: 0,
+                                            ns_id,
+                                            parent: IDX_NONE,
+                                            first_child: IDX_NONE,
+                                            last_child: IDX_NONE,
+                                            next_sibling: IDX_NONE,
+                                            prev_sibling: IDX_NONE,
+                                            byte_pos: start_pos as u32,
+                                            byte_end_pos: close_end as u32,
+                                            aux1: 0,
+                                            aux2: CompactNode::pack_elem_name(
+                                                name_len as u16,
+                                                tag_colon_u16,
+                                            ),
+                                        },
+                                        byte_end as u32,
+                                        text_end as u32,
+                                    );
+                                    *pos_ref = close_end;
+                                    return Ok(());
+                                }
+                                // Clean text followed by child `<...>` (e.g. `\n    <child>`).
+                                let nid = self.tree.push_elem_and_text(
+                                    parent,
+                                    CompactNode {
+                                        kind: KIND_ELEMENT,
+                                        flags: 0,
+                                        ns_id,
+                                        parent: IDX_NONE,
+                                        first_child: IDX_NONE,
+                                        last_child: IDX_NONE,
+                                        next_sibling: IDX_NONE,
+                                        prev_sibling: IDX_NONE,
+                                        byte_pos: start_pos as u32,
+                                        byte_end_pos: 0,
+                                        aux1: 0,
+                                        aux2: CompactNode::pack_elem_name(
+                                            name_len as u16,
+                                            tag_colon_u16,
+                                        ),
+                                    },
+                                    byte_end as u32,
+                                    text_end as u32,
+                                );
+                                self.open.push_open(
+                                    nid,
+                                    parent,
+                                    name_start as u32,
+                                    name_len as u16,
+                                    false,
+                                );
+                                self.cur_parent = nid;
+                                *pos_ref = text_end;
+                                return Ok(());
+                            } else {
+                                let nid = self.tree.push_child(
+                                    parent,
+                                    CompactNode {
+                                        kind: KIND_ELEMENT,
+                                        flags: 0,
+                                        ns_id,
+                                        parent: IDX_NONE,
+                                        first_child: IDX_NONE,
+                                        last_child: IDX_NONE,
+                                        next_sibling: IDX_NONE,
+                                        prev_sibling: IDX_NONE,
+                                        byte_pos: start_pos as u32,
+                                        byte_end_pos: 0,
+                                        aux1: 0,
+                                        aux2: CompactNode::pack_elem_name(
+                                            name_len as u16,
+                                            tag_colon_u16,
+                                        ),
+                                    },
+                                );
+                                self.open.push_open(
+                                    nid,
+                                    parent,
+                                    name_start as u32,
+                                    name_len as u16,
+                                    false,
+                                );
+                                self.cur_parent = nid;
+                                self.scan_text_slow(byte_end, text_end)?;
+                                *pos_ref = self.cursor.pos;
+                                return Ok(());
+                            }
+                        }
+
+                        let nid = self.tree.push_child(
+                            parent,
+                            CompactNode {
+                                kind: KIND_ELEMENT,
+                                flags: 0,
+                                ns_id,
+                                parent: IDX_NONE,
+                                first_child: IDX_NONE,
+                                last_child: IDX_NONE,
+                                next_sibling: IDX_NONE,
+                                prev_sibling: IDX_NONE,
+                                byte_pos: start_pos as u32,
+                                byte_end_pos: 0,
+                                aux1: 0,
+                                aux2: CompactNode::pack_elem_name(
+                                    name_len as u16,
+                                    tag_colon_u16,
+                                ),
+                            },
+                        );
+                        self.open.push_open(
+                            nid,
+                            parent,
+                            name_start as u32,
+                            name_len as u16,
+                            false,
+                        );
+                        self.cur_parent = nid;
+                        *pos_ref = byte_end;
+                        return Ok(());
+                    }
+                    if nb == b' ' {
+                        let next_pos = self.$attrs_fn(
+                            start_pos,
+                            name_start,
+                            name_len,
+                            tag_colon_u16,
+                            pos + 1,
+                        )?;
+                        *pos_ref = next_pos;
+                        return Ok(());
+                    }
+                    if nb == b'/' && pos + 1 < bytes.len() && bytes[pos + 1] == b'>' {
+                        let byte_end = pos + 2;
+                        let ns_id = if self.ns_aware {
+                            if tag_colon_u16 != COLON_NONE {
+                                self.resolve_prefix(
+                                    &bytes[name_start..name_start + tag_colon_u16 as usize],
+                                    byte_end,
+                                )?
+                            } else {
+                                self.default_ns_id
+                            }
+                        } else {
+                            NS_NONE
+                        };
+                        let parent = self.cur_parent;
+                        self.tree.push_child(
+                            parent,
+                            CompactNode {
+                                kind: KIND_ELEMENT,
+                                flags: 0,
+                                ns_id,
+                                parent: IDX_NONE,
+                                first_child: IDX_NONE,
+                                last_child: IDX_NONE,
+                                next_sibling: IDX_NONE,
+                                prev_sibling: IDX_NONE,
+                                byte_pos: start_pos as u32,
+                                byte_end_pos: byte_end as u32,
+                                aux1: 0,
+                                aux2: CompactNode::pack_elem_name(
+                                    name_len as u16,
+                                    tag_colon_u16,
+                                ),
+                            },
+                        );
+                        *pos_ref = byte_end;
+                        return Ok(());
+                    }
+                }
+
+                let next_pos =
+                    self.$attrs_fn(start_pos, name_start, name_len, tag_colon_u16, pos)?;
+                *pos_ref = next_pos;
+                Ok(())
+            }
+
+            $(#[$meta])*
+            #[inline(never)]
+            $($qual)? fn $attrs_fn(
+                &mut self,
+                start_pos: usize,
+                name_start: usize,
+                name_len: usize,
+                tag_colon_u16: u16,
+                mut pos: usize,
+            ) -> Result<usize, FastErr> {
+                let input = self.cursor.input;
+                let bytes = input.as_bytes();
+                let attr_start = self.tree.attrs.len();
+                let ns_decl_start = self.tree.ns_decls.len();
+                let mut any_prefixed_attr = false;
+                // Keep first two unprefixed attribute name spans in registers
+                // so 1-attr and 2-attr elements need ZERO `self.tree.attrs` reloads!
+                let mut a0_start: usize = 0;
+                let mut a0_len: usize = 0;
+                let mut a1_start: usize = 0;
+                let mut a1_len: usize = 0;
+                let mut attr_count: usize = 0;
+
+                loop {
+                    if pos >= bytes.len() {
+                        self.cursor.pos = pos;
+                        return self.fail_eof();
+                    }
+                    let mut b = bytes[pos];
+                    if b <= b' ' {
+                        while matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                            pos += 1;
+                            if pos >= bytes.len() {
+                                self.cursor.pos = pos;
+                                return self.fail_eof();
+                            }
+                            b = bytes[pos];
+                        }
+                    }
+                    if b == b'>' || b == b'/' {
+                        break;
+                    }
+
+                    let attr_name_start = pos;
+                    // Ultra-fast path for 99% of SAML attributes:
+                    // unprefixed ASCII NCName immediately followed by `="clean_ascii"`!
+                    if (b | 0x20).wrapping_sub(b'a') < 26 || b == b'_' {
+                        let cont_len = $scan_ncname(&bytes[attr_name_start + 1..]);
+                        let attr_name_end = attr_name_start + 1 + cont_len;
+                        if attr_name_end + 1 < bytes.len()
+                            && bytes[attr_name_end] == b'='
+                            && bytes[attr_name_end + 1] == b'"'
+                        {
+                            let attr_name_len = 1 + cont_len;
+                            if attr_name_len > ATTR_NAME_LEN_MAX {
+                                return Err(FastErr::Overflow);
+                            }
+                            let val_start = attr_name_end + 2;
+                            if let Some(adv) = $scan_attr_dquote(&bytes[val_start..]) {
+                                let val_end = val_start + adv;
+                                pos = val_end + 1;
+                                if b == b'x'
+                                    && attr_name_len == 5
+                                    && &bytes[attr_name_start..attr_name_start + 5] == b"xmlns"
+                                {
+                                    self.cursor.pos = pos;
+                                    self.handle_xmlns_compact(
+                                        &input[attr_name_start..attr_name_end],
+                                        attr_name_start,
+                                        Cow::Borrowed(&input[val_start..val_end]),
+                                        ns_decl_start,
+                                    )?;
+                                } else {
+                                    if attr_count == 0 {
+                                        a0_start = attr_name_start;
+                                        a0_len = attr_name_len;
+                                    } else if attr_count == 1 {
+                                        a1_start = attr_name_start;
+                                        a1_len = attr_name_len;
+                                    }
+                                    attr_count += 1;
+                                    self.tree.push_attr(CompactAttr::new(
+                                        attr_name_start as u32,
+                                        attr_name_len,
+                                        ATTR_COLON_NONE,
+                                        val_start as u32,
+                                        adv as u32,
+                                        NS_NONE,
+                                    ));
+                                }
+                                if pos < bytes.len() {
+                                    let nb = bytes[pos];
+                                    if nb == b' ' {
+                                        pos += 1;
+                                        continue;
+                                    } else if nb == b'>' || nb == b'/' {
+                                        break;
+                                    } else if nb != b'\t' && nb != b'\n' && nb != b'\r' {
+                                        self.cursor.pos = pos;
+                                        return self.fail_wf(
+                                            "Expected whitespace between attributes",
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    // General attribute path (prefixed `xmlns:*` / `xsi:type`,
+                    // single-quoted `'...'`, spaces around `=`, entities, or Unicode).
+                    let (attr_name_end, attr_colon_u16) =
+                        $scan_tag_name(&mut self.cursor, attr_name_start);
+                    if attr_name_end == 0 {
+                        self.cursor.pos = attr_name_start;
+                        return self.fail_parse("Expected XML name");
+                    }
+                    let attr_name_len = attr_name_end - attr_name_start;
+                    if attr_name_len > ATTR_NAME_LEN_MAX {
+                        return Err(FastErr::Overflow);
+                    }
+                    let attr_colon_u8 = if attr_colon_u16 == COLON_NONE {
+                        ATTR_COLON_NONE
+                    } else if (attr_colon_u16 as usize) < (ATTR_COLON_NONE as usize) {
+                        attr_colon_u16 as u8
+                    } else {
+                        return Err(FastErr::Overflow);
+                    };
+                    pos = attr_name_end;
+
+                    if pos < bytes.len() && bytes[pos] == b'=' {
+                        pos += 1;
+                    } else {
+                        while pos < bytes.len()
+                            && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r')
+                        {
+                            pos += 1;
+                        }
+                        if pos >= bytes.len() || bytes[pos] != b'=' {
+                            self.cursor.pos = pos;
+                            return self.fail_parse("Expected '='");
+                        }
+                        pos += 1;
+                        while pos < bytes.len()
+                            && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r')
+                        {
+                            pos += 1;
+                        }
+                    }
+
+                    if pos < bytes.len() && bytes[pos] != b'"' && bytes[pos] != b'\'' {
+                        while pos < bytes.len()
+                            && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r')
+                        {
+                            pos += 1;
+                        }
+                    }
+
+                    let quote = match bytes.get(pos).copied() {
+                        Some(b'"') => b'"',
+                        Some(b'\'') => b'\'',
+                        _ => {
+                            self.cursor.pos = pos;
+                            return self.fail_parse("Expected quote character");
+                        }
+                    };
+                    let val_start = pos + 1;
+
+                    let is_xmlns = b == b'x'
+                        && attr_name_len >= 5
+                        && &bytes[attr_name_start..attr_name_start + 5] == b"xmlns"
+                        && (attr_name_len == 5 || bytes[attr_name_start + 5] == b':');
+
+                    if let Some(adv) = $scan_attr_any(&bytes[val_start..], quote) {
+                        let val_end = val_start + adv;
+                        pos = val_end + 1;
+                        if is_xmlns {
+                            self.cursor.pos = pos;
+                            self.handle_xmlns_compact(
+                                &input[attr_name_start..attr_name_end],
+                                attr_name_start,
+                                Cow::Borrowed(&input[val_start..val_end]),
+                                ns_decl_start,
+                            )?;
+                        } else {
+                            if attr_colon_u8 != ATTR_COLON_NONE {
+                                any_prefixed_attr = true;
+                            } else if attr_count == 0 {
+                                a0_start = attr_name_start;
+                                a0_len = attr_name_len;
+                            } else if attr_count == 1 {
+                                a1_start = attr_name_start;
+                                a1_len = attr_name_len;
+                            }
+                            attr_count += 1;
+                            self.tree.push_attr(CompactAttr::new(
+                                attr_name_start as u32,
+                                attr_name_len,
+                                attr_colon_u8,
+                                val_start as u32,
+                                adv as u32,
+                                NS_NONE,
+                            ));
+                        }
+                    } else {
+                        self.cursor.pos = pos;
+                        let v = match parse_quoted_value_with_entities(
+                            &mut self.cursor,
+                            &self.entities,
+                            &mut self.entity_cache,
+                            &mut self.entity_budget,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => return self.fail(e),
+                        };
+                        pos = self.cursor.pos;
+                        if is_xmlns {
+                            self.handle_xmlns_compact(
+                                &input[attr_name_start..attr_name_end],
+                                attr_name_start,
+                                v,
+                                ns_decl_start,
+                            )?;
+                        } else {
+                            let (vs, vl) = match v {
+                                Cow::Borrowed(s) => {
+                                    let off = s.as_ptr() as usize - input.as_ptr() as usize;
+                                    (off as u32, s.len() as u32)
+                                }
+                                Cow::Owned(s) => {
+                                    self.tree.ensure_owned_capacity(input.len() / 16);
+                                    let off = self.tree.owned_strings.len();
+                                    let slen = s.len();
+                                    if off.saturating_add(slen) >= (VAL_OWNED_BIT as usize) {
+                                        return Err(FastErr::Overflow);
+                                    }
+                                    self.tree.owned_strings.push_str(&s);
+                                    (off as u32, (slen as u32) | VAL_OWNED_BIT)
+                                }
+                            };
+                            if attr_colon_u8 != ATTR_COLON_NONE {
+                                any_prefixed_attr = true;
+                            } else if attr_count == 0 {
+                                a0_start = attr_name_start;
+                                a0_len = attr_name_len;
+                            } else if attr_count == 1 {
+                                a1_start = attr_name_start;
+                                a1_len = attr_name_len;
+                            }
+                            attr_count += 1;
+                            self.tree.push_attr(CompactAttr::new(
+                                attr_name_start as u32,
+                                attr_name_len,
+                                attr_colon_u8,
+                                vs,
+                                vl,
+                                NS_NONE,
+                            ));
+                        }
+                    }
+
+                    if pos < bytes.len() {
+                        let nb = bytes[pos];
+                        if nb == b' ' {
+                            pos += 1;
+                        } else if nb == b'>' || nb == b'/' {
+                            break;
+                        } else if nb != b'\t' && nb != b'\n' && nb != b'\r' {
+                            self.cursor.pos = pos;
+                            return self.fail_wf("Expected whitespace between attributes");
+                        }
+                    }
+                }
+
+                // Consume `>` or `/>`
+                let self_closing = if bytes[pos] == b'>' {
+                    pos += 1;
+                    false
+                } else if pos + 1 < bytes.len() && bytes[pos + 1] == b'>' {
+                    pos += 2;
+                    true
+                } else {
+                    self.cursor.pos = pos;
+                    return self.fail_parse("Expected '/>'");
+                };
+                let byte_end = pos;
+
+                let attr_end = self.tree.attrs.len();
+                let ns_decl_end = self.tree.ns_decls.len();
+                let ns_decl_count = ns_decl_end - ns_decl_start;
+                if attr_start > ELEM_ATTR_START_MAX || attr_count > ELEM_ATTR_LEN_MAX {
+                    return Err(FastErr::Overflow);
+                }
+
+                // Push namespace scope if any xmlns declarations were present
+                let pushed_ns = self.ns_aware && ns_decl_count > 0;
+                if pushed_ns {
+                    self.ns_scope_marks.push(self.ns_bindings.len() as u32);
+                    self.default_ns_stack.push(self.default_ns_id);
+                    for i in ns_decl_start..ns_decl_end {
+                        let d = self.tree.ns_decls[i];
+                        let pfx = d.prefix_bytes(bytes);
+                        if pfx.is_empty() {
+                            self.default_ns_id = d.ns_id;
+                        } else {
+                            if !self.cache_prefix.is_empty()
+                                && pfx.len() == self.cache_prefix.len()
+                                && eq_same_len(pfx, self.cache_prefix)
+                            {
+                                self.cache_prefix = b"";
+                                self.cache_ns_id = NS_NONE;
+                            }
+                            self.ns_bindings.push(NsBinding {
+                                prefix: pfx,
+                                ns_id: d.ns_id,
+                            });
+                        }
+                    }
+                }
+
+                // Resolve element namespace
+                let tag_ns_id = if self.ns_aware {
+                    if tag_colon_u16 != COLON_NONE {
+                        match self.resolve_prefix(
+                            &bytes[name_start..name_start + tag_colon_u16 as usize],
+                            byte_end,
+                        ) {
+                            Ok(id) => id,
+                            Err(e) => {
+                                if pushed_ns {
+                                    self.pop_ns_scope();
+                                }
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        self.default_ns_id
+                    }
+                } else {
+                    NS_NONE
+                };
+
+                // Fast-path attribute dedup & namespace resolution:
+                // - 0 or 1 unprefixed attr: ZERO work!
+                // - 2 unprefixed attrs: 1 register compare (0 memory reloads)!
+                // - >2 unprefixed attrs: tight unprefixed loop!
+                // - any prefixed attr: cold out-of-line resolver + dedup!
+                if any_prefixed_attr {
+                    self.resolve_and_dedup_prefixed_attrs(
+                        attr_start, attr_end, byte_end, pushed_ns,
+                    )?;
+                } else if attr_count == 2 {
+                    if a0_len == a1_len
+                        && eq_same_len(
+                            &bytes[a0_start..a0_start + a0_len],
+                            &bytes[a1_start..a1_start + a1_len],
+                        )
+                    {
+                        return self.fail_dup_unprefixed_attr(a1_start, a1_len, byte_end, pushed_ns);
+                    }
+                } else if attr_count > 2 {
+                    for i in (attr_start + 1)..attr_end {
+                        let a = self.tree.attrs[i];
+                        let as_ = a.name_start as usize;
+                        let al = a.name_len();
+                        for j in attr_start..i {
+                            let ex = self.tree.attrs[j];
+                            if ex.name_len() == al
+                                && eq_same_len(
+                                    &bytes[ex.name_start as usize..ex.name_start as usize + al],
+                                    &bytes[as_..as_ + al],
+                                )
+                            {
+                                return self.fail_dup_unprefixed_attr(as_, al, byte_end, pushed_ns);
+                            }
+                        }
+                    }
+                }
+
+                let parent = self.cur_parent;
+                let elem_flags = if ns_decl_count > 0 {
+                    FLAG_HAS_NS_DECLS
+                } else {
+                    0
+                };
+                let packed_attrs = CompactNode::pack_elem_attrs(attr_start, attr_count);
+                let packed_name = CompactNode::pack_elem_name(name_len as u16, tag_colon_u16);
+
+                // Fused attributed leaf `<tag attrs...>text</tag>` fast path
+                // (hits `<saml:NameID Format="...">user@example.org</saml:NameID>` etc.)!
+                if !self_closing
+                    && ns_decl_count == 0
+                    && byte_end < bytes.len()
+                    && bytes[byte_end] != b'<'
+                {
+                    let (adv, is_lt) = $scan_content(&bytes[byte_end..]);
+                    let text_end = byte_end + adv;
+                    if is_lt {
+                        let close_after_name = text_end + 2 + name_len;
+                        if close_after_name < bytes.len()
+                            && bytes[text_end + 1] == b'/'
+                            && bytes[close_after_name] == b'>'
+                            && eq_same_len(
+                                &bytes[text_end + 2..close_after_name],
+                                &bytes[name_start..name_start + name_len],
+                            )
+                        {
+                            let close_end = close_after_name + 1;
+                            self.tree.push_elem_and_text(
+                                parent,
+                                CompactNode {
+                                    kind: KIND_ELEMENT,
+                                    flags: 0,
+                                    ns_id: tag_ns_id,
+                                    parent: IDX_NONE,
+                                    first_child: IDX_NONE,
+                                    last_child: IDX_NONE,
+                                    next_sibling: IDX_NONE,
+                                    prev_sibling: IDX_NONE,
+                                    byte_pos: start_pos as u32,
+                                    byte_end_pos: close_end as u32,
+                                    aux1: packed_attrs,
+                                    aux2: packed_name,
+                                },
+                                byte_end as u32,
+                                text_end as u32,
+                            );
+                            return Ok(close_end);
+                        }
+                        let nid = self.tree.push_elem_and_text(
+                            parent,
+                            CompactNode {
+                                kind: KIND_ELEMENT,
+                                flags: 0,
+                                ns_id: tag_ns_id,
+                                parent: IDX_NONE,
+                                first_child: IDX_NONE,
+                                last_child: IDX_NONE,
+                                next_sibling: IDX_NONE,
+                                prev_sibling: IDX_NONE,
+                                byte_pos: start_pos as u32,
+                                byte_end_pos: 0,
+                                aux1: packed_attrs,
+                                aux2: packed_name,
+                            },
+                            byte_end as u32,
+                            text_end as u32,
+                        );
+                        self.open.push_open(
+                            nid,
+                            parent,
+                            name_start as u32,
+                            name_len as u16,
+                            false,
+                        );
+                        self.cur_parent = nid;
+                        return Ok(text_end);
+                    } else {
+                        let nid = self.tree.push_child(
+                            parent,
+                            CompactNode {
+                                kind: KIND_ELEMENT,
+                                flags: 0,
+                                ns_id: tag_ns_id,
+                                parent: IDX_NONE,
+                                first_child: IDX_NONE,
+                                last_child: IDX_NONE,
+                                next_sibling: IDX_NONE,
+                                prev_sibling: IDX_NONE,
+                                byte_pos: start_pos as u32,
+                                byte_end_pos: 0,
+                                aux1: packed_attrs,
+                                aux2: packed_name,
+                            },
+                        );
+                        self.open.push_open(
+                            nid,
+                            parent,
+                            name_start as u32,
+                            name_len as u16,
+                            false,
+                        );
+                        self.cur_parent = nid;
+                        self.scan_text_slow(byte_end, text_end)?;
+                        return Ok(self.cursor.pos);
+                    }
+                }
+
+                let nid = self.tree.push_child(
+                    parent,
+                    CompactNode {
+                        kind: KIND_ELEMENT,
+                        flags: elem_flags,
+                        ns_id: tag_ns_id,
+                        parent: IDX_NONE,
+                        first_child: IDX_NONE,
+                        last_child: IDX_NONE,
+                        next_sibling: IDX_NONE,
+                        prev_sibling: IDX_NONE,
+                        byte_pos: start_pos as u32,
+                        byte_end_pos: if self_closing { byte_end as u32 } else { 0 },
+                        aux1: packed_attrs,
+                        aux2: packed_name,
+                    },
+                );
+                if ns_decl_count > 0 {
+                    if self.tree.ns_decl_ranges.capacity() == 0 {
+            self.tree.ns_decl_ranges.reserve(16);
+        }
+        self.tree.ns_decl_ranges.push(NsDeclRange {
+                        node_id: nid,
+                        start: ns_decl_start as u32,
+                        len: ns_decl_count as u32,
+                    });
+                }
+
+                if self_closing {
+                    if pushed_ns {
+                        self.pop_ns_scope();
+                    }
+                } else {
+                    self.open.push_open(
+                        nid,
+                        parent,
+                        name_start as u32,
+                        name_len as u16,
+                        pushed_ns,
+                    );
+                    self.cur_parent = nid;
+                }
+                Ok(byte_end)
+            }
+
+            $(#[$meta])*
+            #[allow(dead_code)]
+            #[inline(never)]
+            $($qual)? fn $run_fn(&mut self) -> Result<(), FastErr> {
+                let bytes = self.cursor.input.as_bytes();
+                let mut pos = self.cursor.pos;
+                while !self.open.is_empty() {
+                    if pos >= bytes.len() {
+                        self.cursor.pos = pos;
+                        return self.fail_eof();
+                    }
+                    if bytes[pos] != b'<' {
+                        let (adv, is_lt) = $scan_content(&bytes[pos..]);
+                        let end = pos + adv;
+                        if is_lt {
+                            if adv > 0 {
+                                self.tree.push_child(
+                                    self.cur_parent,
+                                    CompactNode {
+                                        kind: KIND_TEXT,
+                                        flags: 0,
+                                        ns_id: NS_NONE,
+                                        parent: IDX_NONE,
+                                        first_child: IDX_NONE,
+                                        last_child: IDX_NONE,
+                                        next_sibling: IDX_NONE,
+                                        prev_sibling: IDX_NONE,
+                                        byte_pos: pos as u32,
+                                        byte_end_pos: end as u32,
+                                        aux1: 0,
+                                        aux2: 0,
+                                    },
+                                );
+                            }
+                            pos = end;
+                        } else {
+                            self.scan_text_slow(pos, end)?;
+                            pos = self.cursor.pos;
+                            continue;
+                        }
+                    }
+                    match bytes.get(pos + 1).copied() {
+                        Some(b'/') => {
+                            let Some(open) = self.open.pop() else {
+                                self.cursor.pos = pos;
+                                return self.fail_wf("Unexpected end tag");
+                            };
+                            self.cur_parent = open.parent_id();
+                            let name_pos = pos + 2;
+                            let expected_len = open.name_len();
+                            let after_name = name_pos + expected_len;
+                            let exp_start = open.name_start();
+                            if after_name < bytes.len()
+                                && bytes[after_name] == b'>'
+                                && eq_same_len(
+                                    &bytes[name_pos..after_name],
+                                    &bytes[exp_start..exp_start + expected_len],
+                                )
+                            {
+                                let byte_end = after_name + 1;
+                                pos = byte_end;
+                                self.tree.nodes[open.node_id() as usize].byte_end_pos =
+                                    byte_end as u32;
+                                if open.pushed_ns() {
+                                    self.pop_ns_scope();
+                                }
+                            } else {
+                                self.cursor.pos = pos;
+                                self.scan_end_element_slow(open)?;
+                                pos = self.cursor.pos;
+                            }
+                        }
+                        Some(b'!') => {
+                            self.cursor.pos = pos;
+                            self.scan_bang()?;
+                            pos = self.cursor.pos;
+                        }
+                        Some(b'?') => {
+                            self.cursor.pos = pos;
+                            self.scan_pi()?;
+                            pos = self.cursor.pos;
+                        }
+                        Some(_) => {
+                            self.$start_fn(&mut pos)?;
+                        }
+                        None => {
+                            self.cursor.pos = pos;
+                            return self.fail_eof();
+                        }
+                    }
+                }
+                self.cursor.pos = pos;
+                Ok(())
+            }
+        }
+    };
+}
+
+impl_compact_hot_paths!(
+    [],
+    run_root_and_content_generic,
+    run_content_generic,
+    scan_start_element_impl_generic,
+    scan_start_element_attrs_generic,
+    scan_tag_name_generic,
+    scan_ncname_generic,
+    scan_attr_dquote_generic,
+    crate::simd::scan_attr_clean,
+    crate::simd::scan_content_clean
+);
+
+#[cfg(target_arch = "x86_64")]
+impl<'a> CompactParser<'a> {
+    /// Append short clean slices into `owned_strings` without libc `memmove` PLT calls.
+    #[inline(always)]
+    fn push_owned_bytes(&mut self, src: &[u8]) {
+        let s = &mut self.tree.owned_strings;
+        let slen = src.len();
+        if slen == 0 {
+            return;
+        }
+        // SAFETY: `src` is a valid UTF-8 subslice of `self.cursor.input`.
+        unsafe {
+            let v = s.as_mut_vec();
+            let cur = v.len();
+            if cur + slen > v.capacity() {
+                v.reserve(slen.max(256));
+            }
+            let dst = v.as_mut_ptr().add(cur);
+            if slen <= 16 {
+                let mut i = 0;
+                while i + 8 <= slen {
+                    (dst.add(i) as *mut u64)
+                        .write_unaligned((src.as_ptr().add(i) as *const u64).read_unaligned());
+                    i += 8;
+                }
+                while i < slen {
+                    *dst.add(i) = *src.get_unchecked(i);
+                    i += 1;
+                }
+            } else {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst, slen);
+            }
+            v.set_len(cur + slen);
+        }
+    }
+
+    /// Block256-accelerated slow text path for predefined entities (`&amp;`,
+    /// `&lt;`, `&gt;`, `&quot;`, `&apos;`): loops over any number of predefined
+    /// entities in the text node using `Block256` with zero out-of-line SIMD
+    /// calls and zero `memmove` PLT overhead.
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
+    #[inline(never)]
+    unsafe fn scan_text_slow_blk(
+        &mut self,
+        blk: &mut crate::simd::Block64,
+        first_start: usize,
+        first_clean_end: usize,
+    ) -> Result<(), FastErr> {
+        let bytes = self.cursor.input.as_bytes();
+        if first_clean_end < bytes.len() && bytes[first_clean_end] == b'&' {
+            let mut cur = first_clean_end;
+            let mut seg_start = first_start;
+            let mut started_owned = false;
+            let mut owned_start = 0usize;
+
+            loop {
+                let rem = &bytes[cur + 1..];
+                let (ch, adv_ent): (u8, usize) = if rem.len() >= 3 {
+                    match rem[0] {
+                        b'a' if rem.starts_with(b"amp;") => (b'&', 5),
+                        b'l' if rem.starts_with(b"lt;") => (b'<', 4),
+                        b'g' if rem.starts_with(b"gt;") => (b'>', 4),
+                        b'q' if rem.starts_with(b"quot;") => (b'"', 6),
+                        b'a' if rem.starts_with(b"apos;") => (b'\'', 6),
+                        _ => (0, 0),
+                    }
+                } else {
+                    (0, 0)
+                };
+                if adv_ent == 0 {
+                    if started_owned {
+                        // Roll back partial owned write and let full `scan_text_slow` handle it.
+                        self.tree.owned_strings.truncate(owned_start);
+                    }
+                    break;
+                }
+                if !started_owned {
+                    self.tree.ensure_owned_capacity(bytes.len() / 16);
+                    owned_start = self.tree.owned_strings.len();
+                    started_owned = true;
+                }
+                if cur > seg_start {
+                    self.push_owned_bytes(&bytes[seg_start..cur]);
+                }
+                // SAFETY: `ch` is ASCII (`&`, `<`, `>`, `"`, `'`).
+                self.tree.owned_strings.as_mut_vec().push(ch);
+
+                let after_ent = cur + adv_ent;
+                let (next_end, is_lt) = blk.scan_content_clean(bytes, after_ent);
+                if is_lt {
+                    if next_end > after_ent {
+                        self.push_owned_bytes(&bytes[after_ent..next_end]);
+                    }
+                    let owned_end = self.tree.owned_strings.len();
+                    if owned_end >= (VAL_OWNED_BIT as usize) {
+                        return Err(FastErr::Overflow);
+                    }
+                    self.tree.push_child(
+                        self.cur_parent,
+                        CompactNode {
+                            kind: KIND_TEXT,
+                            flags: FLAG_OWNED_STR,
+                            ns_id: NS_NONE,
+                            parent: IDX_NONE,
+                            first_child: IDX_NONE,
+                            last_child: IDX_NONE,
+                            next_sibling: IDX_NONE,
+                            prev_sibling: IDX_NONE,
+                            byte_pos: first_start as u32,
+                            byte_end_pos: next_end as u32,
+                            aux1: owned_start as u32,
+                            aux2: (owned_end - owned_start) as u32,
+                        },
+                    );
+                    self.cursor.pos = next_end;
+                    return Ok(());
+                }
+                if next_end < bytes.len() && bytes[next_end] == b'&' {
+                    seg_start = after_ent;
+                    cur = next_end;
+                    continue;
+                }
+                // Hit `\r`, `]`, non-ASCII, or EOF after a predefined entity: roll back and fall back.
+                self.tree.owned_strings.truncate(owned_start);
+                break;
+            }
+        }
+        self.scan_text_slow(first_start, first_clean_end)
+    }
+
+    /// Fast predefined-entity expander for double-quoted attribute values
+    /// (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`), writing directly into
+    /// `self.tree.owned_strings` with ZERO per-attribute `String` allocation.
+    /// Returns `Some((after_closing_quote, val_start, val_len_with_owned_bit))`
+    /// on success, or `None` if a custom/numeric entity or whitespace/control
+    /// normalization requires the full general attribute parser.
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
+    #[inline(never)]
+    unsafe fn scan_attr_entities_blk(
+        &mut self,
+        blk: &mut crate::simd::Block64,
+        val_start: usize,
+        first_amp: usize,
+    ) -> Result<Option<(usize, u32, u32)>, FastErr> {
+        let bytes = self.cursor.input.as_bytes();
+        if first_amp >= bytes.len() || bytes[first_amp] != b'&' {
+            return Ok(None);
+        }
+        self.tree.ensure_owned_capacity(bytes.len() / 16);
+        let owned_start = self.tree.owned_strings.len();
+        let mut cur = first_amp;
+        let mut seg_start = val_start;
+        loop {
+            let rem = &bytes[cur + 1..];
+            let (ch, adv_ent): (u8, usize) = if rem.len() >= 3 {
+                match rem[0] {
+                    b'a' if rem.starts_with(b"amp;") => (b'&', 5),
+                    b'l' if rem.starts_with(b"lt;") => (b'<', 4),
+                    b'g' if rem.starts_with(b"gt;") => (b'>', 4),
+                    b'q' if rem.starts_with(b"quot;") => (b'"', 6),
+                    b'a' if rem.starts_with(b"apos;") => (b'\'', 6),
+                    _ => (0, 0),
+                }
+            } else {
+                (0, 0)
+            };
+            if adv_ent == 0 {
+                self.tree.owned_strings.truncate(owned_start);
+                return Ok(None);
+            }
+            if cur > seg_start {
+                self.push_owned_bytes(&bytes[seg_start..cur]);
+            }
+            self.tree.owned_strings.as_mut_vec().push(ch);
+
+            let after_ent = cur + adv_ent;
+            let (next_end, is_dq) = blk.scan_attr_dquote_clean_pos(bytes, after_ent);
+            if is_dq {
+                if next_end > after_ent {
+                    self.push_owned_bytes(&bytes[after_ent..next_end]);
+                }
+                let owned_end = self.tree.owned_strings.len();
+                if owned_end >= (VAL_OWNED_BIT as usize) {
+                    return Err(FastErr::Overflow);
+                }
+                let olen = (owned_end - owned_start) as u32;
+                return Ok(Some((
+                    next_end + 1,
+                    owned_start as u32,
+                    olen | VAL_OWNED_BIT,
+                )));
+            }
+            if next_end < bytes.len() && bytes[next_end] == b'&' {
+                seg_start = after_ent;
+                cur = next_end;
+                continue;
+            }
+            self.tree.owned_strings.truncate(owned_start);
+            return Ok(None);
+        }
+    }
+
+    /// Block256-accelerated general attribute scanner for elements that contain
+    /// `xmlns:*` declarations or prefixed attributes (`xsi:type="xs:string"`),
+    /// common on SAML `<saml:AttributeValue>` elements. Also fuses leaf
+    /// `<tag xmlns:... attrs...>text</tag>` elements!
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
+    #[inline(never)]
+    unsafe fn scan_start_element_attrs_blk(
+        &mut self,
+        blk: &mut crate::simd::Block64,
+        start_pos: usize,
+        name_start: usize,
+        name_len: usize,
+        tag_colon_u16: u16,
+        mut pos: usize,
+    ) -> Result<usize, FastErr> {
+        let input = self.cursor.input;
+        let bytes = input.as_bytes();
+        let attr_start = self.tree.attrs.len();
+        let ns_decl_start = self.tree.ns_decls.len();
+        let mut any_prefixed_attr = false;
+        let mut attr_count = 0usize;
+
+        loop {
+            if pos >= bytes.len() {
+                self.cursor.pos = pos;
+                return self.fail_eof();
+            }
+            let mut b = bytes[pos];
+            if b <= b' ' {
+                while matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                    pos += 1;
+                    if pos >= bytes.len() {
+                        self.cursor.pos = pos;
+                        return self.fail_eof();
+                    }
+                    b = bytes[pos];
+                }
+            }
+            if b == b'>' || b == b'/' {
+                break;
+            }
+
+            let attr_name_start = pos;
+            if is_ascii_name_start(b) {
+                let (an_end, cont_colon) = blk.scan_name_and_colon_end(bytes, attr_name_start + 1);
+                if an_end + 1 < bytes.len()
+                    && (bytes.as_ptr().add(an_end) as *const u16).read_unaligned()
+                        == u16::from_ne_bytes(*b"=\"")
+                {
+                    let an_len = an_end - attr_name_start;
+                    if an_len > ATTR_NAME_LEN_MAX {
+                        return Err(FastErr::Overflow);
+                    }
+                    let vs = an_end + 2;
+                    if let Some(ve) = blk.scan_attr_dquote_clean(bytes, vs) {
+                        pos = ve + 1;
+                        let is_xmlns = b == b'x'
+                            && an_len >= 5
+                            && &bytes[attr_name_start..attr_name_start + 5] == b"xmlns"
+                            && (an_len == 5 || bytes[attr_name_start + 5] == b':');
+                        if is_xmlns {
+                            self.cursor.pos = pos;
+                            self.handle_xmlns_compact(
+                                &input[attr_name_start..an_end],
+                                attr_name_start,
+                                Cow::Borrowed(&input[vs..ve]),
+                                ns_decl_start,
+                            )?;
+                        } else {
+                            let attr_colon_u8 = if b == b':'
+                                || cont_colon == COLON_NONE
+                                || (cont_colon as usize + 1 == an_len - 1)
+                            {
+                                ATTR_COLON_NONE
+                            } else if ((cont_colon as usize) + 1) < (ATTR_COLON_NONE as usize) {
+                                any_prefixed_attr = true;
+                                (cont_colon + 1) as u8
+                            } else {
+                                return Err(FastErr::Overflow);
+                            };
+                            attr_count += 1;
+                            self.tree.push_attr(CompactAttr::new(
+                                attr_name_start as u32,
+                                an_len,
+                                attr_colon_u8,
+                                vs as u32,
+                                (ve - vs) as u32,
+                                NS_NONE,
+                            ));
+                        }
+                        if pos < bytes.len() {
+                            let nb = bytes[pos];
+                            if nb == b' ' {
+                                pos += 1;
+                                continue;
+                            } else if nb == b'>' || nb == b'/' {
+                                break;
+                            } else if nb != b'\t' && nb != b'\n' && nb != b'\r' {
+                                self.cursor.pos = pos;
+                                return self.fail_wf("Expected whitespace between attributes");
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Fallback to full generic attribute scanner for single quotes,
+            // spaces around `=`, entities in attr values, or Unicode names.
+            self.tree.attrs.truncate(attr_start);
+            self.tree.ns_decls.truncate(ns_decl_start);
+            return self.scan_start_element_attrs_generic(
+                start_pos,
+                name_start,
+                name_len,
+                tag_colon_u16,
+                name_start + name_len,
+            );
+        }
+
+        let self_closing = if bytes[pos] == b'>' {
+            pos += 1;
+            false
+        } else if pos + 1 < bytes.len() && bytes[pos + 1] == b'>' {
+            pos += 2;
+            true
+        } else {
+            self.cursor.pos = pos;
+            return self.fail_parse("Expected '/>'");
+        };
+        let byte_end = pos;
+
+        let attr_end = self.tree.attrs.len();
+        let ns_decl_end = self.tree.ns_decls.len();
+        let ns_decl_count = ns_decl_end - ns_decl_start;
+        if attr_start > ELEM_ATTR_START_MAX || attr_count > ELEM_ATTR_LEN_MAX {
+            return Err(FastErr::Overflow);
+        }
+
+        let pushed_ns = self.ns_aware && ns_decl_count > 0;
+        if pushed_ns {
+            self.ns_scope_marks.push(self.ns_bindings.len() as u32);
+            self.default_ns_stack.push(self.default_ns_id);
+            for i in ns_decl_start..ns_decl_end {
+                let d = self.tree.ns_decls[i];
+                let pfx = d.prefix_bytes(bytes);
+                if pfx.is_empty() {
+                    self.default_ns_id = d.ns_id;
+                } else {
+                    if !self.cache_prefix.is_empty()
+                        && pfx.len() == self.cache_prefix.len()
+                        && eq_same_len(pfx, self.cache_prefix)
+                    {
+                        self.cache_prefix = b"";
+                        self.cache_ns_id = NS_NONE;
+                    }
+                    self.ns_bindings.push(NsBinding {
+                        prefix: pfx,
+                        ns_id: d.ns_id,
+                    });
+                }
+            }
+        }
+
+        let tag_ns_id = if self.ns_aware {
+            if tag_colon_u16 != COLON_NONE {
+                match self.resolve_prefix(
+                    &bytes[name_start..name_start + tag_colon_u16 as usize],
+                    byte_end,
+                ) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        if pushed_ns {
+                            self.pop_ns_scope();
+                        }
+                        return Err(e);
+                    }
+                }
+            } else {
+                self.default_ns_id
+            }
+        } else {
+            NS_NONE
+        };
+
+        if any_prefixed_attr {
+            self.resolve_and_dedup_prefixed_attrs(attr_start, attr_end, byte_end, pushed_ns)?;
+        } else if attr_count > 1 {
+            for i in (attr_start + 1)..attr_end {
+                let a = self.tree.attrs[i];
+                let as_ = a.name_start as usize;
+                let al = a.name_len();
+                for j in attr_start..i {
+                    let ex = self.tree.attrs[j];
+                    if ex.name_len() == al
+                        && eq_same_len(
+                            &bytes[ex.name_start as usize..ex.name_start as usize + al],
+                            &bytes[as_..as_ + al],
+                        )
+                    {
+                        return self.fail_dup_unprefixed_attr(as_, al, byte_end, pushed_ns);
+                    }
+                }
+            }
+        }
+
+        let parent = self.cur_parent;
+        let elem_flags = if ns_decl_count > 0 {
+            FLAG_HAS_NS_DECLS
+        } else {
+            0
+        };
+        let packed_attrs = CompactNode::pack_elem_attrs(attr_start, attr_count);
+        let packed_name = CompactNode::pack_elem_name(name_len as u16, tag_colon_u16);
+
+        // Fused leaf `<tag xmlns:... attrs...>clean_text</tag>` (hits every
+        // `<saml:AttributeValue xmlns:xsi="..." xsi:type="xs:string">...</saml:AttributeValue>`!)
+        if !self_closing && byte_end < bytes.len() && bytes[byte_end] != b'<' {
+            let (text_end, is_lt) = blk.scan_content_clean(bytes, byte_end);
+            if is_lt {
+                let close_after_name = text_end + 2 + name_len;
+                if close_after_name < bytes.len()
+                    && bytes[text_end + 1] == b'/'
+                    && bytes[close_after_name] == b'>'
+                    && eq_same_len(
+                        &bytes[text_end + 2..close_after_name],
+                        &bytes[name_start..name_start + name_len],
+                    )
+                {
+                    let close_end = close_after_name + 1;
+                    let nid = self.tree.push_elem_and_text(
+                        parent,
+                        CompactNode {
+                            kind: KIND_ELEMENT,
+                            flags: elem_flags,
+                            ns_id: tag_ns_id,
+                            parent: IDX_NONE,
+                            first_child: IDX_NONE,
+                            last_child: IDX_NONE,
+                            next_sibling: IDX_NONE,
+                            prev_sibling: IDX_NONE,
+                            byte_pos: start_pos as u32,
+                            byte_end_pos: close_end as u32,
+                            aux1: packed_attrs,
+                            aux2: packed_name,
+                        },
+                        byte_end as u32,
+                        text_end as u32,
+                    );
+                    if ns_decl_count > 0 {
+                        if self.tree.ns_decl_ranges.capacity() == 0 {
+                            self.tree
+                                .ns_decl_ranges
+                                .reserve((input.len() / 512).clamp(16, 128));
+                        }
+                        self.tree.ns_decl_ranges.push(NsDeclRange {
+                            node_id: nid,
+                            start: ns_decl_start as u32,
+                            len: ns_decl_count as u32,
+                        });
+                    }
+                    if pushed_ns {
+                        self.pop_ns_scope();
+                    }
+                    return Ok(close_end);
+                }
+                let nid = self.tree.push_elem_and_text(
+                    parent,
+                    CompactNode {
+                        kind: KIND_ELEMENT,
+                        flags: elem_flags,
+                        ns_id: tag_ns_id,
+                        parent: IDX_NONE,
+                        first_child: IDX_NONE,
+                        last_child: IDX_NONE,
+                        next_sibling: IDX_NONE,
+                        prev_sibling: IDX_NONE,
+                        byte_pos: start_pos as u32,
+                        byte_end_pos: 0,
+                        aux1: packed_attrs,
+                        aux2: packed_name,
+                    },
+                    byte_end as u32,
+                    text_end as u32,
+                );
+                if ns_decl_count > 0 {
+                    if self.tree.ns_decl_ranges.capacity() == 0 {
+                        self.tree
+                            .ns_decl_ranges
+                            .reserve((input.len() / 512).clamp(16, 128));
+                    }
+                    self.tree.ns_decl_ranges.push(NsDeclRange {
+                        node_id: nid,
+                        start: ns_decl_start as u32,
+                        len: ns_decl_count as u32,
+                    });
+                }
+                self.open
+                    .push_open(nid, parent, name_start as u32, name_len as u16, pushed_ns);
+                self.cur_parent = nid;
+                return Ok(text_end);
+            }
+            let nid = self.tree.push_child(
+                parent,
+                CompactNode {
+                    kind: KIND_ELEMENT,
+                    flags: elem_flags,
+                    ns_id: tag_ns_id,
+                    parent: IDX_NONE,
+                    first_child: IDX_NONE,
+                    last_child: IDX_NONE,
+                    next_sibling: IDX_NONE,
+                    prev_sibling: IDX_NONE,
+                    byte_pos: start_pos as u32,
+                    byte_end_pos: 0,
+                    aux1: packed_attrs,
+                    aux2: packed_name,
+                },
+            );
+            if ns_decl_count > 0 {
+                if self.tree.ns_decl_ranges.capacity() == 0 {
+                    self.tree.ns_decl_ranges.reserve(16);
+                }
+                self.tree.ns_decl_ranges.push(NsDeclRange {
+                    node_id: nid,
+                    start: ns_decl_start as u32,
+                    len: ns_decl_count as u32,
+                });
+            }
+            self.open
+                .push_open(nid, parent, name_start as u32, name_len as u16, pushed_ns);
+            self.cur_parent = nid;
+            self.scan_text_slow_blk(blk, byte_end, text_end)?;
+            return Ok(self.cursor.pos);
+        }
+
+        let nid = self.tree.push_child(
+            parent,
+            CompactNode {
+                kind: KIND_ELEMENT,
+                flags: elem_flags,
+                ns_id: tag_ns_id,
+                parent: IDX_NONE,
+                first_child: IDX_NONE,
+                last_child: IDX_NONE,
+                next_sibling: IDX_NONE,
+                prev_sibling: IDX_NONE,
+                byte_pos: start_pos as u32,
+                byte_end_pos: if self_closing { byte_end as u32 } else { 0 },
+                aux1: packed_attrs,
+                aux2: packed_name,
+            },
+        );
+        if ns_decl_count > 0 {
+            if self.tree.ns_decl_ranges.capacity() == 0 {
+                self.tree.ns_decl_ranges.reserve(16);
+            }
+            self.tree.ns_decl_ranges.push(NsDeclRange {
+                node_id: nid,
+                start: ns_decl_start as u32,
+                len: ns_decl_count as u32,
+            });
+        }
+        if self_closing {
+            if pushed_ns {
+                self.pop_ns_scope();
+            }
+        } else {
+            self.open
+                .push_open(nid, parent, name_start as u32, name_len as u16, pushed_ns);
+            self.cur_parent = nid;
+        }
+        Ok(byte_end)
+    }
+
+    /// Unified streaming 256-byte AVX2 bitmask parser loop for x86_64.
+    ///
+    /// Classifies 256 bytes ONCE in `Block256::load_full_256`, then parses
+    /// start tags (0-attr and fast unprefixed attrs sharing one compact post-tag
+    /// path), fused `<tag>text</tag>` leaves, text runs, and closing tags using
+    /// pure integer `tzcnt`/`bzhi` with zero per-token SIMD calls.
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
+    #[inline(never)]
+    unsafe fn run_content_avx2(&mut self) -> Result<(), FastErr> {
+        let bytes = self.cursor.input.as_bytes();
+        let mut blk = crate::simd::Block64::EMPTY;
+        let mut pos = self.cursor.pos;
+
+        while !self.open.is_empty() {
+            if pos >= bytes.len() {
+                self.cursor.pos = pos;
+                return self.fail_eof();
+            }
+
+            if bytes[pos] != b'<' {
+                let (end, is_lt) = blk.scan_content_clean(bytes, pos);
+                if is_lt {
+                    if end > pos {
+                        self.tree.push_child(
+                            self.cur_parent,
+                            CompactNode {
+                                kind: KIND_TEXT,
+                                flags: 0,
+                                ns_id: NS_NONE,
+                                parent: IDX_NONE,
+                                first_child: IDX_NONE,
+                                last_child: IDX_NONE,
+                                next_sibling: IDX_NONE,
+                                prev_sibling: IDX_NONE,
+                                byte_pos: pos as u32,
+                                byte_end_pos: end as u32,
+                                aux1: 0,
+                                aux2: 0,
+                            },
+                        );
+                    }
+                    pos = end;
+                } else {
+                    self.scan_text_slow_blk(&mut blk, pos, end)?;
+                    pos = self.cursor.pos;
+                    continue;
+                }
+            }
+
+            // Here `bytes[pos] == b'<'` is guaranteed.
+            let next_b = match bytes.get(pos + 1).copied() {
+                Some(b) => b,
+                None => {
+                    self.cursor.pos = pos;
+                    return self.fail_eof();
+                }
+            };
+
+            match next_b {
+                b'/' => {
+                    let Some(open) = self.open.pop() else {
+                        self.cursor.pos = pos;
+                        return self.fail_wf("Unexpected end tag");
+                    };
+                    self.cur_parent = open.parent_id();
+                    let name_pos = pos + 2;
+                    let expected_len = open.name_len();
+                    let after_name = name_pos + expected_len;
+                    let exp_start = open.name_start();
+                    if after_name < bytes.len()
+                        && bytes[after_name] == b'>'
+                        && eq_same_len(
+                            &bytes[name_pos..after_name],
+                            &bytes[exp_start..exp_start + expected_len],
+                        )
+                    {
+                        let byte_end = after_name + 1;
+                        pos = byte_end;
+                        self.tree.nodes[open.node_id() as usize].byte_end_pos = byte_end as u32;
+                        if open.pushed_ns() {
+                            self.pop_ns_scope();
+                        }
+                    } else {
+                        self.cursor.pos = pos;
+                        self.scan_end_element_slow(open)?;
+                        pos = self.cursor.pos;
+                    }
+                    continue;
+                }
+                b'!' => {
+                    self.cursor.pos = pos;
+                    self.scan_bang()?;
+                    pos = self.cursor.pos;
+                    continue;
+                }
+                b'?' => {
+                    self.cursor.pos = pos;
+                    self.scan_pi()?;
+                    pos = self.cursor.pos;
+                    continue;
+                }
+                _ => {}
+            }
+
+            // ── Start Element (`<name ...>`) ──────────────────────────────
+            if (self.open.len() as u32) >= self.max_depth {
+                self.cursor.pos = pos;
+                let err = XmlError::parse(
+                    format!(
+                        "Element nesting exceeds maximum depth of {}",
+                        self.max_depth
+                    ),
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+
+            if !is_ascii_name_start(next_b) {
+                self.cursor.pos = pos;
+                self.scan_start_element_generic()?;
+                pos = self.cursor.pos;
+                continue;
+            }
+
+            let start_pos = pos;
+            let name_start = pos + 1;
+            let (name_end, cont_colon) = blk.scan_name_and_colon_end(bytes, name_start + 1);
+            let name_len = name_end - name_start;
+            if name_len > u16::MAX as usize {
+                return Err(FastErr::Overflow);
+            }
+
+            let Some(&nb) = bytes.get(name_end) else {
+                self.cursor.pos = pos;
+                self.scan_start_element_generic()?;
+                pos = self.cursor.pos;
+                continue;
+            };
+
+            if nb != b'>' && nb != b' ' && nb != b'/' {
+                self.cursor.pos = pos;
+                self.scan_start_element_generic()?;
+                pos = self.cursor.pos;
+                continue;
+            }
+
+            let tag_colon_u16 = if next_b == b':'
+                || cont_colon == COLON_NONE
+                || (cont_colon as usize + 1 == name_len - 1)
+            {
+                COLON_NONE
+            } else {
+                cont_colon + 1
+            };
+
+            let byte_end: usize;
+            let self_closing: bool;
+            let packed_attrs: u32;
+
+            if nb == b'>' {
+                byte_end = name_end + 1;
+                self_closing = false;
+                packed_attrs = 0;
+            } else if nb == b' ' {
+                let first_attr_pos = name_end + 1;
+                let mut apos = first_attr_pos;
+                let attr_start = self.tree.attrs.len();
+                let mut attr_avail = self.tree.attrs.capacity() - attr_start;
+                let mut attrs_ptr = self.tree.attrs.as_mut_ptr().add(attr_start);
+                let mut attr_count = 0usize;
+                let mut fast_ok = true;
+
+                loop {
+                    if apos >= bytes.len() {
+                        fast_ok = false;
+                        break;
+                    }
+                    let mut ab = bytes[apos];
+                    if ab == b' ' {
+                        while apos < bytes.len() && bytes[apos] == b' ' {
+                            apos += 1;
+                        }
+                        if apos >= bytes.len() {
+                            fast_ok = false;
+                            break;
+                        }
+                        ab = bytes[apos];
+                    }
+                    if ab == b'>' || ab == b'/' {
+                        break;
+                    }
+                    if ab == b'x' || !((ab | 0x20).wrapping_sub(b'a') < 26 || ab == b'_') {
+                        fast_ok = false;
+                        break;
+                    }
+                    let an_end = blk.scan_ncname_end(bytes, apos + 1);
+                    if an_end + 1 >= bytes.len()
+                        || (bytes.as_ptr().add(an_end) as *const u16).read_unaligned()
+                            != u16::from_ne_bytes(*b"=\"")
+                    {
+                        fast_ok = false;
+                        break;
+                    }
+                    let an_len = an_end - apos;
+                    if an_len > ATTR_NAME_LEN_MAX {
+                        return Err(FastErr::Overflow);
+                    }
+                    let vs = an_end + 2;
+                    let (ve, is_dq) = blk.scan_attr_dquote_clean_pos(bytes, vs);
+                    let (stored_vs, stored_vl, next_apos) = if is_dq {
+                        (vs as u32, (ve - vs) as u32, ve + 1)
+                    } else if let Some((na, svs, svl)) =
+                        self.scan_attr_entities_blk(&mut blk, vs, ve)?
+                    {
+                        (svs, svl, na)
+                    } else {
+                        fast_ok = false;
+                        break;
+                    };
+                    if attr_count == attr_avail {
+                        self.tree.attrs.set_len(attr_start + attr_count);
+                        self.tree.grow_attrs();
+                        attr_avail = self.tree.attrs.capacity() - attr_start;
+                        attrs_ptr = self.tree.attrs.as_mut_ptr().add(attr_start);
+                    }
+                    attrs_ptr.add(attr_count).write(CompactAttr::new(
+                        apos as u32,
+                        an_len,
+                        ATTR_COLON_NONE,
+                        stored_vs,
+                        stored_vl,
+                        NS_NONE,
+                    ));
+                    attr_count += 1;
+                    apos = next_apos;
+                    if apos >= bytes.len() {
+                        fast_ok = false;
+                        break;
+                    }
+                    let after = bytes[apos];
+                    if after == b' ' {
+                        apos += 1;
+                    } else if after == b'>' || after == b'/' {
+                        break;
+                    } else {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+                self.tree.attrs.set_len(attr_start + attr_count);
+
+                if !fast_ok {
+                    self.tree.attrs.truncate(attr_start);
+                    pos = self.scan_start_element_attrs_blk(
+                        &mut blk,
+                        start_pos,
+                        name_start,
+                        name_len,
+                        tag_colon_u16,
+                        first_attr_pos,
+                    )?;
+                    continue;
+                }
+
+                if bytes[apos] == b'>' {
+                    byte_end = apos + 1;
+                    self_closing = false;
+                } else if apos + 1 < bytes.len() && bytes[apos + 1] == b'>' {
+                    byte_end = apos + 2;
+                    self_closing = true;
+                } else {
+                    self.tree.attrs.truncate(attr_start);
+                    pos = self.scan_start_element_attrs_blk(
+                        &mut blk,
+                        start_pos,
+                        name_start,
+                        name_len,
+                        tag_colon_u16,
+                        first_attr_pos,
+                    )?;
+                    continue;
+                }
+
+                if attr_start > ELEM_ATTR_START_MAX || attr_count > ELEM_ATTR_LEN_MAX {
+                    return Err(FastErr::Overflow);
+                }
+
+                if attr_count == 2 {
+                    let a0 = self.tree.attrs[attr_start];
+                    let a1 = self.tree.attrs[attr_start + 1];
+                    let l0 = a0.name_len();
+                    if l0 == a1.name_len()
+                        && eq_same_len(
+                            &bytes[a0.name_start as usize..a0.name_start as usize + l0],
+                            &bytes[a1.name_start as usize..a1.name_start as usize + l0],
+                        )
+                    {
+                        return self.fail_dup_unprefixed_attr(
+                            a1.name_start as usize,
+                            l0,
+                            byte_end,
+                            false,
+                        );
+                    }
+                } else if attr_count > 2 {
+                    let attr_end = attr_start + attr_count;
+                    for i in (attr_start + 1)..attr_end {
+                        let a = self.tree.attrs[i];
+                        let as_ = a.name_start as usize;
+                        let al = a.name_len();
+                        for j in attr_start..i {
+                            let ex = self.tree.attrs[j];
+                            if ex.name_len() == al
+                                && eq_same_len(
+                                    &bytes[ex.name_start as usize..ex.name_start as usize + al],
+                                    &bytes[as_..as_ + al],
+                                )
+                            {
+                                return self.fail_dup_unprefixed_attr(as_, al, byte_end, false);
+                            }
+                        }
+                    }
+                }
+
+                packed_attrs = CompactNode::pack_elem_attrs(attr_start, attr_count);
+            } else {
+                // `nb == b'/'`
+                if name_end + 1 < bytes.len() && bytes[name_end + 1] == b'>' {
+                    byte_end = name_end + 2;
+                    self_closing = true;
+                    packed_attrs = 0;
+                } else {
+                    self.cursor.pos = name_end;
+                    return self.fail_parse("Expected '/>'");
+                }
+            }
+
+            // ── Shared post-start-tag path (0-attr AND attributed elements!) ──
+            let tag_ns_id = if self.ns_aware {
+                if tag_colon_u16 != COLON_NONE {
+                    self.resolve_prefix(
+                        &bytes[name_start..name_start + tag_colon_u16 as usize],
+                        byte_end,
+                    )?
+                } else {
+                    self.default_ns_id
+                }
+            } else {
+                NS_NONE
+            };
+
+            let parent = self.cur_parent;
+            let packed_name = CompactNode::pack_elem_name(name_len as u16, tag_colon_u16);
+
+            if !self_closing && byte_end < bytes.len() && bytes[byte_end] != b'<' {
+                let (text_end, is_lt) = blk.scan_content_clean(bytes, byte_end);
+                if is_lt {
+                    let close_after_name = text_end + 2 + name_len;
+                    if close_after_name < bytes.len()
+                        && bytes[text_end + 1] == b'/'
+                        && bytes[close_after_name] == b'>'
+                        && eq_same_len(
+                            &bytes[text_end + 2..close_after_name],
+                            &bytes[name_start..name_start + name_len],
+                        )
+                    {
+                        let close_end = close_after_name + 1;
+                        self.tree.push_elem_and_text(
+                            parent,
+                            CompactNode {
+                                kind: KIND_ELEMENT,
+                                flags: 0,
+                                ns_id: tag_ns_id,
+                                parent: IDX_NONE,
+                                first_child: IDX_NONE,
+                                last_child: IDX_NONE,
+                                next_sibling: IDX_NONE,
+                                prev_sibling: IDX_NONE,
+                                byte_pos: start_pos as u32,
+                                byte_end_pos: close_end as u32,
+                                aux1: packed_attrs,
+                                aux2: packed_name,
+                            },
+                            byte_end as u32,
+                            text_end as u32,
+                        );
+                        pos = close_end;
+                        continue;
+                    }
+                    let nid = self.tree.push_elem_and_text(
+                        parent,
+                        CompactNode {
+                            kind: KIND_ELEMENT,
+                            flags: 0,
+                            ns_id: tag_ns_id,
+                            parent: IDX_NONE,
+                            first_child: IDX_NONE,
+                            last_child: IDX_NONE,
+                            next_sibling: IDX_NONE,
+                            prev_sibling: IDX_NONE,
+                            byte_pos: start_pos as u32,
+                            byte_end_pos: 0,
+                            aux1: packed_attrs,
+                            aux2: packed_name,
+                        },
+                        byte_end as u32,
+                        text_end as u32,
+                    );
+                    self.open
+                        .push_open(nid, parent, name_start as u32, name_len as u16, false);
+                    self.cur_parent = nid;
+                    pos = text_end;
+                    continue;
+                } else {
+                    let nid = self.tree.push_child(
+                        parent,
+                        CompactNode {
+                            kind: KIND_ELEMENT,
+                            flags: 0,
+                            ns_id: tag_ns_id,
+                            parent: IDX_NONE,
+                            first_child: IDX_NONE,
+                            last_child: IDX_NONE,
+                            next_sibling: IDX_NONE,
+                            prev_sibling: IDX_NONE,
+                            byte_pos: start_pos as u32,
+                            byte_end_pos: 0,
+                            aux1: packed_attrs,
+                            aux2: packed_name,
+                        },
+                    );
+                    self.open
+                        .push_open(nid, parent, name_start as u32, name_len as u16, false);
+                    self.cur_parent = nid;
+                    self.scan_text_slow_blk(&mut blk, byte_end, text_end)?;
+                    pos = self.cursor.pos;
+                    continue;
+                }
+            }
+
+            let nid = self.tree.push_child(
+                parent,
+                CompactNode {
+                    kind: KIND_ELEMENT,
+                    flags: 0,
+                    ns_id: tag_ns_id,
+                    parent: IDX_NONE,
+                    first_child: IDX_NONE,
+                    last_child: IDX_NONE,
+                    next_sibling: IDX_NONE,
+                    prev_sibling: IDX_NONE,
+                    byte_pos: start_pos as u32,
+                    byte_end_pos: if self_closing { byte_end as u32 } else { 0 },
+                    aux1: packed_attrs,
+                    aux2: packed_name,
+                },
+            );
+            if !self_closing {
+                self.open
+                    .push_open(nid, parent, name_start as u32, name_len as u16, false);
+                self.cur_parent = nid;
+            }
+            pos = byte_end;
+        }
+        self.cursor.pos = pos;
+        Ok(())
+    }
+}
+
+/// Parse an XML document directly into a flat, low-allocation [`CompactTree`].
+/// Returns [`CompactOutcome::Overflow`] only if the input exceeds compact
+/// index bounds (`>= 2 GiB`, `> 1023` attrs on one element, etc.).
+pub(crate) fn parse_compact<'a>(
+    input: &'a str,
+    namespace_aware: bool,
+    max_depth: u32,
+    max_entity_expansion: usize,
+    forbid_dtd: bool,
+    forbid_entities: bool,
+) -> CompactOutcome<'a> {
+    if input.len() >= (VAL_OWNED_BIT as usize) {
+        return CompactOutcome::Overflow;
+    }
+    let node_cap = if input.len() >= 256 * 1024 {
+        input.len() / 14
+    } else {
+        (input.len() / 28).max(16)
+    };
+    let attr_cap = (input.len() / 40).max(8);
+    let mut parser = CompactParser {
+        cursor: Cursor::new(input),
+        tree: CompactTree::with_capacity(node_cap, attr_cap),
+        xml_declaration: None,
+        doctype: None,
+        ns_aware: namespace_aware,
+        max_depth,
+        forbid_dtd,
+        forbid_entities,
+        seen_doctype: false,
+        entities: EntityMap::default(),
+        entity_cache: EntityCache::default(),
+        entity_budget: max_entity_expansion,
+        cur_parent: 0,
+        open: InlineStack::new(CompactOpen::ZERO),
+        ns_bindings: InlineStack::new(NsBinding::EMPTY),
+        ns_scope_marks: InlineStack::new(0),
+        default_ns_id: NS_NONE,
+        default_ns_stack: InlineStack::new(NS_NONE),
+        cache_prefix: b"",
+        cache_ns_id: NS_NONE,
+        last_error: None,
+    };
+
+    match parser.run() {
+        Ok(()) => {
+            let doc =
+                Document::from_compact(input, parser.tree, parser.xml_declaration, parser.doctype);
+            if doc.document_element().is_none() {
+                return CompactOutcome::Err(XmlError::well_formedness(
+                    "Document must have a root element",
+                    0,
+                    0,
+                ));
+            }
+            CompactOutcome::Ok(doc)
+        }
+        Err(FastErr::Xml) => {
+            CompactOutcome::Err(parser.last_error.take().unwrap_or(XmlError::UnexpectedEof))
+        }
+        Err(FastErr::Overflow) => CompactOutcome::Overflow,
+    }
+}

@@ -23,6 +23,20 @@
 pub(crate) fn scan_content_delimiters(data: &[u8]) -> (usize, bool) {
     #[cfg(target_arch = "x86_64")]
     {
+        #[cfg(target_feature = "avx2")]
+        {
+            if data.len() >= 32 {
+                // SAFETY: AVX2 enabled at compile time.
+                return unsafe { scan_content_avx2(data) };
+            }
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if data.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime.
+                return unsafe { scan_content_avx2(data) };
+            }
+        }
         // SAFETY: SSE2 is guaranteed on all x86_64 processors.
         unsafe { scan_content_sse2(data) }
     }
@@ -40,12 +54,95 @@ pub(crate) fn scan_content_delimiters(data: &[u8]) -> (usize, bool) {
 pub(crate) fn scan_attr_delimiters(data: &[u8], quote: u8) -> (usize, bool) {
     #[cfg(target_arch = "x86_64")]
     {
+        #[cfg(target_feature = "avx2")]
+        {
+            if data.len() >= 32 {
+                // SAFETY: AVX2 enabled at compile time.
+                return unsafe { scan_attr_avx2(data, quote) };
+            }
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if data.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime.
+                return unsafe { scan_attr_avx2(data, quote) };
+            }
+        }
         // SAFETY: SSE2 is guaranteed on all x86_64 processors.
         unsafe { scan_attr_sse2(data, quote) }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         scan_attr_scalar(data, quote)
+    }
+}
+
+/// Fast-path attribute value scanner: returns `Some(len)` iff `data[..len]`
+/// consists exclusively of clean printable ASCII bytes (no `&`, `<`, `< 0x20`,
+/// or `>= 0x80`) terminated immediately by `quote` at `data[len]`.
+///
+/// Returns `None` if an entity (`&`), illegal `<`, control char, non-ASCII byte,
+/// or EOF is encountered first — letting the caller fall back to the general
+/// attribute parser without reloading `data[len]` on the common clean path.
+#[inline(always)]
+pub(crate) fn scan_attr_clean(data: &[u8], quote: u8) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(target_feature = "avx2")]
+        {
+            if data.len() >= 32 {
+                // SAFETY: AVX2 enabled at compile time.
+                return unsafe { scan_attr_clean_avx2(data, quote) };
+            }
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if data.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime.
+                return unsafe { scan_attr_clean_avx2(data, quote) };
+            }
+        }
+        // SAFETY: SSE2 is guaranteed on all x86_64 processors.
+        unsafe { scan_attr_clean_sse2(data, quote) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        scan_attr_clean_scalar(data, quote)
+    }
+}
+
+/// Fast-path text content scanner: returns `(len, stopped_at_lt)`.
+///
+/// `data[..len]` is guaranteed to contain exclusively valid XML ASCII bytes
+/// (`0x20..=0x7F`, `\t`, `\n`, excluding `<`, `&`, `]`). `stopped_at_lt` is
+/// `true` iff `len < data.len() && data[len] == b'<'`.
+///
+/// When `stopped_at_lt` is `false`, `data[..len]` is still guaranteed clean, so
+/// `scan_text_slow` can resume directly at `len` without rescanning!
+#[inline(always)]
+pub(crate) fn scan_content_clean(data: &[u8]) -> (usize, bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(target_feature = "avx2")]
+        {
+            if data.len() >= 32 {
+                // SAFETY: AVX2 enabled at compile time.
+                return unsafe { scan_content_clean_avx2(data) };
+            }
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if data.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime.
+                return unsafe { scan_content_clean_avx2(data) };
+            }
+        }
+        // SAFETY: SSE2 is guaranteed on all x86_64 processors.
+        unsafe { scan_content_clean_sse2(data) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        scan_content_clean_scalar(data)
     }
 }
 
@@ -95,8 +192,20 @@ pub(crate) fn scan_escape_run(data: &[u8], is_attr: bool) -> usize {
 pub(crate) fn scan_ncname_continuation(data: &[u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: SSE2 is guaranteed on all x86_64 processors.
-        unsafe { scan_name_like_continuation_sse2::<false>(data) }
+        #[cfg(target_feature = "ssse3")]
+        {
+            // SAFETY: SSSE3 enabled at compile time.
+            unsafe { scan_name_like_continuation_ssse3::<false>(data) }
+        }
+        #[cfg(not(target_feature = "ssse3"))]
+        {
+            if data.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+                // SAFETY: SSSE3 detected at runtime.
+                return unsafe { scan_name_like_continuation_ssse3::<false>(data) };
+            }
+            // SAFETY: SSE2 is guaranteed on all x86_64 processors.
+            unsafe { scan_name_like_continuation_sse2::<false>(data) }
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -107,12 +216,25 @@ pub(crate) fn scan_ncname_continuation(data: &[u8]) -> usize {
 /// Length of the leading run of ASCII XML Name continuation characters
 /// (`[0-9A-Za-z_.:-]`). Non-ASCII bytes stop the run so the parser can fall
 /// through to the full Unicode `NameChar` production.
+#[cfg(any(test, feature = "fuzzing"))]
 #[inline(always)]
 pub(crate) fn scan_name_continuation(data: &[u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: SSE2 is guaranteed on all x86_64 processors.
-        unsafe { scan_name_like_continuation_sse2::<true>(data) }
+        #[cfg(target_feature = "ssse3")]
+        {
+            // SAFETY: SSSE3 enabled at compile time.
+            unsafe { scan_name_like_continuation_ssse3::<true>(data) }
+        }
+        #[cfg(not(target_feature = "ssse3"))]
+        {
+            if data.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+                // SAFETY: SSSE3 detected at runtime.
+                return unsafe { scan_name_like_continuation_ssse3::<true>(data) };
+            }
+            // SAFETY: SSE2 is guaranteed on all x86_64 processors.
+            unsafe { scan_name_like_continuation_sse2::<true>(data) }
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -120,8 +242,561 @@ pub(crate) fn scan_name_continuation(data: &[u8]) -> usize {
     }
 }
 
+/// Scan ASCII XML Name continuation characters (`[0-9A-Za-z_.:-]`) AND record
+/// the offset of the first `:` encountered within the scanned prefix (or
+/// `usize::MAX` if none).
+///
+/// Uses 32-byte AVX2 `vpshufb` when available (finishing 100% of SAML tag and
+/// attribute names in a single iteration!), falling back to 16-byte SSSE3/SSE2.
+#[inline(always)]
+pub(crate) fn scan_name_continuation_and_colon(data: &[u8]) -> (usize, usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(target_feature = "avx2")]
+        {
+            if data.len() >= 32 {
+                // SAFETY: AVX2 enabled at compile time.
+                return unsafe { scan_name_and_colon_avx2(data) };
+            }
+            // SAFETY: SSSE3 is implied by AVX2.
+            unsafe { scan_name_and_colon_ssse3(data) }
+        }
+        #[cfg(all(not(target_feature = "avx2"), target_feature = "ssse3"))]
+        {
+            if data.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime.
+                return unsafe { scan_name_and_colon_avx2(data) };
+            }
+            // SAFETY: SSSE3 enabled at compile time.
+            return unsafe { scan_name_and_colon_ssse3(data) };
+        }
+        #[cfg(not(target_feature = "ssse3"))]
+        {
+            if data.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime.
+                return unsafe { scan_name_and_colon_avx2(data) };
+            }
+            if data.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+                // SAFETY: SSSE3 detected at runtime.
+                return unsafe { scan_name_and_colon_ssse3(data) };
+            }
+            // SAFETY: SSE2 is guaranteed on all x86_64 processors.
+            unsafe { scan_name_and_colon_sse2(data) }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        scan_name_and_colon_scalar(data)
+    }
+}
+
+/// Bit flag returned in the top bit of `colon_and_flag` by
+/// [`scan_name_continuation_and_colon_flagged`] when the stopping byte at
+/// `data[len]` is non-ASCII (`>= 0x80`).
+pub(crate) const NAME_STOP_NON_ASCII: usize = 1usize << (usize::BITS - 1);
+
+/// Same as [`scan_name_continuation_and_colon`], except the top bit of the
+/// second tuple element is set (`NAME_STOP_NON_ASCII`) if and only if
+/// `len < data.len() && data[len] >= 0x80`. Eliminates a data-dependent
+/// memory reload of `data[len]` in `scan_name_fast`.
+#[inline(always)]
+pub(crate) fn scan_name_continuation_and_colon_flagged(data: &[u8]) -> (usize, usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(target_feature = "avx2")]
+        {
+            if data.len() >= 32 {
+                // SAFETY: AVX2 enabled at compile time.
+                return unsafe { scan_name_and_colon_avx2_flagged(data) };
+            }
+            // SAFETY: SSSE3 is implied by AVX2.
+            unsafe { scan_name_and_colon_ssse3_flagged(data) }
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if data.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                return unsafe { scan_name_and_colon_avx2_flagged(data) };
+            }
+            if data.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+                return unsafe { scan_name_and_colon_ssse3_flagged(data) };
+            }
+            let (len, colon) = unsafe { scan_name_and_colon_sse2(data) };
+            let flag = if len < data.len() && data[len] >= 0x80 {
+                NAME_STOP_NON_ASCII
+            } else {
+                0
+            };
+            let c = if colon == usize::MAX {
+                !NAME_STOP_NON_ASCII
+            } else {
+                colon
+            };
+            (len, c | flag)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let (len, colon) = scan_name_and_colon_scalar(data);
+        let flag = if len < data.len() && data[len] >= 0x80 {
+            NAME_STOP_NON_ASCII
+        } else {
+            0
+        };
+        let c = if colon == usize::MAX {
+            !NAME_STOP_NON_ASCII
+        } else {
+            colon
+        };
+        (len, c | flag)
+    }
+}
+
+/// 40-byte streaming 64-byte AVX2 structural bitmask window.
+///
+/// Classifies 64 input bytes in a single branchless, stack-frame-free AVX2 call
+/// into FOUR `u64` bitmasks (only 8 `vpmovmskb` instructions per 64 bytes, zero
+/// callee-saved register spills, zero stack padding on the hot path):
+/// - `non_name`: bytes NOT in `[0-9A-Za-z_.:-]`
+/// - `colon`: bytes equal to `':'`
+/// - `stop_text`: bytes stopping clean text (`<`, `&`, `]`, `\r`, illegal ctrl, `>= 0x80`)
+/// - `stop_attr`: bytes stopping clean double-quoted attr (`"`, `&`, `<`, `< 0x20`, `>= 0x80`)
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Block64 {
+    /// Byte offset in `input` corresponding to bit 0 of every mask.
+    /// Initialized to `usize::MAX - 64` so the first `ensure()` always loads.
+    pub base: usize,
+    pub non_name: u64,
+    pub colon: u64,
+    pub stop_text: u64,
+    pub stop_attr: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Block64 {
+    pub const EMPTY: Self = Block64 {
+        base: usize::MAX - 64,
+        non_name: 0,
+        colon: 0,
+        stop_text: 0,
+        stop_attr: 0,
+    };
+
+    /// Ensure `pos` lies inside `[self.base, self.base + 64)`.
+    /// Caller must guarantee `pos < bytes.len()`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn ensure(&mut self, bytes: &[u8], pos: usize) {
+        if pos.wrapping_sub(self.base) >= 64 {
+            if pos + 64 <= bytes.len() {
+                self.load_full_64(bytes.as_ptr().add(pos), pos);
+            } else {
+                self.load_tail_64(bytes, pos);
+            }
+        }
+    }
+
+    /// Cold EOF tail loader: copies remaining `< 64` bytes into a zero-padded
+    /// stack buffer and reuses `load_full_64`. `0x00` padding sets `non_name`,
+    /// `stop_text`, and `stop_attr` at and beyond EOF while clearing `colon`.
+    #[target_feature(enable = "avx2")]
+    #[cold]
+    #[inline(never)]
+    unsafe fn load_tail_64(&mut self, bytes: &[u8], pos: usize) {
+        let mut pad = [0u8; 64];
+        let rem = bytes.len().saturating_sub(pos);
+        if rem > 0 {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().add(pos), pad.as_mut_ptr(), rem);
+        }
+        self.load_full_64(pad.as_ptr(), pos);
+    }
+
+    /// Branchless, zero-stack-frame AVX2 classifier over 64 contiguous readable
+    /// bytes at `ptr`. Uses shared nibble extraction and dual `vpshufb` LUTs
+    /// (one for `NameChar`, one for text/attribute stop characters) to produce
+    /// all 4 structural bitmasks in 8 `vpmovmskb` instructions.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    unsafe fn load_full_64(&mut self, ptr: *const u8, pos: usize) {
+        use std::arch::x86_64::*;
+
+        #[repr(C, align(32))]
+        struct A32([i8; 32]);
+
+        const fn dup16(a: [i8; 16]) -> [i8; 32] {
+            let mut out = [0i8; 32];
+            let mut i = 0;
+            while i < 16 {
+                out[i] = a[i];
+                out[i + 16] = a[i];
+                i += 1;
+            }
+            out
+        }
+
+        // ASCII XML NameChar continuation LUT (`[0-9A-Za-z_.:-]`).
+        const LO_NAME_16: [i8; 16] = [
+            0x02 | 0x08,
+            0x02 | 0x04 | 0x08,
+            0x02 | 0x04 | 0x08,
+            0x02 | 0x04 | 0x08,
+            0x02 | 0x04 | 0x08,
+            0x02 | 0x04 | 0x08,
+            0x02 | 0x04 | 0x08,
+            0x02 | 0x04 | 0x08,
+            0x02 | 0x04 | 0x08,
+            0x02 | 0x04 | 0x08,
+            0x02 | 0x04 | 0x08,
+            0x04,
+            0x04,
+            0x01 | 0x04,
+            0x01 | 0x04,
+            0x04 | 0x10,
+        ];
+        const HI_NAME_16: [i8; 16] = [
+            0x00, 0x00, 0x01, 0x02, 0x04, 0x18, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+
+        // ASCII stop-character LUT for `stop_text` and `stop_attr` simultaneously:
+        //   0x01: 0x00..=0x08, 0x0B..=0x0F (both)
+        //   0x02: 0x09 '\t', 0x0A '\n'     (stop_attr only)
+        //   0x04: 0x22 '"'                 (stop_attr only)
+        //   0x08: 0x26 '&'                 (both)
+        //   0x10: 0x3C '<'                 (both)
+        //   0x20: 0x5D ']'                 (stop_text only)
+        //   0x40: 0x10..=0x1F              (both)
+        //   0x80: 0x80..=0xFF via `c & 0x80` (both)
+        const LO_SP_16: [i8; 16] = [
+            0x01 | 0x40,
+            0x01 | 0x40,
+            0x01 | 0x40 | 0x04,
+            0x01 | 0x40,
+            0x01 | 0x40,
+            0x01 | 0x40,
+            0x01 | 0x40 | 0x08,
+            0x01 | 0x40,
+            0x01 | 0x40,
+            0x02 | 0x40,
+            0x02 | 0x40,
+            0x01 | 0x40,
+            0x01 | 0x40 | 0x10,
+            0x01 | 0x40 | 0x20,
+            0x01 | 0x40,
+            0x01 | 0x40,
+        ];
+        const HI_SP_16: [i8; 16] = [
+            0x01 | 0x02,
+            0x40,
+            0x04 | 0x08,
+            0x10,
+            0x00,
+            0x20,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ];
+
+        static LO_NAME: A32 = A32(dup16(LO_NAME_16));
+        static HI_NAME: A32 = A32(dup16(HI_NAME_16));
+        static LO_SP: A32 = A32(dup16(LO_SP_16));
+        static HI_SP: A32 = A32(dup16(HI_SP_16));
+        static MASK_0F: A32 = A32([0x0F; 32]);
+        static MASK_80: A32 = A32([0x80u8 as i8; 32]);
+        static MASK_ST: A32 = A32([0xF9u8 as i8; 32]); // all except 0x02 (\t,\n) and 0x04 (")
+        static MASK_SA: A32 = A32([0xDFu8 as i8; 32]); // all except 0x20 (])
+        static V_COLON: A32 = A32([b':' as i8; 32]);
+
+        let lo_name = _mm256_load_si256(LO_NAME.0.as_ptr() as *const __m256i);
+        let hi_name = _mm256_load_si256(HI_NAME.0.as_ptr() as *const __m256i);
+        let lo_sp = _mm256_load_si256(LO_SP.0.as_ptr() as *const __m256i);
+        let hi_sp = _mm256_load_si256(HI_SP.0.as_ptr() as *const __m256i);
+        let mask_0f = _mm256_load_si256(MASK_0F.0.as_ptr() as *const __m256i);
+        let mask_80 = _mm256_load_si256(MASK_80.0.as_ptr() as *const __m256i);
+        let mask_st = _mm256_load_si256(MASK_ST.0.as_ptr() as *const __m256i);
+        let mask_sa = _mm256_load_si256(MASK_SA.0.as_ptr() as *const __m256i);
+        let v_colon = _mm256_load_si256(V_COLON.0.as_ptr() as *const __m256i);
+        let zero = _mm256_setzero_si256();
+
+        // First 32 bytes (c0)
+        let c0 = _mm256_loadu_si256(ptr as *const __m256i);
+        let hi_idx0 = _mm256_and_si256(_mm256_srli_epi16(c0, 4), mask_0f);
+        let nn0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(
+            _mm256_and_si256(
+                _mm256_shuffle_epi8(lo_name, c0),
+                _mm256_shuffle_epi8(hi_name, hi_idx0),
+            ),
+            zero,
+        )) as u32;
+        let col0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(c0, v_colon)) as u32;
+        let sp0 = _mm256_or_si256(
+            _mm256_and_si256(
+                _mm256_shuffle_epi8(lo_sp, c0),
+                _mm256_shuffle_epi8(hi_sp, hi_idx0),
+            ),
+            _mm256_and_si256(c0, mask_80),
+        );
+        let st0_clean =
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(sp0, mask_st), zero)) as u32;
+        let sa0_clean =
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(sp0, mask_sa), zero)) as u32;
+
+        // Second 32 bytes (c1)
+        let c1 = _mm256_loadu_si256(ptr.add(32) as *const __m256i);
+        let hi_idx1 = _mm256_and_si256(_mm256_srli_epi16(c1, 4), mask_0f);
+        let nn1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(
+            _mm256_and_si256(
+                _mm256_shuffle_epi8(lo_name, c1),
+                _mm256_shuffle_epi8(hi_name, hi_idx1),
+            ),
+            zero,
+        )) as u32;
+        let col1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(c1, v_colon)) as u32;
+        let sp1 = _mm256_or_si256(
+            _mm256_and_si256(
+                _mm256_shuffle_epi8(lo_sp, c1),
+                _mm256_shuffle_epi8(hi_sp, hi_idx1),
+            ),
+            _mm256_and_si256(c1, mask_80),
+        );
+        let st1_clean =
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(sp1, mask_st), zero)) as u32;
+        let sa1_clean =
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(sp1, mask_sa), zero)) as u32;
+
+        self.base = pos;
+        self.non_name = (nn0 as u64) | ((nn1 as u64) << 32);
+        self.colon = (col0 as u64) | ((col1 as u64) << 32);
+        self.stop_text = !((st0_clean as u64) | ((st1_clean as u64) << 32));
+        self.stop_attr = !((sa0_clean as u64) | ((sa1_clean as u64) << 32));
+    }
+
+    /// Scan clean text content starting at `pos`: returns `(end_pos, stopped_at_lt)`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn scan_content_clean(&mut self, bytes: &[u8], pos: usize) -> (usize, bool) {
+        let off = pos.wrapping_sub(self.base);
+        if off < 64 {
+            let stop = self.stop_text >> off;
+            if stop != 0 {
+                let end = pos + stop.trailing_zeros() as usize;
+                let is_lt = end < bytes.len() && *bytes.get_unchecked(end) == b'<';
+                return (end, is_lt);
+            }
+        }
+        self.scan_content_clean_slow(bytes, pos)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[cold]
+    #[inline(never)]
+    unsafe fn scan_content_clean_slow(&mut self, bytes: &[u8], mut pos: usize) -> (usize, bool) {
+        if pos.wrapping_sub(self.base) < 64 {
+            pos = self.base + 64;
+        }
+        loop {
+            if pos >= bytes.len() {
+                return (pos, false);
+            }
+            self.ensure(bytes, pos);
+            let off = pos - self.base;
+            let stop = self.stop_text >> off;
+            if stop != 0 {
+                let end = pos + stop.trailing_zeros() as usize;
+                let is_lt = end < bytes.len() && *bytes.get_unchecked(end) == b'<';
+                return (end, is_lt);
+            }
+            pos = self.base + 64;
+        }
+    }
+
+    /// Scan a clean double-quoted attribute value starting at `pos` (right after `"`):
+    /// returns `(end_pos, stopped_at_dquote)`. `bytes[pos..end_pos]` is guaranteed
+    /// clean printable ASCII so entity-bearing attributes can resume directly at `end_pos`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn scan_attr_dquote_clean_pos(&mut self, bytes: &[u8], pos: usize) -> (usize, bool) {
+        let off = pos.wrapping_sub(self.base);
+        if off < 64 {
+            let stop = self.stop_attr >> off;
+            if stop != 0 {
+                let end = pos + stop.trailing_zeros() as usize;
+                let is_dq = end < bytes.len() && *bytes.get_unchecked(end) == b'"';
+                return (end, is_dq);
+            }
+        }
+        self.scan_attr_dquote_clean_pos_slow(bytes, pos)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[cold]
+    #[inline(never)]
+    unsafe fn scan_attr_dquote_clean_pos_slow(
+        &mut self,
+        bytes: &[u8],
+        mut pos: usize,
+    ) -> (usize, bool) {
+        if pos.wrapping_sub(self.base) < 64 {
+            pos = self.base + 64;
+        }
+        loop {
+            if pos >= bytes.len() {
+                return (pos, false);
+            }
+            self.ensure(bytes, pos);
+            let off = pos - self.base;
+            let stop = self.stop_attr >> off;
+            if stop != 0 {
+                let end = pos + stop.trailing_zeros() as usize;
+                let is_dq = end < bytes.len() && *bytes.get_unchecked(end) == b'"';
+                return (end, is_dq);
+            }
+            pos = self.base + 64;
+        }
+    }
+
+    /// Scan a clean double-quoted attribute value starting at `pos` (right after `"`):
+    /// returns `Some(val_end)` if terminated cleanly by `"`, or `None` otherwise.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn scan_attr_dquote_clean(&mut self, bytes: &[u8], pos: usize) -> Option<usize> {
+        let (end, ok) = self.scan_attr_dquote_clean_pos(bytes, pos);
+        if ok {
+            Some(end)
+        } else {
+            None
+        }
+    }
+
+    /// Scan ASCII NCName continuation bytes (`[0-9A-Za-z_.-]`, NO `:`) starting at `pos`:
+    /// returns `end_pos`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn scan_ncname_end(&mut self, bytes: &[u8], pos: usize) -> usize {
+        let off = pos.wrapping_sub(self.base);
+        if off < 64 {
+            let stop = (self.non_name | self.colon) >> off;
+            if stop != 0 {
+                return pos + stop.trailing_zeros() as usize;
+            }
+        }
+        self.scan_ncname_end_slow(bytes, pos)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[cold]
+    #[inline(never)]
+    unsafe fn scan_ncname_end_slow(&mut self, bytes: &[u8], mut pos: usize) -> usize {
+        if pos.wrapping_sub(self.base) < 64 {
+            pos = self.base + 64;
+        }
+        loop {
+            if pos >= bytes.len() {
+                return pos;
+            }
+            self.ensure(bytes, pos);
+            let off = pos - self.base;
+            let stop = (self.non_name | self.colon) >> off;
+            if stop != 0 {
+                return pos + stop.trailing_zeros() as usize;
+            }
+            pos = self.base + 64;
+        }
+    }
+
+    /// Scan ASCII XML Name continuation bytes (`[0-9A-Za-z_.:-]`) starting at `start`:
+    /// returns `(end_pos, first_colon_rel_u16)` where `first_colon_rel_u16` is the
+    /// 0-based offset of the first `:` relative to `start`, or `u16::MAX`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn scan_name_and_colon_end(&mut self, bytes: &[u8], start: usize) -> (usize, u16) {
+        let off = start.wrapping_sub(self.base);
+        if off < 64 {
+            let stop = self.non_name >> off;
+            if stop != 0 {
+                let d = stop.trailing_zeros() as usize;
+                let cm = (self.colon >> off) & ((1u64 << d).wrapping_sub(1));
+                let colon = if cm != 0 {
+                    cm.trailing_zeros() as u16
+                } else {
+                    u16::MAX
+                };
+                return (start + d, colon);
+            }
+        }
+        self.scan_name_and_colon_end_slow(bytes, start)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[cold]
+    #[inline(never)]
+    unsafe fn scan_name_and_colon_end_slow(&mut self, bytes: &[u8], start: usize) -> (usize, u16) {
+        if start >= bytes.len() {
+            return (start, u16::MAX);
+        }
+        self.ensure(bytes, start);
+        let off = start - self.base;
+        let stop = self.non_name >> off;
+        let col_shifted = self.colon >> off;
+        if stop != 0 {
+            let d = stop.trailing_zeros() as usize;
+            let cm = col_shifted & ((1u64 << d).wrapping_sub(1));
+            let colon = if cm != 0 {
+                cm.trailing_zeros() as u16
+            } else {
+                u16::MAX
+            };
+            return (start + d, colon);
+        }
+        let mut first_colon = if col_shifted != 0 {
+            col_shifted.trailing_zeros() as u16
+        } else {
+            u16::MAX
+        };
+        let mut pos = self.base + 64;
+        loop {
+            if pos >= bytes.len() {
+                return (pos, first_colon);
+            }
+            self.ensure(bytes, pos);
+            let off = pos - self.base;
+            let stop = self.non_name >> off;
+            let col_shifted = self.colon >> off;
+            if stop != 0 {
+                let d = stop.trailing_zeros() as usize;
+                if first_colon == u16::MAX {
+                    let cm = col_shifted & ((1u64 << d).wrapping_sub(1));
+                    if cm != 0 {
+                        let rel_c = (pos - start) + cm.trailing_zeros() as usize;
+                        if rel_c < u16::MAX as usize {
+                            first_colon = rel_c as u16;
+                        }
+                    }
+                }
+                return (pos + d, first_colon);
+            }
+            if first_colon == u16::MAX && col_shifted != 0 {
+                let rel_c = (pos - start) + col_shifted.trailing_zeros() as usize;
+                if rel_c < u16::MAX as usize {
+                    first_colon = rel_c as u16;
+                }
+            }
+            pos = self.base + 64;
+        }
+    }
+}
+
 /// Scalar fallback / tail scan for XML name-like continuation scanners. The
-/// byte classification is the reference the SSE2 path must match exactly.
+/// byte classification is the reference the SIMD paths must match exactly.
+#[inline]
 fn scan_name_like_continuation_scalar<const ALLOW_COLON: bool>(data: &[u8]) -> usize {
     let mut pos = 0;
     while pos < data.len() {
@@ -137,52 +812,61 @@ fn scan_name_like_continuation_scalar<const ALLOW_COLON: bool>(data: &[u8]) -> u
     pos
 }
 
-#[cfg(target_arch = "x86_64")]
+#[inline]
+fn scan_name_and_colon_scalar(data: &[u8]) -> (usize, usize) {
+    let mut pos = 0;
+    let mut colon = usize::MAX;
+    while pos < data.len() {
+        let b = data[pos];
+        if b == b':' {
+            if colon == usize::MAX {
+                colon = pos;
+            }
+            pos += 1;
+            continue;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
+            break;
+        }
+        pos += 1;
+    }
+    (pos, colon)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(target_feature = "ssse3"), test, feature = "fuzzing")
+))]
 #[target_feature(enable = "sse2")]
 unsafe fn scan_name_like_continuation_sse2<const ALLOW_COLON: bool>(data: &[u8]) -> usize {
     use std::arch::x86_64::*;
 
     let mut pos = 0;
-    // Range bounds and standalone XML-name punctuation.
-    let v_0 = _mm_set1_epi8(b'0' as i8);
-    let v_9 = _mm_set1_epi8(b'9' as i8);
-    let v_ua = _mm_set1_epi8(b'A' as i8);
-    let v_uz = _mm_set1_epi8(b'Z' as i8);
-    let v_la = _mm_set1_epi8(b'a' as i8);
-    let v_lz = _mm_set1_epi8(b'z' as i8);
+    // Signed-bias range checks:
+    //   x in [lo, hi]  iff  (x + (-128 - lo)) as i8 < (-128 + (hi - lo + 1))
+    // Folding uppercase into lowercase via `(x | 0x20)` merges A-Z and a-z
+    // into one range; digits + ':' (0x30..=0x3A) and '-'/'.' (0x2D..=0x2E)
+    // are each contiguous.
+    let v_20 = _mm_set1_epi8(0x20);
+    let v_alpha_bias = _mm_set1_epi8((-128i8).wrapping_sub(b'a' as i8));
+    let v_alpha_thresh = _mm_set1_epi8((-128i8).wrapping_add(26));
+    let v_digit_bias = _mm_set1_epi8((-128i8).wrapping_sub(b'0' as i8));
+    let v_digit_thresh = _mm_set1_epi8((-128i8).wrapping_add(if ALLOW_COLON { 11 } else { 10 }));
+    let v_dd_bias = _mm_set1_epi8((-128i8).wrapping_sub(b'-' as i8));
+    let v_dd_thresh = _mm_set1_epi8((-128i8).wrapping_add(2));
     let v_us = _mm_set1_epi8(b'_' as i8);
-    let v_hy = _mm_set1_epi8(b'-' as i8);
-    let v_dot = _mm_set1_epi8(b'.' as i8);
-    let v_colon = _mm_set1_epi8(b':' as i8);
 
     while pos + 16 <= data.len() {
         let chunk = _mm_loadu_si128(data.as_ptr().add(pos) as *const __m128i);
 
-        // Unsigned range test [lo, hi]: `max(x, lo) == x` (x >= lo) and
-        // `min(x, hi) == x` (x <= hi). Non-ASCII bytes (>= 0x80) fail every
-        // range and every single-char equality, so they end the run.
-        let in_range = |lo, hi| {
-            _mm_and_si128(
-                _mm_cmpeq_epi8(_mm_max_epu8(chunk, lo), chunk),
-                _mm_cmpeq_epi8(_mm_min_epu8(chunk, hi), chunk),
-            )
-        };
-        let singles = _mm_or_si128(
-            _mm_cmpeq_epi8(chunk, v_us),
-            _mm_or_si128(_mm_cmpeq_epi8(chunk, v_hy), _mm_cmpeq_epi8(chunk, v_dot)),
-        );
-        let singles = if ALLOW_COLON {
-            _mm_or_si128(singles, _mm_cmpeq_epi8(chunk, v_colon))
-        } else {
-            singles
-        };
-        let valid = _mm_or_si128(
-            _mm_or_si128(in_range(v_0, v_9), in_range(v_ua, v_uz)),
-            _mm_or_si128(in_range(v_la, v_lz), singles),
-        );
+        let lower = _mm_or_si128(chunk, v_20);
+        let is_alpha = _mm_cmpgt_epi8(v_alpha_thresh, _mm_add_epi8(lower, v_alpha_bias));
+        let is_digit = _mm_cmpgt_epi8(v_digit_thresh, _mm_add_epi8(chunk, v_digit_bias));
+        let is_dd = _mm_cmpgt_epi8(v_dd_thresh, _mm_add_epi8(chunk, v_dd_bias));
+        let is_us = _mm_cmpeq_epi8(chunk, v_us);
 
-        // A lane is 0xFF when valid, so its movemask bit is 1; the first invalid
-        // lane is the first 0 bit in the low 16.
+        let valid = _mm_or_si128(_mm_or_si128(is_alpha, is_digit), _mm_or_si128(is_dd, is_us));
+
         let invalid = (!(_mm_movemask_epi8(valid) as u32)) & 0xFFFF;
         if invalid != 0 {
             return pos + invalid.trailing_zeros() as usize;
@@ -191,6 +875,362 @@ unsafe fn scan_name_like_continuation_sse2<const ALLOW_COLON: bool>(data: &[u8])
     }
 
     pos + scan_name_like_continuation_scalar::<ALLOW_COLON>(&data[pos..])
+}
+
+#[cfg(all(target_arch = "x86_64", any(not(target_feature = "ssse3"), test)))]
+#[target_feature(enable = "sse2")]
+unsafe fn scan_name_and_colon_sse2(data: &[u8]) -> (usize, usize) {
+    use std::arch::x86_64::*;
+
+    let mut pos = 0;
+    let mut first_colon = usize::MAX;
+
+    let v_20 = _mm_set1_epi8(0x20);
+    let v_alpha_bias = _mm_set1_epi8((-128i8).wrapping_sub(b'a' as i8));
+    let v_alpha_thresh = _mm_set1_epi8((-128i8).wrapping_add(26));
+    let v_digit_bias = _mm_set1_epi8((-128i8).wrapping_sub(b'0' as i8));
+    let v_digit_thresh = _mm_set1_epi8((-128i8).wrapping_add(11)); // '0'..='9' + ':'
+    let v_dd_bias = _mm_set1_epi8((-128i8).wrapping_sub(b'-' as i8));
+    let v_dd_thresh = _mm_set1_epi8((-128i8).wrapping_add(2));
+    let v_us = _mm_set1_epi8(b'_' as i8);
+    let v_colon = _mm_set1_epi8(b':' as i8);
+
+    while pos + 16 <= data.len() {
+        let chunk = _mm_loadu_si128(data.as_ptr().add(pos) as *const __m128i);
+
+        let lower = _mm_or_si128(chunk, v_20);
+        let is_alpha = _mm_cmpgt_epi8(v_alpha_thresh, _mm_add_epi8(lower, v_alpha_bias));
+        let is_digit = _mm_cmpgt_epi8(v_digit_thresh, _mm_add_epi8(chunk, v_digit_bias));
+        let is_dd = _mm_cmpgt_epi8(v_dd_thresh, _mm_add_epi8(chunk, v_dd_bias));
+        let is_us = _mm_cmpeq_epi8(chunk, v_us);
+
+        let valid = _mm_or_si128(_mm_or_si128(is_alpha, is_digit), _mm_or_si128(is_dd, is_us));
+
+        let invalid = (!(_mm_movemask_epi8(valid) as u32)) & 0xFFFF;
+        let colon_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_colon)) as u32;
+        if invalid != 0 {
+            let d = invalid.trailing_zeros();
+            if first_colon == usize::MAX {
+                let cm = colon_mask & ((1u32 << d).wrapping_sub(1));
+                if cm != 0 {
+                    first_colon = pos + cm.trailing_zeros() as usize;
+                }
+            }
+            return (pos + d as usize, first_colon);
+        }
+        if first_colon == usize::MAX && colon_mask != 0 {
+            first_colon = pos + colon_mask.trailing_zeros() as usize;
+        }
+        pos += 16;
+    }
+
+    let (tail_len, tail_colon) = scan_name_and_colon_scalar(&data[pos..]);
+    if first_colon == usize::MAX && tail_colon != usize::MAX {
+        first_colon = pos + tail_colon;
+    }
+    (pos + tail_len, first_colon)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_name_and_colon_avx2(data: &[u8]) -> (usize, usize) {
+    let (len, flagged) = scan_name_and_colon_avx2_flagged(data);
+    let raw = flagged & !NAME_STOP_NON_ASCII;
+    let colon = if raw == !NAME_STOP_NON_ASCII {
+        usize::MAX
+    } else {
+        raw
+    };
+    (len, colon)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_name_and_colon_avx2_flagged(data: &[u8]) -> (usize, usize) {
+    use std::arch::x86_64::*;
+
+    const NO_COLON: usize = !NAME_STOP_NON_ASCII;
+    let lo_lut_128 = _mm_setr_epi8(
+        0x02 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x04,
+        0x04,
+        0x01 | 0x04,
+        0x01 | 0x04,
+        0x04 | 0x10,
+    );
+    let hi_lut_128 = _mm_setr_epi8(
+        0x00, 0x00, 0x01, 0x02, 0x04, 0x18, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    );
+    let lo_lut = _mm256_broadcastsi128_si256(lo_lut_128);
+    let hi_lut = _mm256_broadcastsi128_si256(hi_lut_128);
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let zero = _mm256_setzero_si256();
+    let v_colon = _mm256_set1_epi8(b':' as i8);
+
+    let mut pos = 0;
+    let mut first_colon = NO_COLON;
+    while pos + 32 <= data.len() {
+        let chunk = _mm256_loadu_si256(data.as_ptr().add(pos) as *const __m256i);
+        let lo = _mm256_shuffle_epi8(lo_lut, chunk);
+        let hi_idx = _mm256_and_si256(_mm256_srli_epi16(chunk, 4), mask_0f);
+        let hi = _mm256_shuffle_epi8(hi_lut, hi_idx);
+        let invalid =
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), zero)) as u32;
+        let colon_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, v_colon)) as u32;
+        if invalid != 0 {
+            let d = invalid.trailing_zeros();
+            if first_colon == NO_COLON {
+                let cm = colon_mask & ((1u32 << d).wrapping_sub(1));
+                if cm != 0 {
+                    first_colon = pos + cm.trailing_zeros() as usize;
+                }
+            }
+            let hi_bits = _mm256_movemask_epi8(chunk) as u32;
+            let non_ascii = if (hi_bits & (1u32 << d)) != 0 {
+                NAME_STOP_NON_ASCII
+            } else {
+                0
+            };
+            return (pos + d as usize, first_colon | non_ascii);
+        }
+        if first_colon == NO_COLON && colon_mask != 0 {
+            first_colon = pos + colon_mask.trailing_zeros() as usize;
+        }
+        pos += 32;
+    }
+
+    let (tail_len, tail_flagged) = scan_name_and_colon_ssse3_flagged(&data[pos..]);
+    let tail_non_ascii = tail_flagged & NAME_STOP_NON_ASCII;
+    let tail_colon = tail_flagged & NO_COLON;
+    if first_colon == NO_COLON && tail_colon != NO_COLON {
+        first_colon = pos + tail_colon;
+    }
+    (pos + tail_len, first_colon | tail_non_ascii)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn scan_name_and_colon_ssse3_flagged(data: &[u8]) -> (usize, usize) {
+    use std::arch::x86_64::*;
+
+    const NO_COLON: usize = !NAME_STOP_NON_ASCII;
+    let lo_lut = _mm_setr_epi8(
+        0x02 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x02 | 0x04 | 0x08,
+        0x04,
+        0x04,
+        0x01 | 0x04,
+        0x01 | 0x04,
+        0x04 | 0x10,
+    );
+    let hi_lut = _mm_setr_epi8(
+        0x00, 0x00, 0x01, 0x02, 0x04, 0x18, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    );
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let zero = _mm_setzero_si128();
+    let v_colon = _mm_set1_epi8(b':' as i8);
+
+    let mut pos = 0;
+    let mut first_colon = NO_COLON;
+    while pos + 16 <= data.len() {
+        let chunk = _mm_loadu_si128(data.as_ptr().add(pos) as *const __m128i);
+        let lo = _mm_shuffle_epi8(lo_lut, chunk);
+        let hi_idx = _mm_and_si128(_mm_srli_epi16(chunk, 4), mask_0f);
+        let hi = _mm_shuffle_epi8(hi_lut, hi_idx);
+        let invalid = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(lo, hi), zero)) as u32;
+        let colon_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_colon)) as u32;
+        if invalid != 0 {
+            let d = invalid.trailing_zeros();
+            if first_colon == NO_COLON {
+                let cm = colon_mask & ((1u32 << d).wrapping_sub(1));
+                if cm != 0 {
+                    first_colon = pos + cm.trailing_zeros() as usize;
+                }
+            }
+            let hi_bits = _mm_movemask_epi8(chunk) as u32;
+            let non_ascii = if (hi_bits & (1u32 << d)) != 0 {
+                NAME_STOP_NON_ASCII
+            } else {
+                0
+            };
+            return (pos + d as usize, first_colon | non_ascii);
+        }
+        if first_colon == NO_COLON && colon_mask != 0 {
+            first_colon = pos + colon_mask.trailing_zeros() as usize;
+        }
+        pos += 16;
+    }
+
+    let (tail_len, tail_colon) = scan_name_and_colon_scalar(&data[pos..]);
+    if first_colon == NO_COLON && tail_colon != usize::MAX {
+        first_colon = pos + tail_colon;
+    }
+    let end = pos + tail_len;
+    let non_ascii = if end < data.len() && data[end] >= 0x80 {
+        NAME_STOP_NON_ASCII
+    } else {
+        0
+    };
+    (end, first_colon | non_ascii)
+}
+
+/// SSSE3 nibble-LUT classification for XML name continuation bytes.
+///
+/// Uses `pshufb` to test all 256 byte values in 6 SIMD ops:
+/// - `lo_lut[b & 0xF]` (automatically 0 when `b >= 0x80` because bit 7 zeroes the lane!)
+/// - `hi_lut[(b >> 4) & 0xF]`
+/// - `lo_bits & hi_bits != 0` iff `b` is a valid ASCII Name continuation char.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn scan_name_like_continuation_ssse3<const ALLOW_COLON: bool>(data: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+
+    // Bit 0 (0x01): '-' (2D), '.' (2E)
+    // Bit 1 (0x02): '0'..'9' (30..39) [+ ':' (3A) if ALLOW_COLON]
+    // Bit 2 (0x04): 'A'..'O' (41..4F), 'a'..'o' (61..6F)
+    // Bit 3 (0x08): 'P'..'Z' (50..5A), 'p'..'z' (70..7A)
+    // Bit 4 (0x10): '_' (5F)
+    let lo_a: i8 = if ALLOW_COLON {
+        0x02 | 0x04 | 0x08
+    } else {
+        0x04 | 0x08
+    };
+    let lo_lut = _mm_setr_epi8(
+        0x02 | 0x08,        // 0: '0', 'P', 'p'
+        0x02 | 0x04 | 0x08, // 1: '1', 'A','a','Q','q'
+        0x02 | 0x04 | 0x08, // 2
+        0x02 | 0x04 | 0x08, // 3
+        0x02 | 0x04 | 0x08, // 4
+        0x02 | 0x04 | 0x08, // 5
+        0x02 | 0x04 | 0x08, // 6
+        0x02 | 0x04 | 0x08, // 7
+        0x02 | 0x04 | 0x08, // 8
+        0x02 | 0x04 | 0x08, // 9
+        lo_a,               // A: [':'], 'J','j','Z','z'
+        0x04,               // B: 'K','k'
+        0x04,               // C: 'L','l'
+        0x01 | 0x04,        // D: '-', 'M','m'
+        0x01 | 0x04,        // E: '.', 'N','n'
+        0x04 | 0x10,        // F: 'O','o', '_'
+    );
+    let hi_lut = _mm_setr_epi8(
+        0x00,        // 0x0_
+        0x00,        // 0x1_
+        0x01,        // 0x2_
+        0x02,        // 0x3_
+        0x04,        // 0x4_
+        0x08 | 0x10, // 0x5_
+        0x04,        // 0x6_
+        0x08,        // 0x7_
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    );
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let zero = _mm_setzero_si128();
+
+    let mut pos = 0;
+    while pos + 16 <= data.len() {
+        let chunk = _mm_loadu_si128(data.as_ptr().add(pos) as *const __m128i);
+        let lo = _mm_shuffle_epi8(lo_lut, chunk);
+        let hi_idx = _mm_and_si128(_mm_srli_epi16(chunk, 4), mask_0f);
+        let hi = _mm_shuffle_epi8(hi_lut, hi_idx);
+        let invalid = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(lo, hi), zero)) as u32;
+        if invalid != 0 {
+            return pos + invalid.trailing_zeros() as usize;
+        }
+        pos += 16;
+    }
+    pos + scan_name_like_continuation_scalar::<ALLOW_COLON>(&data[pos..])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn scan_name_and_colon_ssse3(data: &[u8]) -> (usize, usize) {
+    use std::arch::x86_64::*;
+
+    let lo_lut = _mm_setr_epi8(
+        0x02 | 0x08,        // 0
+        0x02 | 0x04 | 0x08, // 1
+        0x02 | 0x04 | 0x08, // 2
+        0x02 | 0x04 | 0x08, // 3
+        0x02 | 0x04 | 0x08, // 4
+        0x02 | 0x04 | 0x08, // 5
+        0x02 | 0x04 | 0x08, // 6
+        0x02 | 0x04 | 0x08, // 7
+        0x02 | 0x04 | 0x08, // 8
+        0x02 | 0x04 | 0x08, // 9
+        0x02 | 0x04 | 0x08, // A (includes ':')
+        0x04,               // B
+        0x04,               // C
+        0x01 | 0x04,        // D
+        0x01 | 0x04,        // E
+        0x04 | 0x10,        // F
+    );
+    let hi_lut = _mm_setr_epi8(
+        0x00, 0x00, 0x01, 0x02, 0x04, 0x18, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    );
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let zero = _mm_setzero_si128();
+    let v_colon = _mm_set1_epi8(b':' as i8);
+
+    let mut pos = 0;
+    let mut first_colon = usize::MAX;
+    while pos + 16 <= data.len() {
+        let chunk = _mm_loadu_si128(data.as_ptr().add(pos) as *const __m128i);
+        let lo = _mm_shuffle_epi8(lo_lut, chunk);
+        let hi_idx = _mm_and_si128(_mm_srli_epi16(chunk, 4), mask_0f);
+        let hi = _mm_shuffle_epi8(hi_lut, hi_idx);
+        let invalid = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(lo, hi), zero)) as u32;
+        let colon_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_colon)) as u32;
+        if invalid != 0 {
+            let d = invalid.trailing_zeros();
+            if first_colon == usize::MAX {
+                let cm = colon_mask & ((1u32 << d).wrapping_sub(1));
+                if cm != 0 {
+                    first_colon = pos + cm.trailing_zeros() as usize;
+                }
+            }
+            return (pos + d as usize, first_colon);
+        }
+        if first_colon == usize::MAX && colon_mask != 0 {
+            first_colon = pos + colon_mask.trailing_zeros() as usize;
+        }
+        pos += 16;
+    }
+
+    let (tail_len, tail_colon) = scan_name_and_colon_scalar(&data[pos..]);
+    if first_colon == usize::MAX && tail_colon != usize::MAX {
+        first_colon = pos + tail_colon;
+    }
+    (pos + tail_len, first_colon)
 }
 
 fn find_byte_scalar(data: &[u8], byte: u8) -> Option<usize> {
@@ -310,15 +1350,15 @@ unsafe fn scan_content_sse2(data: &[u8]) -> (usize, bool) {
     let v_cr = _mm_set1_epi8(b'\r' as i8);
     let v_rsq = _mm_set1_epi8(b']' as i8);
 
-    // For control-char detection: bytes <= 0x1F excluding TAB(0x09), LF(0x0A), CR(0x0D)
-    let v_1f = _mm_set1_epi8(0x1F_u8 as i8);
+    // Signed `< 0x20` matches BOTH control chars (0x00..=0x1F) AND non-ASCII
+    // bytes (0x80..=0xFF, negative in i8) in one instruction!
+    let v_20 = _mm_set1_epi8(0x20);
     let v_tab = _mm_set1_epi8(0x09);
     let v_lf = _mm_set1_epi8(0x0A);
 
     while pos + 16 <= data.len() {
         let chunk = _mm_loadu_si128(data.as_ptr().add(pos) as *const __m128i);
 
-        // OR together all delimiter equality checks
         let eq_cr = _mm_cmpeq_epi8(chunk, v_cr);
         let delimiters = _mm_or_si128(
             _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lt), _mm_cmpeq_epi8(chunk, v_amp)),
@@ -326,35 +1366,21 @@ unsafe fn scan_content_sse2(data: &[u8]) -> (usize, bool) {
         );
         let delim_mask = _mm_movemask_epi8(delimiters) as u32;
 
-        // Check for bytes needing XML char validation (skip once flag is set)
         if !needs_validation {
-            // Non-ASCII: high bit set (byte >= 0x80)
-            let hi_bits = _mm_movemask_epi8(chunk) as u32;
-            // Control chars: byte <= 0x1F, excluding TAB, LF, and CR
-            // (CR is a delimiter so it won't matter, but excluding it avoids
-            // false positives when \r is the stopping delimiter)
-            let le_1f = _mm_cmpeq_epi8(_mm_min_epu8(chunk, v_1f), chunk);
-            let allowed = _mm_or_si128(
-                _mm_cmpeq_epi8(chunk, v_tab),
-                _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lf), eq_cr),
-            );
-            let bad_ctrl = _mm_andnot_si128(allowed, le_1f);
-            let mut validate_bits = hi_bits | (_mm_movemask_epi8(bad_ctrl) as u32);
-            // Only the bytes BEFORE the first delimiter belong to the run the
-            // caller validates, so restrict the validation lanes to them. This
-            // makes `needs_validation` match the scalar reference exactly, which
-            // stops at the delimiter: without the mask, an invalid byte *after*
-            // the delimiter in the same 16-byte chunk would set the flag even
-            // though that byte is not part of the returned run (a benign but
-            // real SSE2-vs-scalar divergence — e.g. `"<" + 0xC3 + "a"*14`).
-            // When this chunk has no delimiter every lane is in the run, so keep
-            // all 16 (`1 << 0` wraps to a full-ones mask only via the branch).
+            let mut lt_20_mask = _mm_movemask_epi8(_mm_cmpgt_epi8(v_20, chunk)) as u32;
             if delim_mask != 0 {
                 let d = delim_mask.trailing_zeros();
-                validate_bits &= (1u32 << d).wrapping_sub(1);
+                lt_20_mask &= (1u32 << d).wrapping_sub(1);
             }
-            if validate_bits != 0 {
-                needs_validation = true;
+            if lt_20_mask != 0 {
+                let allowed = _mm_or_si128(
+                    _mm_cmpeq_epi8(chunk, v_tab),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lf), eq_cr),
+                );
+                let bad_mask = lt_20_mask & !(_mm_movemask_epi8(allowed) as u32);
+                if bad_mask != 0 {
+                    needs_validation = true;
+                }
             }
         }
 
@@ -364,8 +1390,64 @@ unsafe fn scan_content_sse2(data: &[u8]) -> (usize, bool) {
         pos += 16;
     }
 
-    // Scalar tail for remaining < 16 bytes
     let (tail_advance, tail_flag) = scan_content_scalar(&data[pos..]);
+    (pos + tail_advance, needs_validation || tail_flag)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_content_avx2(data: &[u8]) -> (usize, bool) {
+    use std::arch::x86_64::*;
+
+    let mut pos = 0;
+    let mut needs_validation = false;
+
+    let v_lt = _mm256_set1_epi8(b'<' as i8);
+    let v_amp = _mm256_set1_epi8(b'&' as i8);
+    let v_cr = _mm256_set1_epi8(b'\r' as i8);
+    let v_rsq = _mm256_set1_epi8(b']' as i8);
+    let v_20 = _mm256_set1_epi8(0x20);
+    let v_tab = _mm256_set1_epi8(0x09);
+    let v_lf = _mm256_set1_epi8(0x0A);
+
+    while pos + 32 <= data.len() {
+        let chunk = _mm256_loadu_si256(data.as_ptr().add(pos) as *const __m256i);
+
+        let eq_cr = _mm256_cmpeq_epi8(chunk, v_cr);
+        let delimiters = _mm256_or_si256(
+            _mm256_or_si256(
+                _mm256_cmpeq_epi8(chunk, v_lt),
+                _mm256_cmpeq_epi8(chunk, v_amp),
+            ),
+            _mm256_or_si256(eq_cr, _mm256_cmpeq_epi8(chunk, v_rsq)),
+        );
+        let delim_mask = _mm256_movemask_epi8(delimiters) as u32;
+
+        if !needs_validation {
+            let mut lt_20_mask = _mm256_movemask_epi8(_mm256_cmpgt_epi8(v_20, chunk)) as u32;
+            if delim_mask != 0 {
+                let d = delim_mask.trailing_zeros();
+                lt_20_mask &= (1u32 << d).wrapping_sub(1);
+            }
+            if lt_20_mask != 0 {
+                let allowed = _mm256_or_si256(
+                    _mm256_cmpeq_epi8(chunk, v_tab),
+                    _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v_lf), eq_cr),
+                );
+                let bad_mask = lt_20_mask & !(_mm256_movemask_epi8(allowed) as u32);
+                if bad_mask != 0 {
+                    needs_validation = true;
+                }
+            }
+        }
+
+        if delim_mask != 0 {
+            return (pos + delim_mask.trailing_zeros() as usize, needs_validation);
+        }
+        pos += 32;
+    }
+
+    let (tail_advance, tail_flag) = scan_content_sse2(&data[pos..]);
     (pos + tail_advance, needs_validation || tail_flag)
 }
 
@@ -377,13 +1459,11 @@ unsafe fn scan_attr_sse2(data: &[u8], quote: u8) -> (usize, bool) {
     let mut pos = 0;
     let mut needs_validation = false;
 
-    // Broadcast delimiter bytes
     let v_amp = _mm_set1_epi8(b'&' as i8);
     let v_lt = _mm_set1_epi8(b'<' as i8);
     let v_quote = _mm_set1_epi8(quote as i8);
 
-    // For control-char detection: bytes <= 0x1F excluding TAB, LF, CR
-    let v_1f = _mm_set1_epi8(0x1F_u8 as i8);
+    let v_20 = _mm_set1_epi8(0x20);
     let v_tab = _mm_set1_epi8(0x09);
     let v_lf = _mm_set1_epi8(0x0A);
     let v_cr = _mm_set1_epi8(0x0D);
@@ -391,7 +1471,6 @@ unsafe fn scan_attr_sse2(data: &[u8], quote: u8) -> (usize, bool) {
     while pos + 16 <= data.len() {
         let chunk = _mm_loadu_si128(data.as_ptr().add(pos) as *const __m128i);
 
-        // OR together delimiter equality checks (quote, &, <)
         let delimiters = _mm_or_si128(
             _mm_cmpeq_epi8(chunk, v_quote),
             _mm_or_si128(_mm_cmpeq_epi8(chunk, v_amp), _mm_cmpeq_epi8(chunk, v_lt)),
@@ -399,24 +1478,20 @@ unsafe fn scan_attr_sse2(data: &[u8], quote: u8) -> (usize, bool) {
         let delim_mask = _mm_movemask_epi8(delimiters) as u32;
 
         if !needs_validation {
-            let hi_bits = _mm_movemask_epi8(chunk) as u32;
-            let le_1f = _mm_cmpeq_epi8(_mm_min_epu8(chunk, v_1f), chunk);
-            let allowed = _mm_or_si128(
-                _mm_cmpeq_epi8(chunk, v_tab),
-                _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lf), _mm_cmpeq_epi8(chunk, v_cr)),
-            );
-            let bad_ctrl = _mm_andnot_si128(allowed, le_1f);
-            let mut validate_bits = hi_bits | (_mm_movemask_epi8(bad_ctrl) as u32);
-            // Restrict validation lanes to bytes before the first delimiter so
-            // the flag matches `scan_attr_scalar` exactly (see the same fix in
-            // scan_content_sse2). Keep all 16 lanes when the chunk has no
-            // delimiter.
+            let mut lt_20_mask = _mm_movemask_epi8(_mm_cmpgt_epi8(v_20, chunk)) as u32;
             if delim_mask != 0 {
                 let d = delim_mask.trailing_zeros();
-                validate_bits &= (1u32 << d).wrapping_sub(1);
+                lt_20_mask &= (1u32 << d).wrapping_sub(1);
             }
-            if validate_bits != 0 {
-                needs_validation = true;
+            if lt_20_mask != 0 {
+                let allowed = _mm_or_si128(
+                    _mm_cmpeq_epi8(chunk, v_tab),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lf), _mm_cmpeq_epi8(chunk, v_cr)),
+                );
+                let bad_mask = lt_20_mask & !(_mm_movemask_epi8(allowed) as u32);
+                if bad_mask != 0 {
+                    needs_validation = true;
+                }
             }
         }
 
@@ -426,9 +1501,258 @@ unsafe fn scan_attr_sse2(data: &[u8], quote: u8) -> (usize, bool) {
         pos += 16;
     }
 
-    // Scalar tail
     let (tail_advance, tail_flag) = scan_attr_scalar(&data[pos..], quote);
     (pos + tail_advance, needs_validation || tail_flag)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_attr_avx2(data: &[u8], quote: u8) -> (usize, bool) {
+    use std::arch::x86_64::*;
+
+    let mut pos = 0;
+    let mut needs_validation = false;
+
+    let v_amp = _mm256_set1_epi8(b'&' as i8);
+    let v_lt = _mm256_set1_epi8(b'<' as i8);
+    let v_quote = _mm256_set1_epi8(quote as i8);
+    let v_20 = _mm256_set1_epi8(0x20);
+    let v_tab = _mm256_set1_epi8(0x09);
+    let v_lf = _mm256_set1_epi8(0x0A);
+    let v_cr = _mm256_set1_epi8(0x0D);
+
+    while pos + 32 <= data.len() {
+        let chunk = _mm256_loadu_si256(data.as_ptr().add(pos) as *const __m256i);
+
+        let delimiters = _mm256_or_si256(
+            _mm256_cmpeq_epi8(chunk, v_quote),
+            _mm256_or_si256(
+                _mm256_cmpeq_epi8(chunk, v_amp),
+                _mm256_cmpeq_epi8(chunk, v_lt),
+            ),
+        );
+        let delim_mask = _mm256_movemask_epi8(delimiters) as u32;
+
+        if !needs_validation {
+            let mut lt_20_mask = _mm256_movemask_epi8(_mm256_cmpgt_epi8(v_20, chunk)) as u32;
+            if delim_mask != 0 {
+                let d = delim_mask.trailing_zeros();
+                lt_20_mask &= (1u32 << d).wrapping_sub(1);
+            }
+            if lt_20_mask != 0 {
+                let allowed = _mm256_or_si256(
+                    _mm256_cmpeq_epi8(chunk, v_tab),
+                    _mm256_or_si256(
+                        _mm256_cmpeq_epi8(chunk, v_lf),
+                        _mm256_cmpeq_epi8(chunk, v_cr),
+                    ),
+                );
+                let bad_mask = lt_20_mask & !(_mm256_movemask_epi8(allowed) as u32);
+                if bad_mask != 0 {
+                    needs_validation = true;
+                }
+            }
+        }
+
+        if delim_mask != 0 {
+            return (pos + delim_mask.trailing_zeros() as usize, needs_validation);
+        }
+        pos += 32;
+    }
+
+    let (tail_advance, tail_flag) = scan_attr_sse2(&data[pos..], quote);
+    (pos + tail_advance, needs_validation || tail_flag)
+}
+
+#[inline]
+fn scan_attr_clean_scalar(data: &[u8], quote: u8) -> Option<usize> {
+    let mut pos = 0;
+    while pos < data.len() {
+        let b = data[pos];
+        if b == quote {
+            return Some(pos);
+        }
+        if b == b'&' || b == b'<' || !(0x20..0x80).contains(&b) {
+            return None;
+        }
+        pos += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn scan_attr_clean_sse2(data: &[u8], quote: u8) -> Option<usize> {
+    use std::arch::x86_64::*;
+
+    let mut pos = 0;
+    let v_quote = _mm_set1_epi8(quote as i8);
+    let v_amp = _mm_set1_epi8(b'&' as i8);
+    let v_lt = _mm_set1_epi8(b'<' as i8);
+    let v_20 = _mm_set1_epi8(0x20);
+
+    while pos + 16 <= data.len() {
+        let chunk = _mm_loadu_si128(data.as_ptr().add(pos) as *const __m128i);
+        let eq_quote = _mm_cmpeq_epi8(chunk, v_quote);
+        let any_stop = _mm_or_si128(
+            _mm_or_si128(eq_quote, _mm_cmpeq_epi8(chunk, v_amp)),
+            _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lt), _mm_cmpgt_epi8(v_20, chunk)),
+        );
+        let stop_mask = _mm_movemask_epi8(any_stop) as u32;
+        if stop_mask != 0 {
+            let d = stop_mask.trailing_zeros();
+            let q_mask = _mm_movemask_epi8(eq_quote) as u32;
+            if (q_mask & (1u32 << d)) != 0 {
+                return Some(pos + d as usize);
+            }
+            return None;
+        }
+        pos += 16;
+    }
+    scan_attr_clean_scalar(&data[pos..], quote).map(|t| pos + t)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "sse2")]
+unsafe fn scan_attr_clean_sse2_cold(data: &[u8], quote: u8) -> Option<usize> {
+    scan_attr_clean_sse2(data, quote)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) unsafe fn scan_attr_clean_avx2(data: &[u8], quote: u8) -> Option<usize> {
+    use std::arch::x86_64::*;
+
+    let mut pos = 0;
+    let v_quote = _mm256_set1_epi8(quote as i8);
+    let v_amp = _mm256_set1_epi8(b'&' as i8);
+    let v_lt = _mm256_set1_epi8(b'<' as i8);
+    let v_20 = _mm256_set1_epi8(0x20);
+
+    while pos + 32 <= data.len() {
+        let chunk = _mm256_loadu_si256(data.as_ptr().add(pos) as *const __m256i);
+        let eq_quote = _mm256_cmpeq_epi8(chunk, v_quote);
+        let any_stop = _mm256_or_si256(
+            _mm256_or_si256(eq_quote, _mm256_cmpeq_epi8(chunk, v_amp)),
+            _mm256_or_si256(
+                _mm256_cmpeq_epi8(chunk, v_lt),
+                _mm256_cmpgt_epi8(v_20, chunk),
+            ),
+        );
+        let stop_mask = _mm256_movemask_epi8(any_stop) as u32;
+        if stop_mask != 0 {
+            let d = stop_mask.trailing_zeros();
+            let q_mask = _mm256_movemask_epi8(eq_quote) as u32;
+            if (q_mask & (1u32 << d)) != 0 {
+                return Some(pos + d as usize);
+            }
+            return None;
+        }
+        pos += 32;
+    }
+    scan_attr_clean_sse2_cold(&data[pos..], quote).map(|t| pos + t)
+}
+
+#[inline]
+fn scan_content_clean_scalar(data: &[u8]) -> (usize, bool) {
+    let mut pos = 0;
+    while pos < data.len() {
+        let b = data[pos];
+        if b == b'<' {
+            return (pos, true);
+        }
+        if b == b'&' || b == b']' || b >= 0x80 || (b < 0x20 && b != 0x09 && b != 0x0A) {
+            return (pos, false);
+        }
+        pos += 1;
+    }
+    (pos, false)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn scan_content_clean_sse2(data: &[u8]) -> (usize, bool) {
+    use std::arch::x86_64::*;
+
+    let mut pos = 0;
+    let v_lt = _mm_set1_epi8(b'<' as i8);
+    let v_amp = _mm_set1_epi8(b'&' as i8);
+    let v_rsq = _mm_set1_epi8(b']' as i8);
+    let v_20 = _mm_set1_epi8(0x20);
+    let v_tab = _mm_set1_epi8(0x09);
+    let v_lf = _mm_set1_epi8(0x0A);
+
+    while pos + 16 <= data.len() {
+        let chunk = _mm_loadu_si128(data.as_ptr().add(pos) as *const __m128i);
+        let eq_lt = _mm_cmpeq_epi8(chunk, v_lt);
+        let lt_20 = _mm_cmpgt_epi8(v_20, chunk);
+        let allowed = _mm_or_si128(_mm_cmpeq_epi8(chunk, v_tab), _mm_cmpeq_epi8(chunk, v_lf));
+        // Catches '\r', illegal controls, AND non-ASCII (>= 0x80) in one go!
+        let bad_ctrl = _mm_andnot_si128(allowed, lt_20);
+        let any_stop = _mm_or_si128(
+            _mm_or_si128(eq_lt, _mm_cmpeq_epi8(chunk, v_amp)),
+            _mm_or_si128(_mm_cmpeq_epi8(chunk, v_rsq), bad_ctrl),
+        );
+        let stop_mask = _mm_movemask_epi8(any_stop) as u32;
+        if stop_mask != 0 {
+            let d = stop_mask.trailing_zeros();
+            let lt_mask = _mm_movemask_epi8(eq_lt) as u32;
+            return (pos + d as usize, (lt_mask & (1u32 << d)) != 0);
+        }
+        pos += 16;
+    }
+    let (t, ok) = scan_content_clean_scalar(&data[pos..]);
+    (pos + t, ok)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "sse2")]
+unsafe fn scan_content_clean_sse2_cold(data: &[u8]) -> (usize, bool) {
+    scan_content_clean_sse2(data)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) unsafe fn scan_content_clean_avx2(data: &[u8]) -> (usize, bool) {
+    use std::arch::x86_64::*;
+
+    let mut pos = 0;
+    let v_lt = _mm256_set1_epi8(b'<' as i8);
+    let v_amp = _mm256_set1_epi8(b'&' as i8);
+    let v_rsq = _mm256_set1_epi8(b']' as i8);
+    let v_20 = _mm256_set1_epi8(0x20);
+    let v_tab = _mm256_set1_epi8(0x09);
+    let v_lf = _mm256_set1_epi8(0x0A);
+
+    while pos + 32 <= data.len() {
+        let chunk = _mm256_loadu_si256(data.as_ptr().add(pos) as *const __m256i);
+        let eq_lt = _mm256_cmpeq_epi8(chunk, v_lt);
+        let lt_20 = _mm256_cmpgt_epi8(v_20, chunk);
+        let allowed = _mm256_or_si256(
+            _mm256_cmpeq_epi8(chunk, v_tab),
+            _mm256_cmpeq_epi8(chunk, v_lf),
+        );
+        let bad_ctrl = _mm256_andnot_si256(allowed, lt_20);
+        let any_stop = _mm256_or_si256(
+            _mm256_or_si256(eq_lt, _mm256_cmpeq_epi8(chunk, v_amp)),
+            _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v_rsq), bad_ctrl),
+        );
+        let stop_mask = _mm256_movemask_epi8(any_stop) as u32;
+        if stop_mask != 0 {
+            let d = stop_mask.trailing_zeros();
+            let lt_mask = _mm256_movemask_epi8(eq_lt) as u32;
+            return (pos + d as usize, (lt_mask & (1u32 << d)) != 0);
+        }
+        pos += 32;
+    }
+    let (t, ok) = scan_content_clean_sse2_cold(&data[pos..]);
+    (pos + t, ok)
 }
 
 // ---------------------------------------------------------------------------
@@ -732,6 +2056,249 @@ mod tests {
         let mut adata = vec![b'"', 0xC3];
         adata.resize(16, b'a');
         assert_eq!(scan_attr_delimiters(&adata, b'"'), (0, false));
+    }
+
+    #[test]
+    fn exhaustive_byte_classification_matches_scalar() {
+        // Test every single byte value 0x00..=0xFF at multiple offsets across
+        // 16-byte (SSE2/SSSE3) and 32-byte (AVX2) chunk boundaries.
+        for b in 0u8..=255u8 {
+            for pos in [0usize, 1, 7, 15, 16, 31, 32] {
+                let mut buf = vec![b'a'; pos + 40];
+                buf[pos] = b;
+
+                assert_eq!(
+                    scan_content_delimiters(&buf),
+                    scan_content_scalar(&buf),
+                    "content b={b:#04x} pos={pos}"
+                );
+                assert_eq!(
+                    scan_attr_delimiters(&buf, b'"'),
+                    scan_attr_scalar(&buf, b'"'),
+                    "attr \" b={b:#04x} pos={pos}"
+                );
+                assert_eq!(
+                    scan_attr_delimiters(&buf, b'\''),
+                    scan_attr_scalar(&buf, b'\''),
+                    "attr ' b={b:#04x} pos={pos}"
+                );
+                assert_eq!(
+                    scan_name_continuation(&buf),
+                    scan_name_like_continuation_scalar::<true>(&buf),
+                    "name b={b:#04x} pos={pos}"
+                );
+                assert_eq!(
+                    scan_ncname_continuation(&buf),
+                    scan_name_like_continuation_scalar::<false>(&buf),
+                    "ncname b={b:#04x} pos={pos}"
+                );
+                assert_eq!(
+                    scan_name_continuation_and_colon(&buf),
+                    scan_name_and_colon_scalar(&buf),
+                    "name_and_colon b={b:#04x} pos={pos}"
+                );
+                {
+                    let (slen, scolon) = scan_name_and_colon_scalar(&buf);
+                    let expected_flag = if slen < buf.len() && buf[slen] >= 0x80 {
+                        NAME_STOP_NON_ASCII
+                    } else {
+                        0
+                    };
+                    let expected_c = if scolon == usize::MAX {
+                        !NAME_STOP_NON_ASCII
+                    } else {
+                        scolon
+                    };
+                    assert_eq!(
+                        scan_name_continuation_and_colon_flagged(&buf),
+                        (slen, expected_c | expected_flag),
+                        "name_and_colon_flagged b={b:#04x} pos={pos}"
+                    );
+                }
+                assert_eq!(
+                    scan_attr_clean(&buf, b'"'),
+                    scan_attr_clean_scalar(&buf, b'"'),
+                    "attr_clean \" b={b:#04x} pos={pos}"
+                );
+                assert_eq!(
+                    scan_attr_clean(&buf, b'\''),
+                    scan_attr_clean_scalar(&buf, b'\''),
+                    "attr_clean ' b={b:#04x} pos={pos}"
+                );
+                assert_eq!(
+                    scan_content_clean(&buf),
+                    scan_content_clean_scalar(&buf),
+                    "content_clean b={b:#04x} pos={pos}"
+                );
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    assert_eq!(
+                        scan_content_sse2(&buf),
+                        scan_content_scalar(&buf),
+                        "content_sse2 b={b:#04x} pos={pos}"
+                    );
+                    assert_eq!(
+                        scan_content_clean_sse2(&buf),
+                        scan_content_clean_scalar(&buf),
+                        "content_clean_sse2 b={b:#04x} pos={pos}"
+                    );
+                    assert_eq!(
+                        scan_attr_sse2(&buf, b'"'),
+                        scan_attr_scalar(&buf, b'"'),
+                        "attr_sse2 b={b:#04x} pos={pos}"
+                    );
+                    assert_eq!(
+                        scan_attr_clean_sse2(&buf, b'"'),
+                        scan_attr_clean_scalar(&buf, b'"'),
+                        "attr_clean_sse2 b={b:#04x} pos={pos}"
+                    );
+                    assert_eq!(
+                        scan_name_like_continuation_sse2::<true>(&buf),
+                        scan_name_like_continuation_scalar::<true>(&buf),
+                        "name_sse2 b={b:#04x} pos={pos}"
+                    );
+                    assert_eq!(
+                        scan_name_like_continuation_sse2::<false>(&buf),
+                        scan_name_like_continuation_scalar::<false>(&buf),
+                        "ncname_sse2 b={b:#04x} pos={pos}"
+                    );
+                    assert_eq!(
+                        scan_name_and_colon_sse2(&buf),
+                        scan_name_and_colon_scalar(&buf),
+                        "name_colon_sse2 b={b:#04x} pos={pos}"
+                    );
+                    if std::arch::is_x86_feature_detected!("ssse3") {
+                        assert_eq!(
+                            scan_name_like_continuation_ssse3::<true>(&buf),
+                            scan_name_like_continuation_scalar::<true>(&buf),
+                            "name_ssse3 b={b:#04x} pos={pos}"
+                        );
+                        assert_eq!(
+                            scan_name_like_continuation_ssse3::<false>(&buf),
+                            scan_name_like_continuation_scalar::<false>(&buf),
+                            "ncname_ssse3 b={b:#04x} pos={pos}"
+                        );
+                        assert_eq!(
+                            scan_name_and_colon_ssse3(&buf),
+                            scan_name_and_colon_scalar(&buf),
+                            "name_colon_ssse3 b={b:#04x} pos={pos}"
+                        );
+                        let (slen, scolon) = scan_name_and_colon_scalar(&buf);
+                        let expected_flag = if slen < buf.len() && buf[slen] >= 0x80 {
+                            NAME_STOP_NON_ASCII
+                        } else {
+                            0
+                        };
+                        let expected_c = if scolon == usize::MAX {
+                            !NAME_STOP_NON_ASCII
+                        } else {
+                            scolon
+                        };
+                        assert_eq!(
+                            scan_name_and_colon_ssse3_flagged(&buf),
+                            (slen, expected_c | expected_flag),
+                            "name_colon_ssse3_flagged b={b:#04x} pos={pos}"
+                        );
+                    }
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        assert_eq!(
+                            scan_content_avx2(&buf),
+                            scan_content_scalar(&buf),
+                            "content_avx2 b={b:#04x} pos={pos}"
+                        );
+                        assert_eq!(
+                            scan_content_clean_avx2(&buf),
+                            scan_content_clean_scalar(&buf),
+                            "content_clean_avx2 b={b:#04x} pos={pos}"
+                        );
+                        assert_eq!(
+                            scan_attr_avx2(&buf, b'"'),
+                            scan_attr_scalar(&buf, b'"'),
+                            "attr_avx2 b={b:#04x} pos={pos}"
+                        );
+                        assert_eq!(
+                            scan_attr_clean_avx2(&buf, b'"'),
+                            scan_attr_clean_scalar(&buf, b'"'),
+                            "attr_clean_avx2 b={b:#04x} pos={pos}"
+                        );
+                        assert_eq!(
+                            scan_name_and_colon_avx2(&buf),
+                            scan_name_and_colon_scalar(&buf),
+                            "name_colon_avx2 b={b:#04x} pos={pos}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn block64_matches_scalar_all_bytes_and_boundaries() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // Exhaustively test every byte 0x00..=0xFF across 64-byte boundaries
+        for b in 0u8..=255u8 {
+            for pos in [0usize, 1, 31, 63, 64, 65, 127, 128] {
+                let mut buf = vec![b'a'; pos + 20];
+                buf[pos] = b;
+                unsafe {
+                    let mut blk = Block64::EMPTY;
+                    assert_eq!(
+                        blk.scan_content_clean(&buf, 0),
+                        scan_content_clean_scalar(&buf),
+                        "block64 content b={b:#04x} pos={pos}"
+                    );
+                    blk = Block64::EMPTY;
+                    assert_eq!(
+                        blk.scan_attr_dquote_clean(&buf, 0),
+                        scan_attr_clean_scalar(&buf, b'"'),
+                        "block64 attr b={b:#04x} pos={pos}"
+                    );
+                    blk = Block64::EMPTY;
+                    assert_eq!(
+                        blk.scan_ncname_end(&buf, 0),
+                        scan_name_like_continuation_scalar::<false>(&buf),
+                        "block64 ncname b={b:#04x} pos={pos}"
+                    );
+                    blk = Block64::EMPTY;
+                    let (sl, sc) = scan_name_and_colon_scalar(&buf);
+                    let ec = if sc < u16::MAX as usize {
+                        sc as u16
+                    } else {
+                        u16::MAX
+                    };
+                    assert_eq!(
+                        blk.scan_name_and_colon_end(&buf, 0),
+                        (sl, ec),
+                        "block64 name_colon b={b:#04x} pos={pos}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn name_and_colon_handles_multiple_and_trailing_colons() {
+        for sample in [
+            &b"saml:Assertion "[..],
+            &b"ID=\"1\""[..],
+            &b"foo bar:baz"[..],
+            &b"a:b:c "[..],
+            &b"aaaaaaaaaaaaaaaaa:bb "[..],
+            &b"aaaaaaaaaaaaaaaaa:bb:cc "[..],
+            &b":leading "[..],
+            &b"trailing: "[..],
+            &b"short"[..],
+        ] {
+            assert_eq!(
+                scan_name_continuation_and_colon(sample),
+                scan_name_and_colon_scalar(sample),
+                "sample={:?}",
+                std::str::from_utf8(sample)
+            );
+        }
     }
 }
 

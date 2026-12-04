@@ -23,14 +23,14 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use crate::dom::{
-    Attribute, Document, Element, NodeId, NodeKind, ProcessingInstruction, QName, XmlDeclaration,
+    Attribute, Document, NodeId, NodeKind, ProcessingInstruction, QName, XmlDeclaration,
 };
 use crate::error::{XmlError, XmlResult};
 use crate::namespace::NamespaceResolver;
 use crate::parser::{
-    borrow_from_cow, is_xml_char, parse_cdata, parse_comment, parse_doctype, parse_name, parse_pi,
-    parse_quoted_value_with_entities, parse_reference_with_entities, parse_xml_declaration,
-    split_qname, Cursor, EntityCache, EntityMap, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENTITY_EXPANSION,
+    is_xml_char, parse_cdata, parse_comment, parse_doctype, parse_name, parse_pi,
+    parse_quoted_value_with_entities, parse_reference_into, parse_xml_declaration, scan_name_fast,
+    Cursor, EntityCache, EntityMap, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENTITY_EXPANSION,
 };
 
 /// A namespace declaration made by a start tag.
@@ -142,9 +142,12 @@ pub enum PullEvent<'a> {
 pub(crate) trait TokenSink<'a> {
     fn xml_declaration(&mut self, decl: XmlDeclaration<'a>);
     fn doctype(&mut self, raw: Cow<'a, str>);
+    #[allow(clippy::too_many_arguments)]
     fn start_element(
         &mut self,
-        name: QName<'a>,
+        namespace_uri: Option<Cow<'a, str>>,
+        prefix: Option<Cow<'a, str>>,
+        local_name: Cow<'a, str>,
         attributes: Vec<Attribute<'a>>,
         namespace_declarations: Vec<(Cow<'a, str>, Cow<'a, str>)>,
         byte_start: usize,
@@ -172,15 +175,145 @@ enum Phase {
     Done,
 }
 
-/// What the tokenizer must remember about an open element: the raw tag name
-/// for end-tag matching and whether this element pushed a namespace scope.
-/// Anything a sink needs (resolved name, node id, namespace count) lives on the
-/// sink's own stack.
-#[derive(Debug)]
-struct OpenElement<'a> {
-    raw_name: Cow<'a, str>,
-    pushed_ns_scope: bool,
+const NS_SCOPE_BIT: usize = 1usize << (usize::BITS - 1);
+
+/// Compact open-element record: 16 bytes, `Copy`, zero `Drop` glue.
+/// Stores the byte offset and length of the raw tag name in `input` plus a
+/// 1-bit flag recording whether this element pushed a namespace scope.
+#[derive(Debug, Clone, Copy)]
+struct OpenElement {
+    name_start: usize,
+    len_and_ns: usize,
 }
+
+impl OpenElement {
+    const ZERO: Self = OpenElement {
+        name_start: 0,
+        len_and_ns: 0,
+    };
+
+    #[inline(always)]
+    fn new(name_start: usize, name_len: usize, pushed_ns_scope: bool) -> Self {
+        debug_assert!(name_len < NS_SCOPE_BIT);
+        OpenElement {
+            name_start,
+            len_and_ns: name_len | if pushed_ns_scope { NS_SCOPE_BIT } else { 0 },
+        }
+    }
+
+    #[inline(always)]
+    fn name_len(self) -> usize {
+        self.len_and_ns & !NS_SCOPE_BIT
+    }
+
+    #[inline(always)]
+    fn pushed_ns_scope(self) -> bool {
+        (self.len_and_ns & NS_SCOPE_BIT) != 0
+    }
+
+    #[inline(always)]
+    fn raw_name(self, input: &str) -> &str {
+        &input[self.name_start..self.name_start + self.name_len()]
+    }
+}
+
+/// Fixed-capacity inline stack with heap overflow for deep documents.
+/// Avoids heap allocation for nesting depth <= 16 (covers typical SAML/SOAP/Atom XML).
+struct SmallStack<T: Copy> {
+    inline: [T; 16],
+    len: usize,
+    overflow: Vec<T>,
+}
+
+impl<T: Copy> SmallStack<T> {
+    #[inline(always)]
+    fn new(default: T) -> Self {
+        SmallStack {
+            inline: [default; 16],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    fn push(&mut self, val: T) {
+        if self.len < 16 {
+            self.inline[self.len] = val;
+            self.len += 1;
+        } else {
+            self.push_overflow(val);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_overflow(&mut self, val: T) {
+        self.overflow.push(val);
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        if self.len <= 16 {
+            self.len -= 1;
+            Some(self.inline[self.len])
+        } else {
+            self.pop_overflow()
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_overflow(&mut self) -> Option<T> {
+        self.len -= 1;
+        self.overflow.pop()
+    }
+
+    #[inline(always)]
+    fn last(&self) -> Option<T> {
+        if self.len == 0 {
+            None
+        } else if self.len <= 16 {
+            Some(self.inline[self.len - 1])
+        } else {
+            self.overflow.last().copied()
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.overflow.clear();
+    }
+}
+
+/// Copy-only raw attribute entry collected while scanning a start tag.
+/// When `val_len == usize::MAX`, `val_start` indexes into `owned_attr_vals`.
+/// Being `Copy` eliminates per-element drop loops on `attr_scratch.clear()`
+/// and `std::mem::replace` overhead during resolution.
+#[derive(Clone, Copy)]
+struct RawAttr {
+    name_start: usize,
+    name_len: usize,
+    colon: usize,
+    val_start: usize,
+    val_len: usize,
+}
+
+type FastResult<T> = Result<T, ()>;
 
 /// Shared XML tokenizer: one syntactic unit per [`Tokenizer::step`], reported
 /// to a [`TokenSink`]. Fuses to the done state after any error.
@@ -191,10 +324,24 @@ pub(crate) struct Tokenizer<'a> {
     forbid_entities: bool,
     seen_doctype: bool,
     ns_resolver: Option<NamespaceResolver<'a>>,
+    /// Single-entry MRU cache for the most recently resolved namespace prefix.
+    /// In SAML documents where consecutive tags share a prefix (`saml`, `md`,
+    /// `ds`), this resolves prefixes in a couple of instructions without
+    /// scanning the scope bindings.
+    ns_cache_prefix: &'a str,
+    ns_cache_uri: Option<Cow<'a, str>>,
     entities: EntityMap,
     entity_cache: EntityCache,
     entity_budget: usize,
-    stack: Vec<OpenElement<'a>>,
+    stack: SmallStack<OpenElement>,
+    /// Reusable attribute buffer cleared per start tag to eliminate per-element
+    /// temporary `Vec` allocations.
+    attr_scratch: Vec<RawAttr>,
+    /// Side buffer for attribute values that required entity expansion (owned `String`).
+    owned_attr_vals: Vec<String>,
+    /// Stored error for cold-path propagation without passing 56-byte
+    /// `XmlError` values through hot internal call frames.
+    last_error: Option<XmlError>,
     phase: Phase,
 }
 
@@ -207,10 +354,15 @@ impl<'a> Tokenizer<'a> {
             forbid_entities: false,
             seen_doctype: false,
             ns_resolver: namespace_aware.then(NamespaceResolver::new),
+            ns_cache_prefix: "",
+            ns_cache_uri: None,
             entities: EntityMap::default(),
             entity_cache: EntityCache::default(),
             entity_budget: DEFAULT_MAX_ENTITY_EXPANSION,
-            stack: Vec::new(),
+            stack: SmallStack::new(OpenElement::ZERO),
+            attr_scratch: Vec::new(),
+            owned_attr_vals: Vec::new(),
+            last_error: None,
             phase: Phase::Start,
         }
     }
@@ -235,6 +387,93 @@ impl<'a> Tokenizer<'a> {
         self
     }
 
+    #[cold]
+    #[inline(never)]
+    fn fail<T>(&mut self, err: XmlError) -> FastResult<T> {
+        self.last_error = Some(err);
+        Err(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_parse<T>(&mut self, msg: &str) -> FastResult<T> {
+        let err = XmlError::parse(msg, self.cursor.line(), self.cursor.column());
+        self.last_error = Some(err);
+        Err(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_wf<T>(&mut self, msg: &str) -> FastResult<T> {
+        let err = XmlError::well_formedness(msg, self.cursor.line(), self.cursor.column());
+        self.last_error = Some(err);
+        Err(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_eof<T>(&mut self) -> FastResult<T> {
+        self.last_error = Some(XmlError::UnexpectedEof);
+        Err(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_undeclared_prefix<T>(&mut self, p: &str) -> FastResult<T> {
+        let err = XmlError::namespace(
+            format!("Undeclared namespace prefix: {}", p),
+            self.cursor.line(),
+            self.cursor.column(),
+        );
+        self.last_error = Some(err);
+        Err(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_error(&mut self) -> XmlError {
+        self.phase = Phase::Done;
+        self.stack.clear();
+        self.last_error.take().unwrap_or(XmlError::UnexpectedEof)
+    }
+
+    #[inline(always)]
+    fn pop_ns_scope(&mut self) {
+        if let Some(resolver) = self.ns_resolver.as_mut() {
+            if resolver.pop_scope_invalidates(self.ns_cache_prefix) {
+                self.ns_cache_prefix = "";
+                self.ns_cache_uri = None;
+            }
+        }
+    }
+
+    /// Resolve a non-empty prefix using the 1-entry MRU cache before falling
+    /// back to `NamespaceResolver::resolve`.
+    #[inline(always)]
+    fn resolve_prefix_cached(&mut self, prefix: &'a str) -> FastResult<Cow<'a, str>> {
+        if !self.ns_cache_prefix.is_empty() && self.ns_cache_prefix.as_bytes() == prefix.as_bytes()
+        {
+            if let Some(uri) = self.ns_cache_uri.as_ref() {
+                return Ok(uri.clone());
+            }
+        }
+        self.resolve_prefix_miss(prefix)
+    }
+
+    #[inline(never)]
+    fn resolve_prefix_miss(&mut self, prefix: &'a str) -> FastResult<Cow<'a, str>> {
+        let Some(resolver) = self.ns_resolver.as_ref() else {
+            return self.fail_undeclared_prefix(prefix);
+        };
+        let Some(uri) = resolver.resolve(prefix) else {
+            return self.fail_undeclared_prefix(prefix);
+        };
+        let cloned = uri.clone();
+        self.ns_cache_prefix = prefix;
+        self.ns_cache_uri = Some(cloned.clone());
+        Ok(cloned)
+    }
+
     /// Consume one syntactic unit and report it to `sink`.
     ///
     /// Returns `Ok(true)` while more input may follow and `Ok(false)` once the
@@ -249,15 +488,63 @@ impl<'a> Tokenizer<'a> {
         }
         match self.step_inner(sink) {
             Ok(more) => Ok(more),
-            Err(err) => {
-                self.phase = Phase::Done;
-                self.stack.clear();
-                Err(err)
-            }
+            Err(()) => Err(self.take_error()),
         }
     }
 
-    fn step_inner<S: TokenSink<'a>>(&mut self, sink: &mut S) -> XmlResult<bool> {
+    /// Drive the tokenizer to completion directly into `sink`, staying in a
+    /// tight content loop while elements are open instead of re-dispatching
+    /// `Phase` on every token.
+    pub(crate) fn parse_all<S: TokenSink<'a>>(&mut self, sink: &mut S) -> XmlResult<()> {
+        // Start + Prolog until Content
+        loop {
+            match self.phase {
+                Phase::Start | Phase::Prolog => match self.step_inner(sink) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    Err(()) => return Err(self.take_error()),
+                },
+                Phase::Content => break,
+                Phase::Trailing | Phase::Done => break,
+            }
+        }
+
+        // Tight Content loop
+        if self.phase == Phase::Content {
+            let bytes = self.cursor.input.as_bytes();
+            while !self.stack.is_empty() {
+                let pos = self.cursor.pos;
+                if pos < bytes.len() && bytes[pos] == b'<' {
+                    let next = bytes.get(pos + 1).copied();
+                    let res = match next {
+                        Some(b'/') => self.scan_end_element_fast(sink),
+                        Some(b'!') => self.scan_bang(sink),
+                        Some(b'?') => self.scan_pi_fast(sink),
+                        Some(_) => self.scan_start_element_fast(sink),
+                        None => self.fail_eof(),
+                    };
+                    if res.is_err() {
+                        return Err(self.take_error());
+                    }
+                } else if self.scan_text_fast(sink).is_err() {
+                    return Err(self.take_error());
+                }
+            }
+            self.phase = Phase::Trailing;
+        }
+
+        // Trailing
+        while self.phase != Phase::Done {
+            match self.step_inner(sink) {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(()) => return Err(self.take_error()),
+            }
+        }
+        Ok(())
+    }
+
+    fn step_inner<S: TokenSink<'a>>(&mut self, sink: &mut S) -> FastResult<bool> {
         match self.phase {
             Phase::Start => {
                 self.cursor.skip_bom();
@@ -267,7 +554,10 @@ impl<'a> Tokenizer<'a> {
                     || self.cursor.starts_with("<?xml\r")
                     || self.cursor.starts_with("<?xml\n")
                 {
-                    let decl = parse_xml_declaration(&mut self.cursor)?;
+                    let decl = match parse_xml_declaration(&mut self.cursor) {
+                        Ok(d) => d,
+                        Err(e) => return self.fail(e),
+                    };
                     sink.xml_declaration(decl);
                 }
                 Ok(true)
@@ -275,57 +565,57 @@ impl<'a> Tokenizer<'a> {
             Phase::Prolog => {
                 self.cursor.skip_whitespace();
                 if self.cursor.is_eof() {
-                    return Err(XmlError::well_formedness(
+                    return self.fail(XmlError::well_formedness(
                         "Document must have a root element",
                         0,
                         0,
                     ));
                 }
-                if self.cursor.starts_with("<!--") {
-                    self.scan_comment(sink)?;
-                    return Ok(true);
-                }
-                if self.cursor.starts_with("<?") {
-                    self.scan_pi(sink)?;
-                    return Ok(true);
-                }
-                if self.cursor.starts_with("<!DOCTYPE") {
-                    if self.forbid_dtd {
-                        return Err(XmlError::parse(
-                            "DOCTYPE declarations are not allowed (forbid_dtd)",
-                            self.cursor.line(),
-                            self.cursor.column(),
-                        ));
+                let bytes = self.cursor.input.as_bytes();
+                if bytes[self.cursor.pos] == b'<' {
+                    match bytes.get(self.cursor.pos + 1).copied() {
+                        Some(b'!') => {
+                            if self.cursor.starts_with("<!--") {
+                                self.scan_comment_fast(sink)?;
+                                return Ok(true);
+                            }
+                            if self.cursor.starts_with("<!DOCTYPE") {
+                                if self.forbid_dtd {
+                                    return self.fail_parse(
+                                        "DOCTYPE declarations are not allowed (forbid_dtd)",
+                                    );
+                                }
+                                if self.seen_doctype {
+                                    return self.fail_wf("Only one DOCTYPE declaration is allowed");
+                                }
+                                let start = self.cursor.pos;
+                                if let Err(e) = parse_doctype(
+                                    &mut self.cursor,
+                                    &mut self.entities,
+                                    &mut self.entity_budget,
+                                    self.forbid_entities,
+                                    self.max_depth,
+                                ) {
+                                    return self.fail(e);
+                                }
+                                self.seen_doctype = true;
+                                sink.doctype(Cow::Borrowed(
+                                    &self.cursor.input[start..self.cursor.pos],
+                                ));
+                                return Ok(true);
+                            }
+                        }
+                        Some(b'?') => {
+                            self.scan_pi_fast(sink)?;
+                            return Ok(true);
+                        }
+                        _ => {}
                     }
-                    if self.seen_doctype {
-                        return Err(XmlError::well_formedness(
-                            "Only one DOCTYPE declaration is allowed",
-                            self.cursor.line(),
-                            self.cursor.column(),
-                        ));
-                    }
-                    let start = self.cursor.pos;
-                    parse_doctype(
-                        &mut self.cursor,
-                        &mut self.entities,
-                        &mut self.entity_budget,
-                        self.forbid_entities,
-                        self.max_depth,
-                    )?;
-                    self.seen_doctype = true;
-                    sink.doctype(Cow::Borrowed(&self.cursor.input[start..self.cursor.pos]));
-                    return Ok(true);
-                }
-                if self.cursor.starts_with("<") {
-                    self.scan_start_element(sink)?;
+                    self.scan_start_element_fast(sink)?;
                     self.phase = Phase::Content;
                     return Ok(true);
                 }
-                Err(XmlError::well_formedness(
-                    "Content found outside of root element",
-                    self.cursor.line(),
-                    self.cursor.column(),
-                ))
+                self.fail_wf("Content found outside of root element")
             }
             Phase::Content => {
                 if self.stack.is_empty() {
@@ -333,22 +623,17 @@ impl<'a> Tokenizer<'a> {
                     return Ok(true);
                 }
                 let bytes = self.cursor.input.as_bytes();
-                if bytes.get(self.cursor.pos) == Some(&b'<') {
-                    if self.cursor.starts_with("</") {
-                        self.scan_end_element(sink)?;
-                    } else if self.cursor.starts_with("<![CDATA[") {
-                        self.scan_cdata(sink)?;
-                    } else if self.cursor.starts_with("<!--") {
-                        self.scan_comment(sink)?;
-                    } else if self.cursor.starts_with("<?") {
-                        self.scan_pi(sink)?;
-                    } else {
-                        self.scan_start_element(sink)?;
+                let pos = self.cursor.pos;
+                if pos < bytes.len() && bytes[pos] == b'<' {
+                    match bytes.get(pos + 1).copied() {
+                        Some(b'/') => self.scan_end_element_fast(sink)?,
+                        Some(b'!') => self.scan_bang(sink)?,
+                        Some(b'?') => self.scan_pi_fast(sink)?,
+                        Some(_) => self.scan_start_element_fast(sink)?,
+                        None => return self.fail_eof(),
                     }
                 } else {
-                    // A text run can produce no token (e.g. an entity that
-                    // expands to nothing); that is not end-of-document.
-                    self.scan_text(sink)?;
+                    self.scan_text_fast(sink)?;
                 }
                 Ok(true)
             }
@@ -359,52 +644,102 @@ impl<'a> Tokenizer<'a> {
                     return Ok(false);
                 }
                 if self.cursor.starts_with("<!--") {
-                    self.scan_comment(sink)?;
+                    self.scan_comment_fast(sink)?;
                     return Ok(true);
                 }
                 if self.cursor.starts_with("<?") {
-                    self.scan_pi(sink)?;
+                    self.scan_pi_fast(sink)?;
                     return Ok(true);
                 }
                 if self.cursor.starts_with("<") {
-                    return Err(XmlError::well_formedness(
-                        "Only one root element is allowed",
-                        self.cursor.line(),
-                        self.cursor.column(),
-                    ));
+                    return self.fail_wf("Only one root element is allowed");
                 }
-                Err(XmlError::well_formedness(
-                    "Content found outside of root element",
-                    self.cursor.line(),
-                    self.cursor.column(),
-                ))
+                self.fail_wf("Content found outside of root element")
             }
             Phase::Done => Ok(false),
         }
     }
 
-    fn scan_comment<S: TokenSink<'a>>(&mut self, sink: &mut S) -> XmlResult<()> {
+    #[cold]
+    #[inline(never)]
+    fn scan_bang<S: TokenSink<'a>>(&mut self, sink: &mut S) -> FastResult<()> {
+        if self.cursor.starts_with("<![CDATA[") {
+            self.scan_cdata_fast(sink)
+        } else if self.cursor.starts_with("<!--") {
+            self.scan_comment_fast(sink)
+        } else {
+            self.scan_start_element_fast(sink)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_comment_fast<S: TokenSink<'a>>(&mut self, sink: &mut S) -> FastResult<()> {
         let start = self.cursor.pos;
-        let content = parse_comment(&mut self.cursor)?;
+        let content = match parse_comment(&mut self.cursor) {
+            Ok(c) => c,
+            Err(e) => return self.fail(e),
+        };
         sink.comment(content, start, self.cursor.pos);
         Ok(())
     }
 
-    fn scan_pi<S: TokenSink<'a>>(&mut self, sink: &mut S) -> XmlResult<()> {
+    #[cold]
+    #[inline(never)]
+    fn scan_pi_fast<S: TokenSink<'a>>(&mut self, sink: &mut S) -> FastResult<()> {
         let start = self.cursor.pos;
-        let pi = parse_pi(&mut self.cursor)?;
+        let pi = match parse_pi(&mut self.cursor) {
+            Ok(p) => p,
+            Err(e) => return self.fail(e),
+        };
         sink.processing_instruction(pi, start, self.cursor.pos);
         Ok(())
     }
 
-    fn scan_cdata<S: TokenSink<'a>>(&mut self, sink: &mut S) -> XmlResult<()> {
+    #[cold]
+    #[inline(never)]
+    fn scan_cdata_fast<S: TokenSink<'a>>(&mut self, sink: &mut S) -> FastResult<()> {
         let start = self.cursor.pos;
-        let content = parse_cdata(&mut self.cursor)?;
+        let content = match parse_cdata(&mut self.cursor) {
+            Ok(c) => c,
+            Err(e) => return self.fail(e),
+        };
         sink.cdata(content, start, self.cursor.pos);
         Ok(())
     }
 
-    fn scan_text<S: TokenSink<'a>>(&mut self, sink: &mut S) -> XmlResult<()> {
+    #[inline(always)]
+    fn scan_text_fast<S: TokenSink<'a>>(&mut self, sink: &mut S) -> FastResult<()> {
+        let bytes = self.cursor.input.as_bytes();
+        let scan_start = self.cursor.pos;
+        if scan_start >= bytes.len() {
+            return self.fail_eof();
+        }
+        let (advance, has_non_ascii_or_control) =
+            crate::simd::scan_content_delimiters(&bytes[scan_start..]);
+        let i = scan_start + advance;
+        if i < bytes.len() && bytes[i] == b'<' && !has_non_ascii_or_control {
+            self.cursor.pos = i;
+            if i > scan_start {
+                sink.text(
+                    Cow::Borrowed(&self.cursor.input[scan_start..i]),
+                    scan_start,
+                    i,
+                );
+            }
+            return Ok(());
+        }
+        self.scan_text_slow(sink, scan_start, i, has_non_ascii_or_control)
+    }
+
+    #[inline(never)]
+    fn scan_text_slow<S: TokenSink<'a>>(
+        &mut self,
+        sink: &mut S,
+        first_start: usize,
+        first_end: usize,
+        first_needs_val: bool,
+    ) -> FastResult<()> {
         enum TextBuf {
             Empty,
             Borrowed { start: usize },
@@ -412,17 +747,20 @@ impl<'a> Tokenizer<'a> {
         }
 
         impl TextBuf {
-            fn switch_to_owned(&mut self, input: &str, end_pos: usize) {
+            #[inline]
+            fn switch_to_owned_mut(&mut self, input: &str, end_pos: usize) -> &mut String {
                 match self {
                     TextBuf::Empty => {
                         *self = TextBuf::Owned {
                             start: end_pos,
-                            text: String::new(),
+                            text: String::with_capacity(32),
                         };
                     }
                     TextBuf::Borrowed { start } => {
                         let owned_start = *start;
-                        let text = input[owned_start..end_pos].to_string();
+                        let prefix = &input[owned_start..end_pos];
+                        let mut text = String::with_capacity(prefix.len().saturating_add(32));
+                        text.push_str(prefix);
                         *self = TextBuf::Owned {
                             start: owned_start,
                             text,
@@ -430,27 +768,18 @@ impl<'a> Tokenizer<'a> {
                     }
                     TextBuf::Owned { .. } => {}
                 }
-            }
-
-            fn push_str(&mut self, input: &str, end_pos: usize, s: &str) {
-                self.switch_to_owned(input, end_pos);
-                if let TextBuf::Owned { text, .. } = self {
-                    text.push_str(s);
+                match self {
+                    TextBuf::Owned { text, .. } => text,
+                    _ => unreachable!(),
                 }
             }
 
-            fn push_char(&mut self, input: &str, end_pos: usize, c: char) {
-                self.switch_to_owned(input, end_pos);
-                if let TextBuf::Owned { text, .. } = self {
-                    text.push(c);
-                }
-            }
-
-            fn into_parts<'a>(
+            #[inline]
+            fn into_parts<'b>(
                 self,
-                input: &'a str,
+                input: &'b str,
                 end_pos: usize,
-            ) -> Option<(Cow<'a, str>, usize)> {
+            ) -> Option<(Cow<'b, str>, usize)> {
                 match self {
                     TextBuf::Empty => None,
                     TextBuf::Borrowed { start } if start < end_pos => {
@@ -465,27 +794,31 @@ impl<'a> Tokenizer<'a> {
         }
 
         let mut text_buf = TextBuf::Empty;
-        loop {
-            if self.cursor.pos >= self.cursor.input.len() {
-                return Err(XmlError::UnexpectedEof);
-            }
+        let mut scan_start = first_start;
+        let mut i = first_end;
+        let mut has_non_ascii_or_control = first_needs_val;
+        let mut first_iter = true;
 
+        loop {
             let bytes = self.cursor.input.as_bytes();
-            let scan_start = self.cursor.pos;
-            let (advance, has_non_ascii_or_control) =
-                crate::simd::scan_content_delimiters(&bytes[scan_start..]);
-            let i = scan_start + advance;
+            if !first_iter {
+                if self.cursor.pos >= bytes.len() {
+                    return self.fail_eof();
+                }
+                scan_start = self.cursor.pos;
+                let (advance, flag) = crate::simd::scan_content_delimiters(&bytes[scan_start..]);
+                i = scan_start + advance;
+                has_non_ascii_or_control = flag;
+            }
+            first_iter = false;
 
             if i > scan_start {
                 if has_non_ascii_or_control {
                     let chunk = &self.cursor.input[scan_start..i];
                     for c in chunk.chars() {
                         if !is_xml_char(c) {
-                            return Err(XmlError::well_formedness(
-                                format!("Invalid XML character U+{:04X}", c as u32),
-                                self.cursor.line(),
-                                self.cursor.column(),
-                            ));
+                            let msg = format!("Invalid XML character U+{:04X}", c as u32);
+                            return self.fail_wf(&msg);
                         }
                     }
                 }
@@ -499,8 +832,8 @@ impl<'a> Tokenizer<'a> {
                 self.cursor.pos = i;
             }
 
-            if self.cursor.pos >= self.cursor.input.len() {
-                return Err(XmlError::UnexpectedEof);
+            if self.cursor.pos >= bytes.len() {
+                return self.fail_eof();
             }
 
             match bytes[self.cursor.pos] {
@@ -513,13 +846,16 @@ impl<'a> Tokenizer<'a> {
                 }
                 b'&' => {
                     let before_pos = self.cursor.pos;
-                    let resolved = parse_reference_with_entities(
+                    let out = text_buf.switch_to_owned_mut(self.cursor.input, before_pos);
+                    if let Err(e) = parse_reference_into(
                         &mut self.cursor,
                         &self.entities,
                         &mut self.entity_cache,
                         &mut self.entity_budget,
-                    )?;
-                    text_buf.push_str(self.cursor.input, before_pos, &resolved);
+                        out,
+                    ) {
+                        return self.fail(e);
+                    }
                 }
                 b'\r' => {
                     let before_pos = self.cursor.pos;
@@ -527,15 +863,12 @@ impl<'a> Tokenizer<'a> {
                     if self.cursor.peek_byte() == Some(b'\n') {
                         self.cursor.pos += 1;
                     }
-                    text_buf.push_char(self.cursor.input, before_pos, '\n');
+                    let out = text_buf.switch_to_owned_mut(self.cursor.input, before_pos);
+                    out.push('\n');
                 }
                 b']' => {
                     if self.cursor.starts_with("]]>") {
-                        return Err(XmlError::well_formedness(
-                            "']]>' not allowed in element content",
-                            self.cursor.line(),
-                            self.cursor.column(),
-                        ));
+                        return self.fail_wf("']]>' not allowed in element content");
                     }
                     match &mut text_buf {
                         TextBuf::Empty => {
@@ -546,332 +879,577 @@ impl<'a> Tokenizer<'a> {
                         TextBuf::Borrowed { .. } => {}
                         TextBuf::Owned { text, .. } => text.push(']'),
                     }
-                    self.cursor.advance_no_newlines(1);
+                    self.cursor.pos += 1;
                 }
                 _ => {
-                    // `scan_content_delimiters` (src/simd.rs) is contracted to
-                    // stop only at `<`, `&`, `\r`, or `]`, so the arms above are
-                    // exhaustive for the current scanner. Don't encode that
-                    // cross-module invariant as `unreachable!()`: if the
-                    // scanner's delimiter set ever grows and this consumer is
-                    // missed, an `unreachable!()` here would turn every affected
-                    // document into a process-killing panic (a DoS on hostile
-                    // input). Degrade gracefully instead: validate and append
-                    // one whole character as ordinary content, then advance.
                     let Some(tail) = self.cursor.input.get(self.cursor.pos..) else {
-                        return Err(XmlError::well_formedness(
+                        return self.fail_wf(
                             "Parser stopped at a non-character boundary while scanning text",
-                            self.cursor.line(),
-                            self.cursor.column(),
-                        ));
+                        );
                     };
                     let Some(ch) = tail.chars().next() else {
-                        return Err(XmlError::UnexpectedEof);
+                        return self.fail_eof();
                     };
                     if !is_xml_char(ch) {
-                        return Err(XmlError::well_formedness(
-                            format!("Invalid XML character U+{:04X}", ch as u32),
-                            self.cursor.line(),
-                            self.cursor.column(),
-                        ));
+                        let msg = format!("Invalid XML character U+{:04X}", ch as u32);
+                        return self.fail_wf(&msg);
                     }
                     let before_pos = self.cursor.pos;
-                    self.cursor.advance_no_newlines(ch.len_utf8());
-                    text_buf.push_char(self.cursor.input, before_pos, ch);
+                    self.cursor.pos += ch.len_utf8();
+                    let out = text_buf.switch_to_owned_mut(self.cursor.input, before_pos);
+                    out.push(ch);
                 }
             }
         }
     }
 
-    fn scan_start_element<S: TokenSink<'a>>(&mut self, sink: &mut S) -> XmlResult<()> {
+    #[cold]
+    #[inline(never)]
+    fn parse_attr_value_slow(&mut self) -> FastResult<Cow<'a, str>> {
+        match parse_quoted_value_with_entities(
+            &mut self.cursor,
+            &self.entities,
+            &mut self.entity_cache,
+            &mut self.entity_budget,
+        ) {
+            Ok(v) => Ok(v),
+            Err(e) => self.fail(e),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_xmlns_attr(
+        &mut self,
+        attr_name: &'a str,
+        attr_value: Cow<'a, str>,
+        ns_decls: &mut Vec<(Cow<'a, str>, Cow<'a, str>)>,
+    ) -> FastResult<()> {
+        if attr_name.len() == 5 {
+            // "xmlns"
+            if ns_decls.iter().any(|(p, _)| p.is_empty()) {
+                let err = XmlError::well_formedness(
+                    format!("Duplicate attribute: {}", attr_name),
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            if &*attr_value == crate::namespace::XML_NAMESPACE
+                || &*attr_value == crate::namespace::XMLNS_NAMESPACE
+            {
+                let err = XmlError::namespace(
+                    "Reserved namespace must not be declared as the default namespace",
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            ns_decls.push((Cow::Borrowed(""), attr_value));
+            Ok(())
+        } else {
+            // "xmlns:<prefix>"
+            let prefix = &attr_name[6..];
+            if prefix == "xmlns" {
+                let err = XmlError::namespace(
+                    "The prefix 'xmlns' must not be declared",
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            if !crate::writer::is_valid_xml_ncname(prefix) {
+                let err = XmlError::namespace(
+                    format!("Invalid namespace declaration name: {}", attr_name),
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            if prefix == "xml" && &*attr_value != crate::namespace::XML_NAMESPACE {
+                let err = XmlError::namespace(
+                    "The prefix 'xml' must not be bound to any other namespace",
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            if prefix != "xml" && &*attr_value == crate::namespace::XML_NAMESPACE {
+                let err = XmlError::namespace(
+                    "The XML namespace must not be bound to another prefix",
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            if &*attr_value == crate::namespace::XMLNS_NAMESPACE {
+                let err = XmlError::namespace(
+                    "The xmlns namespace must not be declared",
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            if ns_decls.iter().any(|(p, _)| &**p == prefix) {
+                let err = XmlError::well_formedness(
+                    format!("Duplicate attribute: {}", attr_name),
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
+            ns_decls.push((Cow::Borrowed(prefix), attr_value));
+            Ok(())
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    #[inline(always)]
+    fn resolve_tag_ns(
+        &mut self,
+        tag_name: &'a str,
+        tag_colon: usize,
+    ) -> FastResult<(Option<Cow<'a, str>>, Option<Cow<'a, str>>, Cow<'a, str>)> {
+        if self.ns_resolver.is_some() {
+            if tag_colon != usize::MAX {
+                let prefix = &tag_name[..tag_colon];
+                let local = &tag_name[tag_colon + 1..];
+                let ns_uri = self.resolve_prefix_cached(prefix)?;
+                Ok((
+                    Some(ns_uri),
+                    Some(Cow::Borrowed(prefix)),
+                    Cow::Borrowed(local),
+                ))
+            } else {
+                let ns = self
+                    .ns_resolver
+                    .as_ref()
+                    .and_then(|r| r.resolve_default())
+                    .cloned();
+                Ok((ns, None, Cow::Borrowed(tag_name)))
+            }
+        } else {
+            Ok((None, None, Cow::Borrowed(tag_name)))
+        }
+    }
+
+    #[inline]
+    fn scan_start_element_fast<S: TokenSink<'a>>(&mut self, sink: &mut S) -> FastResult<()> {
         let depth = self.stack.len() as u32;
         if depth >= self.max_depth {
-            return Err(XmlError::parse(
+            let err = XmlError::parse(
                 format!(
                     "Element nesting exceeds maximum depth of {}",
                     self.max_depth
                 ),
                 self.cursor.line(),
                 self.cursor.column(),
-            ));
+            );
+            return self.fail(err);
         }
+
+        let input = self.cursor.input;
+        let bytes = input.as_bytes();
         let start_pos = self.cursor.pos;
+        if bytes.get(start_pos) != Some(&b'<') {
+            return self.fail_parse("Expected '<'");
+        }
+        let name_start = start_pos + 1;
+        self.cursor.pos = name_start;
 
-        self.cursor.expect("<")?;
-        let tag_name = parse_name(&mut self.cursor)?;
+        let (name_end, tag_colon) = scan_name_fast(&mut self.cursor);
+        if name_end == 0 {
+            return self.fail_parse("Expected XML name");
+        }
+        let tag_name = &input[name_start..name_end];
+        let mut pos = name_end;
 
-        let mut raw_attrs: Vec<(Cow<'a, str>, Cow<'a, str>)> = Vec::new();
+        // Super-fast path for elements with NO attributes (nearly half of all SAML elements!):
+        // `<saml:Subject>`, `<saml:Issuer>`, `<saml:AttributeStatement>`, `<ds:KeyInfo>`, etc.
+        if pos < bytes.len() {
+            let next_b = bytes[pos];
+            if next_b == b'>' {
+                let byte_end = pos + 1;
+                self.cursor.pos = byte_end;
+                let (ns_uri, prefix, local) = self.resolve_tag_ns(tag_name, tag_colon)?;
+                sink.start_element(
+                    ns_uri,
+                    prefix,
+                    local,
+                    Vec::new(),
+                    Vec::new(),
+                    start_pos,
+                    byte_end,
+                    depth,
+                );
+                self.stack
+                    .push(OpenElement::new(name_start, name_end - name_start, false));
+                return Ok(());
+            }
+            if next_b == b'/' && pos + 1 < bytes.len() && bytes[pos + 1] == b'>' {
+                let byte_end = pos + 2;
+                self.cursor.pos = byte_end;
+                let (ns_uri, prefix, local) = self.resolve_tag_ns(tag_name, tag_colon)?;
+                sink.start_element(
+                    ns_uri,
+                    prefix,
+                    local,
+                    Vec::new(),
+                    Vec::new(),
+                    start_pos,
+                    byte_end,
+                    depth,
+                );
+                sink.end_element(start_pos, byte_end, depth);
+                return Ok(());
+            }
+        }
+
+        self.attr_scratch.clear();
+        if !self.owned_attr_vals.is_empty() {
+            self.owned_attr_vals.clear();
+        }
         let mut ns_decls: Vec<(Cow<'a, str>, Cow<'a, str>)> = Vec::new();
 
         loop {
-            self.cursor.skip_whitespace();
-            if self.cursor.is_eof() {
-                return Err(XmlError::UnexpectedEof);
+            // Fast inline whitespace skip
+            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r') {
+                pos += 1;
             }
-            if matches!(self.cursor.peek_byte(), Some(b'>') | Some(b'/')) {
+            if pos >= bytes.len() {
+                self.cursor.pos = pos;
+                return self.fail_eof();
+            }
+            let b = bytes[pos];
+            if b == b'>' || b == b'/' {
                 break;
             }
-            let attr_name = parse_name(&mut self.cursor)?;
-            self.cursor.skip_whitespace();
-            self.cursor.expect("=")?;
-            self.cursor.skip_whitespace();
-            let attr_value = parse_quoted_value_with_entities(
-                &mut self.cursor,
-                &self.entities,
-                &mut self.entity_cache,
-                &mut self.entity_budget,
-            )?;
 
-            if &*attr_name == "xmlns" {
-                if ns_decls.iter().any(|(p, _)| p.is_empty()) {
-                    return Err(XmlError::well_formedness(
-                        format!("Duplicate attribute: {}", attr_name),
-                        self.cursor.line(),
-                        self.cursor.column(),
-                    ));
-                }
-                if &*attr_value == crate::namespace::XML_NAMESPACE
-                    || &*attr_value == crate::namespace::XMLNS_NAMESPACE
-                {
-                    return Err(XmlError::namespace(
-                        "Reserved namespace must not be declared as the default namespace",
-                        self.cursor.line(),
-                        self.cursor.column(),
-                    ));
-                }
-                ns_decls.push((Cow::Borrowed(""), attr_value));
-            } else if let Some(prefix) = attr_name.strip_prefix("xmlns:") {
-                if prefix == "xmlns" {
-                    return Err(XmlError::namespace(
-                        "The prefix 'xmlns' must not be declared",
-                        self.cursor.line(),
-                        self.cursor.column(),
-                    ));
-                }
-                if !crate::writer::is_valid_xml_ncname(prefix) {
-                    return Err(XmlError::namespace(
-                        format!("Invalid namespace declaration name: {}", attr_name),
-                        self.cursor.line(),
-                        self.cursor.column(),
-                    ));
-                }
-                if prefix == "xml" && &*attr_value != crate::namespace::XML_NAMESPACE {
-                    return Err(XmlError::namespace(
-                        "The prefix 'xml' must not be bound to any other namespace",
-                        self.cursor.line(),
-                        self.cursor.column(),
-                    ));
-                }
-                if prefix != "xml" && &*attr_value == crate::namespace::XML_NAMESPACE {
-                    return Err(XmlError::namespace(
-                        "The XML namespace must not be bound to another prefix",
-                        self.cursor.line(),
-                        self.cursor.column(),
-                    ));
-                }
-                if &*attr_value == crate::namespace::XMLNS_NAMESPACE {
-                    return Err(XmlError::namespace(
-                        "The xmlns namespace must not be declared",
-                        self.cursor.line(),
-                        self.cursor.column(),
-                    ));
-                }
-                if ns_decls.iter().any(|(p, _)| &**p == prefix) {
-                    return Err(XmlError::well_formedness(
-                        format!("Duplicate attribute: {}", attr_name),
-                        self.cursor.line(),
-                        self.cursor.column(),
-                    ));
-                }
-                let prefix_cow: Cow<'a, str> = match &attr_name {
-                    Cow::Borrowed(s) => Cow::Borrowed(&s[6..]),
-                    Cow::Owned(s) => Cow::Owned(s[6..].to_string()),
-                };
-                ns_decls.push((prefix_cow, attr_value));
+            // Scan attribute name + colon
+            let attr_name_start = pos;
+            self.cursor.pos = pos;
+            let (attr_name_end, attr_colon) = scan_name_fast(&mut self.cursor);
+            if attr_name_end == 0 {
+                return self.fail_parse("Expected XML name");
+            }
+            let attr_name = &input[attr_name_start..attr_name_end];
+            pos = attr_name_end;
+
+            // Expect '=' (fast path: no whitespace around '=')
+            if pos < bytes.len() && bytes[pos] == b'=' {
+                pos += 1;
             } else {
-                if raw_attrs.iter().any(|(n, _)| *n == *attr_name) {
-                    return Err(XmlError::well_formedness(
-                        format!("Duplicate attribute: {}", attr_name),
-                        self.cursor.line(),
-                        self.cursor.column(),
-                    ));
+                while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r') {
+                    pos += 1;
                 }
-                raw_attrs.push((attr_name, attr_value));
-            }
-
-            if let Some(b) = self.cursor.peek_byte() {
-                if b != b'>' && b != b'/' && b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' {
-                    return Err(XmlError::well_formedness(
-                        "Expected whitespace between attributes",
-                        self.cursor.line(),
-                        self.cursor.column(),
-                    ));
+                if pos >= bytes.len() || bytes[pos] != b'=' {
+                    self.cursor.pos = pos;
+                    return self.fail_parse("Expected '='");
+                }
+                pos += 1;
+                while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r') {
+                    pos += 1;
                 }
             }
-        }
 
-        let pushed_ns_scope = self.ns_resolver.is_some() && !ns_decls.is_empty();
-        if let Some(resolver) = self.ns_resolver.as_mut() {
-            if pushed_ns_scope {
-                resolver.push_scope();
-                for (prefix, uri) in &ns_decls {
-                    resolver.declare(prefix.clone(), uri.clone());
+            // Skip optional whitespace before quote if not immediately a quote
+            if pos < bytes.len() && bytes[pos] != b'"' && bytes[pos] != b'\'' {
+                while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r') {
+                    pos += 1;
                 }
             }
-        }
 
-        // Resolve names and consume the tag close. Every step here is fallible
-        // (undeclared prefix, duplicate attribute, missing `>`), and we have
-        // already pushed a namespace scope above — so any error must unwind
-        // that scope to keep `push_scope`/`pop_scope` balanced. `step` fuses
-        // the tokenizer on error today, which hides an unbalanced resolver,
-        // but the balance must not depend on that: keep it correct so the
-        // resolver stays reusable and the tokenizer could become resumable.
-        let (qname, resolved_attrs, self_closing, byte_end) =
-            match self.resolve_and_close_start_tag(&tag_name, raw_attrs) {
-                Ok(parts) => parts,
-                Err(err) => {
-                    if pushed_ns_scope {
-                        if let Some(resolver) = self.ns_resolver.as_mut() {
-                            resolver.pop_scope();
-                        }
-                    }
-                    return Err(err);
+            // Scan quoted attribute value (fast path: ASCII, no entities)
+            let quote = match bytes.get(pos).copied() {
+                Some(b'"') => b'"',
+                Some(b'\'') => b'\'',
+                _ => {
+                    self.cursor.pos = pos;
+                    return self.fail_parse("Expected quote character");
                 }
             };
+            let val_start = pos + 1;
+            let (adv, needs_val) = crate::simd::scan_attr_delimiters(&bytes[val_start..], quote);
+            let val_end = val_start + adv;
 
-        sink.start_element(qname, resolved_attrs, ns_decls, start_pos, byte_end, depth);
+            let ab = attr_name.as_bytes();
+            let is_xmlns = ab.len() >= 5
+                && ab[0] == b'x'
+                && ab.starts_with(b"xmlns")
+                && (ab.len() == 5 || ab[5] == b':');
+
+            if val_end < bytes.len() && bytes[val_end] == quote && !needs_val {
+                pos = val_end + 1;
+                if is_xmlns {
+                    self.cursor.pos = pos;
+                    self.handle_xmlns_attr(
+                        attr_name,
+                        Cow::Borrowed(&input[val_start..val_end]),
+                        &mut ns_decls,
+                    )?;
+                } else {
+                    self.attr_scratch.push(RawAttr {
+                        name_start: attr_name_start,
+                        name_len: attr_name_end - attr_name_start,
+                        colon: attr_colon,
+                        val_start,
+                        val_len: val_end - val_start,
+                    });
+                }
+            } else {
+                self.cursor.pos = pos;
+                let v = self.parse_attr_value_slow()?;
+                pos = self.cursor.pos;
+                if is_xmlns {
+                    self.handle_xmlns_attr(attr_name, v, &mut ns_decls)?;
+                } else {
+                    match v {
+                        Cow::Borrowed(s) => {
+                            let off = s.as_ptr() as usize - input.as_ptr() as usize;
+                            self.attr_scratch.push(RawAttr {
+                                name_start: attr_name_start,
+                                name_len: attr_name_end - attr_name_start,
+                                colon: attr_colon,
+                                val_start: off,
+                                val_len: s.len(),
+                            });
+                        }
+                        Cow::Owned(s) => {
+                            let owned_idx = self.owned_attr_vals.len();
+                            self.owned_attr_vals.push(s);
+                            self.attr_scratch.push(RawAttr {
+                                name_start: attr_name_start,
+                                name_len: attr_name_end - attr_name_start,
+                                colon: attr_colon,
+                                val_start: owned_idx,
+                                val_len: usize::MAX,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Separator check after closing quote
+            if pos < bytes.len() {
+                let nb = bytes[pos];
+                if nb == b' ' {
+                    pos += 1;
+                } else if nb == b'>' || nb == b'/' {
+                    break;
+                } else if nb != b'\t' && nb != b'\n' && nb != b'\r' {
+                    self.cursor.pos = pos;
+                    return self.fail_wf("Expected whitespace between attributes");
+                }
+            }
+        }
+
+        // Consume `>` or `/>`
+        let self_closing = if bytes[pos] == b'>' {
+            pos += 1;
+            false
+        } else if pos + 1 < bytes.len() && bytes[pos + 1] == b'>' {
+            pos += 2;
+            true
+        } else {
+            self.cursor.pos = pos;
+            return self.fail_parse("Expected '/>'");
+        };
+        let byte_end = pos;
+        self.cursor.pos = byte_end;
+
+        // Push namespace scope if any xmlns declarations were present
+        let pushed_ns_scope = self.ns_resolver.is_some() && !ns_decls.is_empty();
+        if pushed_ns_scope {
+            if let Some(resolver) = self.ns_resolver.as_mut() {
+                resolver.push_scope();
+                for (prefix, uri) in &ns_decls {
+                    if !self.ns_cache_prefix.is_empty()
+                        && prefix.as_bytes() == self.ns_cache_prefix.as_bytes()
+                    {
+                        self.ns_cache_prefix = "";
+                        self.ns_cache_uri = None;
+                    }
+                    resolver.declare_validated(prefix.clone(), uri.clone());
+                }
+            }
+        }
+
+        // Resolve element and attribute QNames, unwinding the pushed namespace
+        // scope on any error so `push_scope`/`pop_scope` always stay balanced.
+        let (tag_ns_uri, tag_prefix, tag_local) = match self.resolve_tag_ns(tag_name, tag_colon) {
+            Ok(parts) => parts,
+            Err(()) => {
+                if pushed_ns_scope {
+                    self.pop_ns_scope();
+                }
+                return Err(());
+            }
+        };
+
+        let ns_aware = self.ns_resolver.is_some();
+        let attr_count = self.attr_scratch.len();
+        let mut resolved_attrs: Vec<Attribute<'a>> = if attr_count == 0 {
+            Vec::new()
+        } else {
+            Vec::with_capacity(attr_count)
+        };
+
+        let out_ptr = resolved_attrs.as_mut_ptr();
+        for idx in 0..attr_count {
+            let raw = self.attr_scratch[idx];
+            let raw_name = &input[raw.name_start..raw.name_start + raw.name_len];
+
+            let (a_ns_uri, a_prefix, a_local) = if ns_aware && raw.colon != usize::MAX {
+                let p = &raw_name[..raw.colon];
+                let local = &raw_name[raw.colon + 1..];
+                let ns_uri = match self.resolve_prefix_cached(p) {
+                    Ok(u) => u,
+                    Err(()) => {
+                        if pushed_ns_scope {
+                            self.pop_ns_scope();
+                        }
+                        return Err(());
+                    }
+                };
+                (Some(ns_uri), Some(Cow::Borrowed(p)), local)
+            } else {
+                (None, None, raw_name)
+            };
+
+            // Duplicate check on resolved (namespace_uri, local_name).
+            // Strictly subsumes raw-name duplicate checks!
+            let existing_slice = unsafe { std::slice::from_raw_parts(out_ptr, idx) };
+            for existing in existing_slice {
+                if existing.name.local_name.as_bytes() == a_local.as_bytes()
+                    && existing.name.namespace_uri.as_deref() == a_ns_uri.as_deref()
+                {
+                    if pushed_ns_scope {
+                        self.pop_ns_scope();
+                    }
+                    let err_qname = QName {
+                        namespace_uri: a_ns_uri,
+                        prefix: a_prefix,
+                        local_name: Cow::Borrowed(a_local),
+                    };
+                    let err = XmlError::well_formedness(
+                        format!("Duplicate attribute: {}", err_qname),
+                        self.cursor.line(),
+                        self.cursor.column(),
+                    );
+                    return self.fail(err);
+                }
+            }
+
+            let attr_value = if raw.val_len != usize::MAX {
+                Cow::Borrowed(&input[raw.val_start..raw.val_start + raw.val_len])
+            } else {
+                Cow::Owned(std::mem::take(&mut self.owned_attr_vals[raw.val_start]))
+            };
+
+            // SAFETY: `resolved_attrs` has capacity >= `attr_count` and `idx < attr_count`.
+            // Writing each field directly into `out_ptr.add(idx)` eliminates the
+            // 96-byte stack temporary and overlapping YMM store-forwarding stalls.
+            unsafe {
+                let slot = out_ptr.add(idx);
+                std::ptr::addr_of_mut!((*slot).name.namespace_uri).write(a_ns_uri);
+                std::ptr::addr_of_mut!((*slot).name.prefix).write(a_prefix);
+                std::ptr::addr_of_mut!((*slot).name.local_name).write(Cow::Borrowed(a_local));
+                std::ptr::addr_of_mut!((*slot).value).write(attr_value);
+                resolved_attrs.set_len(idx + 1);
+            }
+        }
+
+        sink.start_element(
+            tag_ns_uri,
+            tag_prefix,
+            tag_local,
+            resolved_attrs,
+            ns_decls,
+            start_pos,
+            byte_end,
+            depth,
+        );
 
         if self_closing {
             sink.end_element(start_pos, byte_end, depth);
             if pushed_ns_scope {
-                if let Some(resolver) = self.ns_resolver.as_mut() {
-                    resolver.pop_scope();
-                }
+                self.pop_ns_scope();
             }
         } else {
-            self.stack.push(OpenElement {
-                raw_name: tag_name,
+            self.stack.push(OpenElement::new(
+                name_start,
+                name_end - name_start,
                 pushed_ns_scope,
-            });
+            ));
         }
         Ok(())
     }
 
-    /// Resolve the element and attribute QNames against the current namespace
-    /// scope and consume the tag's `>` or `/>`. Split out from
-    /// [`Self::scan_start_element`] so its single caller can unwind a
-    /// just-pushed namespace scope on any error (see the call site). Returns
-    /// the resolved name, resolved attributes, whether the tag self-closes, and
-    /// the byte offset immediately after the close.
-    #[allow(clippy::type_complexity)]
-    fn resolve_and_close_start_tag(
-        &mut self,
-        tag_name: &Cow<'a, str>,
-        raw_attrs: Vec<(Cow<'a, str>, Cow<'a, str>)>,
-    ) -> XmlResult<(QName<'a>, Vec<Attribute<'a>>, bool, usize)> {
-        let (prefix, local_name) = split_qname(tag_name);
-        let qname = if let Some(resolver) = self.ns_resolver.as_ref() {
-            let ns: Option<Cow<'a, str>> = if let Some(p) = prefix {
-                let uri = resolver.resolve(p).ok_or_else(|| {
-                    XmlError::namespace(
-                        format!("Undeclared namespace prefix: {}", p),
-                        self.cursor.line(),
-                        self.cursor.column(),
-                    )
-                })?;
-                Some(uri.clone())
-            } else {
-                resolver.resolve_default().cloned()
-            };
-            QName {
-                namespace_uri: ns,
-                prefix: prefix.map(|s| borrow_from_cow(tag_name, s)),
-                local_name: borrow_from_cow(tag_name, local_name),
-            }
-        } else {
-            QName::local(tag_name.clone())
-        };
-
-        let mut resolved_attrs = Vec::with_capacity(raw_attrs.len());
-        for (attr_name, attr_value) in raw_attrs {
-            let (a_prefix, a_local) = split_qname(&attr_name);
-            let a_qname = if let Some(resolver) = self.ns_resolver.as_ref() {
-                if let Some(p) = a_prefix {
-                    let ns_uri = resolver.resolve(p).ok_or_else(|| {
-                        XmlError::namespace(
-                            format!("Undeclared namespace prefix: {}", p),
-                            self.cursor.line(),
-                            self.cursor.column(),
-                        )
-                    })?;
-                    QName {
-                        namespace_uri: Some(ns_uri.clone()),
-                        prefix: Some(borrow_from_cow(&attr_name, p)),
-                        local_name: borrow_from_cow(&attr_name, a_local),
-                    }
-                } else {
-                    QName::local(borrow_from_cow(&attr_name, a_local))
-                }
-            } else {
-                QName::local(attr_name)
-            };
-            if resolved_attrs.iter().any(|existing: &Attribute<'a>| {
-                existing.name.local_name == a_qname.local_name
-                    && existing.name.namespace_uri.as_deref() == a_qname.namespace_uri.as_deref()
-            }) {
-                return Err(XmlError::well_formedness(
-                    format!("Duplicate attribute: {}", a_qname),
-                    self.cursor.line(),
-                    self.cursor.column(),
-                ));
-            }
-            resolved_attrs.push(Attribute {
-                name: a_qname,
-                value: attr_value,
-            });
-        }
-
-        let self_closing = self.cursor.peek_byte() == Some(b'/');
-        if self_closing {
-            self.cursor.expect("/>")?;
-        } else {
-            self.cursor.expect(">")?;
-        }
-        let byte_end = self.cursor.pos;
-        Ok((qname, resolved_attrs, self_closing, byte_end))
-    }
-
-    fn scan_end_element<S: TokenSink<'a>>(&mut self, sink: &mut S) -> XmlResult<()> {
+    #[inline(always)]
+    fn scan_end_element_fast<S: TokenSink<'a>>(&mut self, sink: &mut S) -> FastResult<()> {
         let Some(open) = self.stack.pop() else {
-            return Err(XmlError::well_formedness(
-                "Unexpected end tag",
-                self.cursor.line(),
-                self.cursor.column(),
-            ));
+            return self.fail_wf("Unexpected end tag");
         };
         let start = self.cursor.pos;
-        self.cursor.expect("</")?;
-        let end_tag_name = parse_name(&mut self.cursor)?;
+        let bytes = self.cursor.input.as_bytes();
+        let name_pos = start + 2;
+        let expected_len = open.name_len();
+        let after_name = name_pos + expected_len;
+
+        // Ultra-fast path: `</expected_name>` with no trailing whitespace.
+        // `expected` was already validated as a legal XML Name on the start tag,
+        // and `>` cannot be part of a Name, so a byte-exact match is 100% spec-exact.
+        if after_name < bytes.len()
+            && bytes[after_name] == b'>'
+            && bytes[name_pos..after_name] == bytes[open.name_start..open.name_start + expected_len]
+        {
+            let byte_end = after_name + 1;
+            self.cursor.pos = byte_end;
+            sink.end_element(start, byte_end, self.stack.len() as u32);
+            if open.pushed_ns_scope() {
+                self.pop_ns_scope();
+            }
+            return Ok(());
+        }
+
+        self.scan_end_element_slow(sink, open, start)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_end_element_slow<S: TokenSink<'a>>(
+        &mut self,
+        sink: &mut S,
+        open: OpenElement,
+        start: usize,
+    ) -> FastResult<()> {
+        if let Err(e) = self.cursor.expect("</") {
+            return self.fail(e);
+        }
+        let end_tag_name = match parse_name(&mut self.cursor) {
+            Ok(n) => n,
+            Err(e) => return self.fail(e),
+        };
         self.cursor.skip_whitespace();
-        self.cursor.expect(">")?;
-        if *end_tag_name != *open.raw_name {
-            return Err(XmlError::well_formedness(
+        if let Err(e) = self.cursor.expect(">") {
+            return self.fail(e);
+        }
+        let expected = open.raw_name(self.cursor.input);
+        if &*end_tag_name != expected {
+            let err = XmlError::well_formedness(
                 format!(
                     "Mismatched end tag: expected </{}>, found </{}>",
-                    open.raw_name, end_tag_name
+                    expected, end_tag_name
                 ),
                 self.cursor.line(),
                 self.cursor.column(),
-            ));
+            );
+            return self.fail(err);
         }
 
-        // After the pop, the stack length equals this element's depth.
         sink.end_element(start, self.cursor.pos, self.stack.len() as u32);
-        if open.pushed_ns_scope {
-            if let Some(resolver) = self.ns_resolver.as_mut() {
-                resolver.pop_scope();
-            }
+        if open.pushed_ns_scope() {
+            self.pop_ns_scope();
         }
         Ok(())
     }
@@ -897,13 +1475,20 @@ impl<'a> TokenSink<'a> for EventSink<'a> {
 
     fn start_element(
         &mut self,
-        name: QName<'a>,
+        namespace_uri: Option<Cow<'a, str>>,
+        prefix: Option<Cow<'a, str>>,
+        local_name: Cow<'a, str>,
         attributes: Vec<Attribute<'a>>,
         namespace_declarations: Vec<(Cow<'a, str>, Cow<'a, str>)>,
         byte_start: usize,
         byte_end: usize,
         depth: u32,
     ) {
+        let name = QName {
+            namespace_uri,
+            prefix,
+            local_name,
+        };
         if self.namespace_aware {
             for (prefix, uri) in &namespace_declarations {
                 self.pending.push_back(PullEvent::StartNamespace {
@@ -1072,54 +1657,44 @@ impl<'a> Iterator for PullParser<'a> {
 /// `NodeData` move into the arena, with no intermediate event value.
 struct DomSink<'a> {
     doc: Document<'a>,
-    stack: Vec<NodeId>,
+    stack: SmallStack<NodeId>,
 }
 
 impl<'a> DomSink<'a> {
     fn new(input: &'a str) -> Self {
-        let mut doc = Document::new();
-        doc.input = input;
         // Pre-allocate based on input size. Markup-heavy documents such as
         // plist files can be closer to 14 bytes per node once whitespace text
         // nodes are included, so larger inputs use a denser estimate to avoid
         // repeated arena growth during parsing.
         //
-        // Use `try_reserve` (not `reserve`) so a hostile or simply huge input
-        // cannot trigger an aborting upfront allocation via the global
-        // allocation-error handler. The reservation is only a hint: if the
-        // dense estimate fails on a memory-constrained host, fall back to the
-        // sparser estimate, and if that also fails just proceed — parsing still
-        // succeeds by regrowing the arena on demand.
+        // Uses `try_reserve` (not `reserve`) inside `with_input_and_capacity`
+        // so a hostile or huge input cannot trigger an aborting upfront
+        // allocation via the global allocation-error handler.
         let dense = if input.len() >= 256 * 1024 {
             input.len() / 14
         } else {
             input.len() / 40
         };
         let sparse = input.len() / 40;
-        if doc.nodes.try_reserve(dense).is_err() && dense != sparse {
-            let _ = doc.nodes.try_reserve(sparse);
-        }
+        let doc = Document::with_input_and_capacity(input, dense, sparse);
         let root = doc.root();
-        DomSink {
-            doc,
-            stack: vec![root],
-        }
+        let mut stack = SmallStack::new(root);
+        stack.push(root);
+        DomSink { doc, stack }
     }
 
-    #[inline]
+    #[inline(always)]
     fn parent(&self) -> NodeId {
         match self.stack.last() {
-            Some(&id) => id,
+            Some(id) => id,
             None => self.doc.root(),
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn append_leaf(&mut self, kind: NodeKind<'a>, byte_start: usize, byte_end: usize) {
         let parent = self.parent();
-        let id = self.doc.alloc_node(kind, byte_start);
-        self.doc.set_byte_end_pos(id, byte_end);
-        self.doc.append_child_unchecked(parent, id);
+        self.doc.push_leaf_fast(parent, kind, byte_start, byte_end);
     }
 
     fn finish(self, input: &'a str) -> XmlResult<Document<'a>> {
@@ -1155,10 +1730,12 @@ impl<'a> TokenSink<'a> for DomSink<'a> {
         self.doc.doctype = Some(raw);
     }
 
-    #[inline]
+    #[inline(always)]
     fn start_element(
         &mut self,
-        name: QName<'a>,
+        namespace_uri: Option<Cow<'a, str>>,
+        prefix: Option<Cow<'a, str>>,
+        local_name: Cow<'a, str>,
         attributes: Vec<Attribute<'a>>,
         namespace_declarations: Vec<(Cow<'a, str>, Cow<'a, str>)>,
         byte_start: usize,
@@ -1166,19 +1743,19 @@ impl<'a> TokenSink<'a> for DomSink<'a> {
         _depth: u32,
     ) {
         let parent = self.parent();
-        let id = self.doc.alloc_node(
-            NodeKind::Element(Element {
-                name,
-                attributes,
-                namespace_declarations,
-            }),
+        let id = self.doc.push_element_fast(
+            parent,
+            namespace_uri,
+            prefix,
+            local_name,
+            attributes,
+            namespace_declarations,
             byte_start,
         );
-        self.doc.append_child_unchecked(parent, id);
         self.stack.push(id);
     }
 
-    #[inline]
+    #[inline(always)]
     fn end_element(&mut self, _byte_start: usize, byte_end: usize, _depth: u32) {
         // Never pop the document root: the tokenizer only reports an end for
         // an element it reported a start for, so this guard is belt-and-braces.
@@ -1189,9 +1766,11 @@ impl<'a> TokenSink<'a> for DomSink<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn text(&mut self, content: Cow<'a, str>, byte_start: usize, byte_end: usize) {
-        self.append_leaf(NodeKind::Text(content), byte_start, byte_end);
+        let parent = self.parent();
+        self.doc
+            .push_text_fast(parent, content, byte_start, byte_end);
     }
 
     #[inline]
@@ -1223,7 +1802,7 @@ pub(crate) fn build_document<'a>(
     mut tokenizer: Tokenizer<'a>,
 ) -> XmlResult<Document<'a>> {
     let mut sink = DomSink::new(input);
-    while tokenizer.step(&mut sink)? {}
+    tokenizer.parse_all(&mut sink)?;
     sink.finish(input)
 }
 
@@ -1264,7 +1843,9 @@ pub fn document_from_pull<'a>(
                 byte_end,
                 depth,
             } => sink.start_element(
-                name,
+                name.namespace_uri,
+                name.prefix,
+                name.local_name,
                 attributes,
                 namespace_declarations,
                 byte_start,

@@ -5,6 +5,10 @@
 //! the [`Document`]. This avoids reference-counting overhead and makes tree
 //! mutation straightforward.
 
+use crate::compact::{
+    CompactNode, CompactTree, COLON_NONE, FLAG_PI_HAS_DATA, IDX_NONE, KIND_ATTRIBUTE, KIND_CDATA,
+    KIND_COMMENT, KIND_DOCUMENT, KIND_ELEMENT, KIND_PI, KIND_TEXT, NS_NONE,
+};
 use crate::fasthash::{FastHashMap, FastHashSet};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -160,7 +164,7 @@ impl<'d, 'a> Iterator for ChildrenIter<'d, 'a> {
             self.next = None;
             self.next_back = None;
         } else {
-            self.next = self.doc.nodes.get(id.0).and_then(|n| n.next_sibling);
+            self.next = self.doc.next_sibling(id);
         }
         Some(id)
     }
@@ -173,7 +177,7 @@ impl<'d, 'a> DoubleEndedIterator for ChildrenIter<'d, 'a> {
             self.next = None;
             self.next_back = None;
         } else {
-            self.next_back = self.doc.nodes.get(id.0).and_then(|n| n.prev_sibling);
+            self.next_back = self.doc.previous_sibling(id);
         }
         Some(id)
     }
@@ -371,15 +375,44 @@ impl<'a> Element<'a> {
     }
 }
 
+/// Compact optional `NodeId` packed into 4 bytes (`u32::MAX` = `None`).
+/// Keeps `NodeData` 56 bytes smaller than storing five 16-byte `Option<NodeId>`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OptNodeId(u32);
+
+impl OptNodeId {
+    pub(crate) const NONE: Self = OptNodeId(u32::MAX);
+
+    #[inline(always)]
+    pub(crate) fn some(id: NodeId) -> Self {
+        debug_assert!(id.0 < u32::MAX as usize);
+        OptNodeId(id.0 as u32)
+    }
+
+    #[inline(always)]
+    pub(crate) fn to_option(self) -> Option<NodeId> {
+        if self.0 == u32::MAX {
+            None
+        } else {
+            Some(NodeId(self.0 as usize))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_none(self) -> bool {
+        self.0 == u32::MAX
+    }
+}
+
 /// Internal representation of a node in the arena.
 #[derive(Debug, Clone)]
 pub(crate) struct NodeData<'a> {
     pub kind: NodeKind<'a>,
-    pub parent: Option<NodeId>,
-    pub first_child: Option<NodeId>,
-    pub last_child: Option<NodeId>,
-    pub next_sibling: Option<NodeId>,
-    pub prev_sibling: Option<NodeId>,
+    pub parent: OptNodeId,
+    pub first_child: OptNodeId,
+    pub last_child: OptNodeId,
+    pub next_sibling: OptNodeId,
+    pub prev_sibling: OptNodeId,
     /// Byte position in the original input for lazy line/column computation.
     pub byte_pos: usize,
     /// Byte position of the end of this node in the original input.
@@ -402,14 +435,23 @@ impl<'a> NodeData<'a> {
     }
 }
 
+/// Backing arena storage for [`Document`]: either the flat, low-allocation
+/// [`CompactTree`] produced by the parser or the mutable `Vec<NodeData>` used
+/// for programmatically constructed/mutated documents.
+#[derive(Debug, Clone)]
+pub(crate) enum DocStorage<'a> {
+    Compact(CompactTree<'a>),
+    Mutable(Vec<NodeData<'a>>),
+}
+
 /// An XML document represented as an arena-based tree.
 ///
-/// Nodes are stored in a flat `Vec` and referenced by [`NodeId`]. This provides
+/// Nodes are stored in a flat arena and referenced by [`NodeId`]. This provides
 /// O(1) node access and simple tree mutation without reference counting.
 #[derive(Debug, Clone)]
 pub struct Document<'a> {
-    /// The node arena.
-    pub(crate) nodes: Vec<NodeData<'a>>,
+    /// The node arena (compact flat arrays for parsed docs, mutable `NodeData` on edit).
+    pub(crate) storage: DocStorage<'a>,
     /// The root node id (always NodeId(0), the Document node).
     root: NodeId,
     /// Optional XML declaration.
@@ -462,16 +504,16 @@ impl<'a> Document<'a> {
     pub fn new() -> Self {
         let root_node = NodeData {
             kind: NodeKind::Document,
-            parent: None,
-            first_child: None,
-            last_child: None,
-            next_sibling: None,
-            prev_sibling: None,
+            parent: OptNodeId::NONE,
+            first_child: OptNodeId::NONE,
+            last_child: OptNodeId::NONE,
+            next_sibling: OptNodeId::NONE,
+            prev_sibling: OptNodeId::NONE,
             byte_pos: 0,
             byte_end_pos: 0,
         };
         Document {
-            nodes: vec![root_node],
+            storage: DocStorage::Mutable(vec![root_node]),
             root: NodeId(0),
             xml_declaration: None,
             doctype: None,
@@ -484,10 +526,97 @@ impl<'a> Document<'a> {
         }
     }
 
+    /// Construct a parsed `Document` backed by a compact flat-arena tree.
+    #[inline]
+    pub(crate) fn from_compact(
+        input: &'a str,
+        tree: CompactTree<'a>,
+        xml_declaration: Option<XmlDeclaration<'a>>,
+        doctype: Option<Cow<'a, str>>,
+    ) -> Self {
+        Document {
+            storage: DocStorage::Compact(tree),
+            root: NodeId(0),
+            xml_declaration,
+            doctype,
+            attribute_nodes: FastHashMap::default(),
+            doc_order: Vec::new(),
+            xpath_dirty: true,
+            attr_node_pool: Vec::new(),
+            input,
+            source_hint_valid: true,
+        }
+    }
+
+    /// Create a new document pre-sized for `input` with a best-effort capacity
+    /// reservation (single allocation instead of `vec![root]` + `try_reserve`).
+    pub(crate) fn with_input_and_capacity(input: &'a str, dense: usize, sparse: usize) -> Self {
+        let mut nodes = Vec::new();
+        if nodes.try_reserve(dense.saturating_add(1)).is_err() && dense != sparse {
+            let _ = nodes.try_reserve(sparse.saturating_add(1));
+        }
+        nodes.push(NodeData {
+            kind: NodeKind::Document,
+            parent: OptNodeId::NONE,
+            first_child: OptNodeId::NONE,
+            last_child: OptNodeId::NONE,
+            next_sibling: OptNodeId::NONE,
+            prev_sibling: OptNodeId::NONE,
+            byte_pos: 0,
+            byte_end_pos: 0,
+        });
+        Document {
+            storage: DocStorage::Mutable(nodes),
+            root: NodeId(0),
+            xml_declaration: None,
+            doctype: None,
+            attribute_nodes: FastHashMap::default(),
+            doc_order: Vec::new(),
+            xpath_dirty: true,
+            attr_node_pool: Vec::new(),
+            input,
+            source_hint_valid: false,
+        }
+    }
+
+    /// Promote compact storage to mutable `Vec<NodeData>` in place when a
+    /// mutator is called, preserving every `NodeId` and tree link 1-for-1.
+    #[inline]
+    fn ensure_mutable(&mut self) -> &mut Vec<NodeData<'a>> {
+        if matches!(self.storage, DocStorage::Compact(_)) {
+            self.promote_to_mutable();
+        }
+        match &mut self.storage {
+            DocStorage::Mutable(nodes) => nodes,
+            DocStorage::Compact(_) => unreachable!(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promote_to_mutable(&mut self) {
+        let prev = std::mem::replace(&mut self.storage, DocStorage::Mutable(Vec::new()));
+        if let DocStorage::Compact(tree) = prev {
+            self.storage = DocStorage::Mutable(tree.into_mutable(self.input));
+        }
+    }
+
+    #[inline(always)]
+    fn node_count(&self) -> usize {
+        match &self.storage {
+            DocStorage::Compact(t) => t.nodes.len(),
+            DocStorage::Mutable(n) => n.len(),
+        }
+    }
+
     /// Convert this Document into a `'static` lifetime by taking ownership of all data.
     pub fn into_static(self) -> Document<'static> {
+        let nodes = match self.storage {
+            DocStorage::Compact(t) => t.into_mutable(self.input),
+            DocStorage::Mutable(n) => n,
+        };
         Document {
-            nodes: self.nodes.into_iter().map(|n| n.into_static()).collect(),
+            storage: DocStorage::Mutable(nodes.into_iter().map(|n| n.into_static()).collect()),
             root: self.root,
             xml_declaration: self.xml_declaration.map(|d| d.into_static()),
             doctype: self.doctype.map(|s| Cow::Owned(s.into_owned())),
@@ -509,36 +638,210 @@ impl<'a> Document<'a> {
 
     /// Returns the document element (the single top-level element), if any.
     pub fn document_element(&self) -> Option<NodeId> {
-        self.children_iter(self.root)
-            .find(|&id| matches!(self.node_kind(id), Some(NodeKind::Element(_))))
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let mut cur = t.nodes.get(self.root.0)?.first_child;
+                while cur != IDX_NONE {
+                    let n = t.nodes[cur as usize];
+                    if n.kind == KIND_ELEMENT {
+                        return Some(NodeId(cur as usize));
+                    }
+                    cur = n.next_sibling;
+                }
+                None
+            }
+            DocStorage::Mutable(_) => self
+                .children_iter(self.root)
+                .find(|&id| matches!(self.node_kind(id), Some(NodeKind::Element(_)))),
+        }
     }
 
     /// Allocate a new node in the arena and return its id.
     pub(crate) fn alloc_node(&mut self, kind: NodeKind<'a>, byte_pos: usize) -> NodeId {
-        let id = NodeId(self.nodes.len());
-        self.nodes.push(NodeData {
+        let nodes = self.ensure_mutable();
+        let id = NodeId(nodes.len());
+        nodes.push(NodeData {
             kind,
-            parent: None,
-            first_child: None,
-            last_child: None,
-            next_sibling: None,
-            prev_sibling: None,
+            parent: OptNodeId::NONE,
+            first_child: OptNodeId::NONE,
+            last_child: OptNodeId::NONE,
+            next_sibling: OptNodeId::NONE,
+            prev_sibling: OptNodeId::NONE,
             byte_pos,
             byte_end_pos: 0,
         });
         id
     }
 
-    /// Set the byte end position of a node.
-    pub(crate) fn set_byte_end_pos(&mut self, id: NodeId, pos: usize) {
-        if let Some(node) = self.nodes.get_mut(id.0) {
-            node.byte_end_pos = pos;
+    #[cold]
+    #[inline(never)]
+    fn grow_nodes_one(nodes: &mut Vec<NodeData<'a>>) {
+        nodes.reserve(1);
+    }
+
+    /// Parser-only fast path: allocate and link a new element child directly
+    /// into mutable `nodes` in one pass.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_element_fast(
+        &mut self,
+        parent: NodeId,
+        namespace_uri: Option<Cow<'a, str>>,
+        prefix: Option<Cow<'a, str>>,
+        local_name: Cow<'a, str>,
+        attributes: Vec<Attribute<'a>>,
+        namespace_declarations: Vec<(Cow<'a, str>, Cow<'a, str>)>,
+        byte_pos: usize,
+    ) -> NodeId {
+        let nodes = self.ensure_mutable();
+        let len = nodes.len();
+        if len == nodes.capacity() {
+            Self::grow_nodes_one(nodes);
+        }
+        let id = NodeId(len);
+        let id_opt = OptNodeId::some(id);
+        let prev = {
+            let p = &mut nodes[parent.0];
+            let prev = p.last_child;
+            p.last_child = id_opt;
+            if prev.is_none() {
+                p.first_child = id_opt;
+            }
+            prev
+        };
+        if !prev.is_none() {
+            nodes[prev.0 as usize].next_sibling = id_opt;
+        }
+        // SAFETY: `len < nodes.capacity()` was just established above.
+        unsafe {
+            let slot = nodes.as_mut_ptr().add(len);
+            std::ptr::addr_of_mut!((*slot).kind).write(NodeKind::Element(Element {
+                name: QName {
+                    namespace_uri,
+                    prefix,
+                    local_name,
+                },
+                attributes,
+                namespace_declarations,
+            }));
+            std::ptr::addr_of_mut!((*slot).parent).write(OptNodeId::some(parent));
+            std::ptr::addr_of_mut!((*slot).first_child).write(OptNodeId::NONE);
+            std::ptr::addr_of_mut!((*slot).last_child).write(OptNodeId::NONE);
+            std::ptr::addr_of_mut!((*slot).next_sibling).write(OptNodeId::NONE);
+            std::ptr::addr_of_mut!((*slot).prev_sibling).write(prev);
+            std::ptr::addr_of_mut!((*slot).byte_pos).write(byte_pos);
+            std::ptr::addr_of_mut!((*slot).byte_end_pos).write(0);
+            nodes.set_len(len + 1);
+        }
+        id
+    }
+
+    /// Parser-only fast path for text nodes.
+    #[inline(always)]
+    pub(crate) fn push_text_fast(
+        &mut self,
+        parent: NodeId,
+        content: Cow<'a, str>,
+        byte_pos: usize,
+        byte_end_pos: usize,
+    ) {
+        let nodes = self.ensure_mutable();
+        let len = nodes.len();
+        if len == nodes.capacity() {
+            Self::grow_nodes_one(nodes);
+        }
+        let id = NodeId(len);
+        let id_opt = OptNodeId::some(id);
+        let prev = {
+            let p = &mut nodes[parent.0];
+            let prev = p.last_child;
+            p.last_child = id_opt;
+            if prev.is_none() {
+                p.first_child = id_opt;
+            }
+            prev
+        };
+        if !prev.is_none() {
+            nodes[prev.0 as usize].next_sibling = id_opt;
+        }
+        // SAFETY: `len < nodes.capacity()` was just established above.
+        unsafe {
+            let slot = nodes.as_mut_ptr().add(len);
+            std::ptr::addr_of_mut!((*slot).kind).write(NodeKind::Text(content));
+            std::ptr::addr_of_mut!((*slot).parent).write(OptNodeId::some(parent));
+            std::ptr::addr_of_mut!((*slot).first_child).write(OptNodeId::NONE);
+            std::ptr::addr_of_mut!((*slot).last_child).write(OptNodeId::NONE);
+            std::ptr::addr_of_mut!((*slot).next_sibling).write(OptNodeId::NONE);
+            std::ptr::addr_of_mut!((*slot).prev_sibling).write(prev);
+            std::ptr::addr_of_mut!((*slot).byte_pos).write(byte_pos);
+            std::ptr::addr_of_mut!((*slot).byte_end_pos).write(byte_end_pos);
+            nodes.set_len(len + 1);
         }
     }
 
-    /// Allocate virtual attribute nodes for an element.
-    /// Call this after adding an element with attributes to enable XPath attribute axis.
+    /// Parser-only fast path: allocate and link a leaf node (CData/Comment/PI).
+    #[inline(always)]
+    pub(crate) fn push_leaf_fast(
+        &mut self,
+        parent: NodeId,
+        kind: NodeKind<'a>,
+        byte_pos: usize,
+        byte_end_pos: usize,
+    ) {
+        let nodes = self.ensure_mutable();
+        let len = nodes.len();
+        if len == nodes.capacity() {
+            Self::grow_nodes_one(nodes);
+        }
+        let id = NodeId(len);
+        let id_opt = OptNodeId::some(id);
+        let prev = {
+            let p = &mut nodes[parent.0];
+            let prev = p.last_child;
+            p.last_child = id_opt;
+            if prev.is_none() {
+                p.first_child = id_opt;
+            }
+            prev
+        };
+        if !prev.is_none() {
+            nodes[prev.0 as usize].next_sibling = id_opt;
+        }
+        // SAFETY: `len < nodes.capacity()` was just established above.
+        unsafe {
+            let slot = nodes.as_mut_ptr().add(len);
+            std::ptr::addr_of_mut!((*slot).kind).write(kind);
+            std::ptr::addr_of_mut!((*slot).parent).write(OptNodeId::some(parent));
+            std::ptr::addr_of_mut!((*slot).first_child).write(OptNodeId::NONE);
+            std::ptr::addr_of_mut!((*slot).last_child).write(OptNodeId::NONE);
+            std::ptr::addr_of_mut!((*slot).next_sibling).write(OptNodeId::NONE);
+            std::ptr::addr_of_mut!((*slot).prev_sibling).write(prev);
+            std::ptr::addr_of_mut!((*slot).byte_pos).write(byte_pos);
+            std::ptr::addr_of_mut!((*slot).byte_end_pos).write(byte_end_pos);
+            nodes.set_len(len + 1);
+        }
+    }
+
+    /// Set the byte end position of a node.
+    #[inline(always)]
+    pub(crate) fn set_byte_end_pos(&mut self, id: NodeId, pos: usize) {
+        match &mut self.storage {
+            DocStorage::Compact(t) => {
+                if let Some(node) = t.nodes.get_mut(id.0) {
+                    node.byte_end_pos = pos as u32;
+                }
+            }
+            DocStorage::Mutable(nodes) => {
+                if let Some(node) = nodes.get_mut(id.0) {
+                    node.byte_end_pos = pos;
+                }
+            }
+        }
+    }
+
+    /// Allocate virtual attribute nodes for an element (mutable storage path).
     pub(crate) fn build_attribute_nodes(&mut self, element_id: NodeId) {
+        self.ensure_mutable();
         let attrs: Vec<(QName<'a>, Cow<'a, str>)> = match self.node_kind(element_id) {
             Some(NodeKind::Element(e)) => e
                 .attributes
@@ -547,23 +850,17 @@ impl<'a> Document<'a> {
                 .collect(),
             _ => return,
         };
-        // Stable reuse: if this element already has a slot set of the right
-        // size from a previous prepare_xpath generation, refresh those same
-        // slots in place. Attribute NodeIds for elements whose attribute list
-        // did not change shape therefore survive re-preparation, so a handle
-        // cached across an unrelated mutation keeps pointing at the same
-        // attribute instead of aliasing whatever attribute happens to land in
-        // a recycled slot.
         if let Some(ids) = self.attribute_nodes.remove(&element_id) {
             if ids.len() == attrs.len() {
+                let nodes = self.ensure_mutable();
                 for (id, (name, value)) in ids.iter().zip(attrs) {
-                    self.nodes[id.0] = NodeData {
+                    nodes[id.0] = NodeData {
                         kind: NodeKind::Attribute(name, value),
-                        parent: Some(element_id),
-                        first_child: None,
-                        last_child: None,
-                        next_sibling: None,
-                        prev_sibling: None,
+                        parent: OptNodeId::some(element_id),
+                        first_child: OptNodeId::NONE,
+                        last_child: OptNodeId::NONE,
+                        next_sibling: OptNodeId::NONE,
+                        prev_sibling: OptNodeId::NONE,
                         byte_pos: 0,
                         byte_end_pos: 0,
                     };
@@ -571,25 +868,20 @@ impl<'a> Document<'a> {
                 self.attribute_nodes.insert(element_id, ids);
                 return;
             }
-            // The attribute count changed: this element's old slots go to the
-            // pool and a fresh set is assigned below.
             self.attr_node_pool.extend(ids);
         }
         let mut attr_ids = Vec::with_capacity(attrs.len());
         for (name, value) in attrs {
-            // Reuse a recycled slot from a previous prepare_xpath generation
-            // when one is available (see `attr_node_pool`); the arena is
-            // append-only, so this is what keeps repeated re-preparations from
-            // growing it without bound. Fall back to appending a fresh slot.
             let attr_id = match self.attr_node_pool.pop() {
                 Some(id) => {
-                    self.nodes[id.0] = NodeData {
+                    let nodes = self.ensure_mutable();
+                    nodes[id.0] = NodeData {
                         kind: NodeKind::Attribute(name, value),
-                        parent: Some(element_id),
-                        first_child: None,
-                        last_child: None,
-                        next_sibling: None,
-                        prev_sibling: None,
+                        parent: OptNodeId::some(element_id),
+                        first_child: OptNodeId::NONE,
+                        last_child: OptNodeId::NONE,
+                        next_sibling: OptNodeId::NONE,
+                        prev_sibling: OptNodeId::NONE,
                         byte_pos: 0,
                         byte_end_pos: 0,
                     };
@@ -597,9 +889,9 @@ impl<'a> Document<'a> {
                 }
                 None => {
                     let id = self.alloc_node(NodeKind::Attribute(name, value), 0);
-                    // Set parent to the element (attribute nodes have an owner element)
-                    if let Some(node) = self.nodes.get_mut(id.0) {
-                        node.parent = Some(element_id);
+                    let nodes = self.ensure_mutable();
+                    if let Some(node) = nodes.get_mut(id.0) {
+                        node.parent = OptNodeId::some(element_id);
                     }
                     id
                 }
@@ -643,30 +935,68 @@ impl<'a> Document<'a> {
     /// attribute list changed shape they are invalidated and may be
     /// repurposed for different attributes.
     pub fn prepare_xpath(&mut self) {
-        // Build-once on the common parse -> prepare -> query path: skip the work
-        // when no mutation has invalidated the caches since the last prepare.
-        // A mutation sets `xpath_dirty`, so a document edited after an earlier
-        // prepare still refreshes here (guarding on "is the cache empty?" instead
-        // would make re-preparation a silent no-op and leave a stale
-        // document-order index, corrupting node-set ordering/dedup). Rebuilding
-        // is O(n) and runs only on the first prepare or after an edit, never per
-        // node.
         if !self.xpath_dirty {
             return;
         }
-        // Recycle superseded virtual attribute nodes instead of orphaning
-        // them: the arena is append-only, so leaking a full set per
-        // re-preparation makes a mutate/query loop grow the arena without
-        // bound (observed as multi-GB blowups in pyFF). Elements whose
-        // attribute count is unchanged keep their exact slot set (refreshed in
-        // place by `build_attribute_nodes`), so their attribute NodeIds remain
-        // stable across re-preparation. Only the slots of elements that no
-        // longer carry attributes -- and, inside `build_attribute_nodes`, of
-        // elements whose attribute count changed -- go through the pool and
-        // may be repurposed; NodeIds pointing at those were invalidated by the
-        // mutation itself.
-        let element_ids: Vec<NodeId> = self
-            .nodes
+        // Fast path for unmutated CompactTree: append lightweight 52-byte
+        // `KIND_ATTRIBUTE` records directly without cloning any `QName` or `Cow`!
+        if let DocStorage::Compact(ref mut tree) = self.storage {
+            if self.attribute_nodes.is_empty() && self.attr_node_pool.is_empty() {
+                let orig_len = tree.nodes.len();
+                let mut total_attrs = 0usize;
+                let mut elem_with_attrs = 0usize;
+                for i in 0..orig_len {
+                    let n = tree.nodes[i];
+                    if n.kind == KIND_ELEMENT {
+                        let alen = n.elem_attr_len();
+                        if alen > 0 {
+                            total_attrs = total_attrs.saturating_add(alen);
+                            elem_with_attrs += 1;
+                        }
+                    }
+                }
+                let _ = tree.nodes.try_reserve(total_attrs);
+                let _ = self.attribute_nodes.try_reserve(elem_with_attrs);
+                for i in 0..orig_len {
+                    let n = tree.nodes[i];
+                    if n.kind == KIND_ELEMENT {
+                        let attr_len = n.elem_attr_len();
+                        if attr_len > 0 {
+                            let attr_start = n.elem_attr_start() as u32;
+                            let mut attr_ids = Vec::with_capacity(attr_len);
+                            for j in 0..attr_len {
+                                let aid = NodeId(tree.nodes.len());
+                                tree.nodes.push(CompactNode {
+                                    kind: KIND_ATTRIBUTE,
+                                    flags: 0,
+                                    ns_id: NS_NONE,
+                                    parent: i as u32,
+                                    first_child: IDX_NONE,
+                                    last_child: IDX_NONE,
+                                    next_sibling: IDX_NONE,
+                                    prev_sibling: IDX_NONE,
+                                    byte_pos: 0,
+                                    byte_end_pos: 0,
+                                    aux1: attr_start + j as u32,
+                                    aux2: 0,
+                                });
+                                attr_ids.push(aid);
+                            }
+                            self.attribute_nodes.insert(NodeId(i), attr_ids);
+                        }
+                    }
+                }
+                // `tree.nodes.len()` grew, so clear any stale `view_cache` slice
+                // (it will be re-sized on demand if `node_kind` is ever called).
+                tree.view_cache = std::sync::OnceLock::new();
+                self.compute_doc_order();
+                self.xpath_dirty = false;
+                return;
+            }
+        }
+
+        let nodes = self.ensure_mutable();
+        let element_ids: Vec<NodeId> = nodes
             .iter()
             .enumerate()
             .filter_map(|(i, n)| match &n.kind {
@@ -675,17 +1005,12 @@ impl<'a> Document<'a> {
             })
             .collect();
         if self.attribute_nodes.is_empty() {
-            // First preparation knows the number of virtual attributes up
-            // front. Reserve once instead of repeatedly moving the growing
-            // node arena as each element's attributes are appended. Existing
-            // recycled slots do not need new arena space. Reservations remain
-            // best-effort, like the parser's arena capacity hint.
             let attributes = element_ids.iter().fold(0usize, |count, &id| {
                 count.saturating_add(self.element(id).map_or(0, |e| e.attributes.len()))
             });
-            let _ = self
-                .nodes
-                .try_reserve(attributes.saturating_sub(self.attr_node_pool.len()));
+            let pool_len = self.attr_node_pool.len();
+            let nodes = self.ensure_mutable();
+            let _ = nodes.try_reserve(attributes.saturating_sub(pool_len));
             let _ = self.attribute_nodes.try_reserve(element_ids.len());
         }
         if !self.attribute_nodes.is_empty() {
@@ -736,10 +1061,11 @@ impl<'a> Document<'a> {
     /// nodes keep `u32::MAX`. O(n); used by node-set dedup to avoid per-call
     /// ancestor re-indexing (see `dedup_document_order` in `xpath.rs`).
     fn compute_doc_order(&mut self) {
-        if self.nodes.is_empty() {
+        let len = self.node_count();
+        if len == 0 {
             return;
         }
-        let mut order = vec![u32::MAX; self.nodes.len()];
+        let mut order = vec![u32::MAX; len];
         let mut counter: u32 = 0;
         let mut stack: Vec<NodeId> = vec![self.root];
         while let Some(n) = stack.pop() {
@@ -755,10 +1081,10 @@ impl<'a> Document<'a> {
             }
             // Push children in reverse document order so they pop in order.
             let start = stack.len();
-            let mut child = self.nodes[n.0].first_child;
+            let mut child = self.first_child(n);
             while let Some(cid) = child {
                 stack.push(cid);
-                child = self.nodes[cid.0].next_sibling;
+                child = self.next_sibling(cid);
             }
             stack[start..].reverse();
         }
@@ -863,9 +1189,108 @@ impl<'a> Document<'a> {
 
     // ─── Tree access ───
 
+    /// Zero-materialization kind tag (`KIND_*`) for XPath hot loops.
+    #[inline(always)]
+    pub(crate) fn node_kind_tag(&self, id: NodeId) -> Option<u8> {
+        match &self.storage {
+            DocStorage::Compact(t) => t.nodes.get(id.0).map(|n| n.kind),
+            DocStorage::Mutable(nodes) => nodes.get(id.0).map(|n| match &n.kind {
+                NodeKind::Document => KIND_DOCUMENT,
+                NodeKind::Element(_) => KIND_ELEMENT,
+                NodeKind::Text(_) => KIND_TEXT,
+                NodeKind::CData(_) => KIND_CDATA,
+                NodeKind::Comment(_) => KIND_COMMENT,
+                NodeKind::ProcessingInstruction(_) => KIND_PI,
+                NodeKind::Attribute(_, _) => KIND_ATTRIBUTE,
+            }),
+        }
+    }
+
+    /// Zero-materialization `(local_name, namespace_uri)` for Element or Attribute nodes.
+    #[inline(always)]
+    pub(crate) fn elem_or_attr_name_ns(&self, id: NodeId) -> Option<(&str, Option<&str>)> {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let &n = t.nodes.get(id.0)?;
+                if n.kind == KIND_ELEMENT {
+                    let local = t.elem_local_name(n, self.input);
+                    let ns = if n.ns_id == NS_NONE {
+                        None
+                    } else {
+                        t.namespaces.get(n.ns_id as usize).map(|c| c.as_ref())
+                    };
+                    Some((local, ns))
+                } else if n.kind == KIND_ATTRIBUTE {
+                    let a = t.attrs[n.aux1 as usize];
+                    let local = a.local_name(self.input);
+                    let ns_id = a.ns_id();
+                    let ns = if ns_id == NS_NONE {
+                        None
+                    } else {
+                        t.namespaces.get(ns_id as usize).map(|c| c.as_ref())
+                    };
+                    Some((local, ns))
+                } else {
+                    None
+                }
+            }
+            DocStorage::Mutable(nodes) => match &nodes.get(id.0)?.kind {
+                NodeKind::Element(e) => {
+                    Some((e.name.local_name.as_ref(), e.name.namespace_uri.as_deref()))
+                }
+                NodeKind::Attribute(q, _) => {
+                    Some((q.local_name.as_ref(), q.namespace_uri.as_deref()))
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Zero-materialization XPath 1.0 string-value of a node.
+    #[inline]
+    pub(crate) fn node_string_value(&self, id: NodeId) -> String {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let Some(&n) = t.nodes.get(id.0) else {
+                    return String::new();
+                };
+                match n.kind {
+                    KIND_DOCUMENT | KIND_ELEMENT => self.text_content_deep(id),
+                    KIND_TEXT | KIND_CDATA | KIND_COMMENT => t.text_str(n, self.input).to_string(),
+                    KIND_ATTRIBUTE => t.attrs[n.aux1 as usize]
+                        .value_str(self.input, &t.owned_strings)
+                        .to_string(),
+                    KIND_PI => {
+                        if (n.flags & FLAG_PI_HAS_DATA) != 0 {
+                            let (ds, dl) = t.pi_data[n.aux1 as usize];
+                            self.input[ds as usize..ds as usize + dl as usize].to_string()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    _ => String::new(),
+                }
+            }
+            DocStorage::Mutable(nodes) => match nodes.get(id.0).map(|n| &n.kind) {
+                Some(NodeKind::Document) | Some(NodeKind::Element(_)) => self.text_content_deep(id),
+                Some(NodeKind::Text(s)) | Some(NodeKind::CData(s)) | Some(NodeKind::Comment(s)) => {
+                    s.to_string()
+                }
+                Some(NodeKind::ProcessingInstruction(pi)) => {
+                    pi.data.as_ref().map(|d| d.to_string()).unwrap_or_default()
+                }
+                Some(NodeKind::Attribute(_, v)) => v.to_string(),
+                None => String::new(),
+            },
+        }
+    }
+
     /// Get the kind of a node.
     pub fn node_kind(&self, id: NodeId) -> Option<&NodeKind<'a>> {
-        self.nodes.get(id.0).map(|n| &n.kind)
+        match &self.storage {
+            DocStorage::Compact(t) => t.get_node_kind(self.input, id.0),
+            DocStorage::Mutable(nodes) => nodes.get(id.0).map(|n| &n.kind),
+        }
     }
 
     /// Get a mutable reference to a node's kind.
@@ -874,7 +1299,8 @@ impl<'a> Document<'a> {
         // attributes of the node through this `&mut` (also covers `element_mut`,
         // which delegates here).
         self.invalidate_xpath_caches();
-        self.nodes.get_mut(id.0).map(|n| &mut n.kind)
+        let nodes = self.ensure_mutable();
+        nodes.get_mut(id.0).map(|n| &mut n.kind)
     }
 
     /// Get the element data for an element node.
@@ -895,10 +1321,20 @@ impl<'a> Document<'a> {
 
     /// Get the text content of a text or CDATA node.
     pub fn text_content(&self, id: NodeId) -> Option<&str> {
-        match self.node_kind(id) {
-            Some(NodeKind::Text(t)) => Some(t),
-            Some(NodeKind::CData(t)) => Some(t),
-            _ => None,
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let n = *t.nodes.get(id.0)?;
+                if n.kind == KIND_TEXT || n.kind == KIND_CDATA {
+                    Some(t.text_str(n, self.input))
+                } else {
+                    None
+                }
+            }
+            DocStorage::Mutable(nodes) => match nodes.get(id.0).map(|n| &n.kind) {
+                Some(NodeKind::Text(t)) => Some(t),
+                Some(NodeKind::CData(t)) => Some(t),
+                _ => None,
+            },
         }
     }
 
@@ -919,16 +1355,31 @@ impl<'a> Document<'a> {
     /// assert_eq!(doc.element_text(root), Some("hello"));
     /// ```
     pub fn element_text(&self, id: NodeId) -> Option<&str> {
-        let mut child = self.nodes.get(id.0).and_then(|n| n.first_child);
-        while let Some(cid) = child {
-            match self.node_kind(cid) {
-                Some(NodeKind::Text(t)) => return Some(t),
-                Some(NodeKind::CData(t)) => return Some(t),
-                _ => {}
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let mut child = t.nodes.get(id.0)?.first_child;
+                while child != IDX_NONE {
+                    let n = t.nodes[child as usize];
+                    if n.kind == KIND_TEXT || n.kind == KIND_CDATA {
+                        return Some(t.text_str(n, self.input));
+                    }
+                    child = n.next_sibling;
+                }
+                None
             }
-            child = self.nodes.get(cid.0).and_then(|n| n.next_sibling);
+            DocStorage::Mutable(nodes) => {
+                let mut child = nodes.get(id.0).and_then(|n| n.first_child.to_option());
+                while let Some(cid) = child {
+                    match nodes.get(cid.0).map(|n| &n.kind) {
+                        Some(NodeKind::Text(t)) => return Some(t),
+                        Some(NodeKind::CData(t)) => return Some(t),
+                        _ => {}
+                    }
+                    child = nodes.get(cid.0).and_then(|n| n.next_sibling.to_option());
+                }
+                None
+            }
         }
-        None
     }
 
     /// Get an attribute value by local name directly from a node ID.
@@ -944,7 +1395,21 @@ impl<'a> Document<'a> {
     /// assert_eq!(doc.get_attribute(root, "missing"), None);
     /// ```
     pub fn get_attribute(&self, id: NodeId, local_name: &str) -> Option<&str> {
-        self.element(id)?.get_attribute(local_name)
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let n = *t.nodes.get(id.0)?;
+                if n.kind != KIND_ELEMENT {
+                    return None;
+                }
+                for &a in t.elem_attrs(n) {
+                    if a.local_name(self.input) == local_name {
+                        return Some(a.value_str(self.input, &t.owned_strings));
+                    }
+                }
+                None
+            }
+            DocStorage::Mutable(_) => self.element(id)?.get_attribute(local_name),
+        }
     }
 
     /// Get an attribute value by namespace URI and local name directly from a node ID.
@@ -956,26 +1421,47 @@ impl<'a> Document<'a> {
         namespace_uri: &str,
         local_name: &str,
     ) -> Option<&str> {
-        self.element(id)?
-            .get_attribute_ns(namespace_uri, local_name)
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let n = *t.nodes.get(id.0)?;
+                if n.kind != KIND_ELEMENT {
+                    return None;
+                }
+                let target_ns = t.find_namespace_id(namespace_uri)?;
+                for &a in t.elem_attrs(n) {
+                    if a.ns_id() == target_ns && a.local_name(self.input) == local_name {
+                        return Some(a.value_str(self.input, &t.owned_strings));
+                    }
+                }
+                None
+            }
+            DocStorage::Mutable(_) => self
+                .element(id)?
+                .get_attribute_ns(namespace_uri, local_name),
+        }
     }
 
     /// Get the parent of a node.
+    #[inline]
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
-        self.nodes.get(id.0).and_then(|n| n.parent)
+        match &self.storage {
+            DocStorage::Compact(t) => t.nodes.get(id.0).and_then(|n| n.parent_opt()),
+            DocStorage::Mutable(nodes) => nodes.get(id.0).and_then(|n| n.parent.to_option()),
+        }
     }
 
     /// Get the children of a node.
     pub fn children(&self, id: NodeId) -> Vec<NodeId> {
         let mut result = Vec::new();
-        let mut current = self.nodes.get(id.0).and_then(|n| n.first_child);
+        let len = self.node_count();
+        let mut current = self.first_child(id);
         let mut steps = 0usize;
         while let Some(child_id) = current {
-            if child_id.0 >= self.nodes.len() || steps >= self.nodes.len() {
+            if child_id.0 >= len || steps >= len {
                 break;
             }
             result.push(child_id);
-            current = self.nodes.get(child_id.0).and_then(|n| n.next_sibling);
+            current = self.next_sibling(child_id);
             steps += 1;
         }
         result
@@ -1002,19 +1488,26 @@ impl<'a> Document<'a> {
     ///     .collect();
     /// assert_eq!(names, vec!["a", "b", "c"]);
     /// ```
+    #[inline]
     pub fn children_iter(&self, id: NodeId) -> ChildrenIter<'_, 'a> {
         ChildrenIter {
             doc: self,
-            next_back: self.nodes.get(id.0).and_then(|n| n.last_child),
-            next: self.nodes.get(id.0).and_then(|n| n.first_child),
+            next_back: self.last_child(id),
+            next: self.first_child(id),
         }
     }
 
     /// Get the source line of a node (computed lazily from byte position).
     pub fn node_line(&self, id: NodeId) -> usize {
-        let byte_pos = match self.nodes.get(id.0) {
-            Some(n) => n.byte_pos,
-            None => return 0,
+        let byte_pos = match &self.storage {
+            DocStorage::Compact(t) => match t.nodes.get(id.0) {
+                Some(n) => n.byte_pos as usize,
+                None => return 0,
+            },
+            DocStorage::Mutable(nodes) => match nodes.get(id.0) {
+                Some(n) => n.byte_pos,
+                None => return 0,
+            },
         };
         if self.input.is_empty() || byte_pos == 0 {
             return 1;
@@ -1028,9 +1521,15 @@ impl<'a> Document<'a> {
 
     /// Get the source column of a node (computed lazily from byte position).
     pub fn node_column(&self, id: NodeId) -> usize {
-        let byte_pos = match self.nodes.get(id.0) {
-            Some(n) => n.byte_pos,
-            None => return 0,
+        let byte_pos = match &self.storage {
+            DocStorage::Compact(t) => match t.nodes.get(id.0) {
+                Some(n) => n.byte_pos as usize,
+                None => return 0,
+            },
+            DocStorage::Mutable(nodes) => match nodes.get(id.0) {
+                Some(n) => n.byte_pos,
+                None => return 0,
+            },
         };
         if self.input.is_empty() || byte_pos == 0 {
             return 1;
@@ -1060,11 +1559,20 @@ impl<'a> Document<'a> {
     /// assert_eq!(&xml[range], "<child>text</child>");
     /// ```
     pub fn node_range(&self, id: NodeId) -> Option<std::ops::Range<usize>> {
-        let node = self.nodes.get(id.0)?;
-        if node.byte_end_pos == 0 && id.0 != 0 {
+        let (byte_pos, byte_end_pos) = match &self.storage {
+            DocStorage::Compact(t) => {
+                let n = t.nodes.get(id.0)?;
+                (n.byte_pos as usize, n.byte_end_pos as usize)
+            }
+            DocStorage::Mutable(nodes) => {
+                let n = nodes.get(id.0)?;
+                (n.byte_pos, n.byte_end_pos)
+            }
+        };
+        if byte_end_pos == 0 && id.0 != 0 {
             return None; // Programmatically created node
         }
-        Some(node.byte_pos..node.byte_end_pos)
+        Some(byte_pos..byte_end_pos)
     }
 
     /// Returns the original source text of a node as a string slice.
@@ -1100,8 +1608,33 @@ impl<'a> Document<'a> {
     /// Get all descendant element nodes matching a local name.
     pub fn get_elements_by_tag_name(&self, local_name: &str) -> Vec<NodeId> {
         let mut results = Vec::new();
-        self.collect_elements_by_tag_name(self.root, local_name, &mut results);
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                self.collect_elements_by_tag_name_compact(t, self.root.0, local_name, &mut results);
+            }
+            DocStorage::Mutable(_) => {
+                self.collect_elements_by_tag_name(self.root, local_name, &mut results);
+            }
+        }
         results
+    }
+
+    fn collect_elements_by_tag_name_compact(
+        &self,
+        t: &CompactTree<'a>,
+        idx: usize,
+        local_name: &str,
+        results: &mut Vec<NodeId>,
+    ) {
+        let n = t.nodes[idx];
+        if n.kind == KIND_ELEMENT && t.elem_local_name(n, self.input) == local_name {
+            results.push(NodeId(idx));
+        }
+        let mut child = n.first_child;
+        while child != IDX_NONE {
+            self.collect_elements_by_tag_name_compact(t, child as usize, local_name, results);
+            child = t.nodes[child as usize].next_sibling;
+        }
     }
 
     fn collect_elements_by_tag_name(
@@ -1127,8 +1660,56 @@ impl<'a> Document<'a> {
         local_name: &str,
     ) -> Vec<NodeId> {
         let mut results = Vec::new();
-        self.collect_elements_by_tag_name_ns(self.root, namespace_uri, local_name, &mut results);
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                if let Some(ns_id) = t.find_namespace_id(namespace_uri) {
+                    self.collect_elements_by_tag_name_ns_compact(
+                        t,
+                        self.root.0,
+                        ns_id,
+                        local_name,
+                        &mut results,
+                    );
+                }
+            }
+            DocStorage::Mutable(_) => {
+                self.collect_elements_by_tag_name_ns(
+                    self.root,
+                    namespace_uri,
+                    local_name,
+                    &mut results,
+                );
+            }
+        }
         results
+    }
+
+    fn collect_elements_by_tag_name_ns_compact(
+        &self,
+        t: &CompactTree<'a>,
+        idx: usize,
+        ns_id: u16,
+        local_name: &str,
+        results: &mut Vec<NodeId>,
+    ) {
+        let n = t.nodes[idx];
+        if n.kind == KIND_ELEMENT
+            && n.ns_id == ns_id
+            && t.elem_local_name(n, self.input) == local_name
+        {
+            results.push(NodeId(idx));
+        }
+        let mut child = n.first_child;
+        while child != IDX_NONE {
+            self.collect_elements_by_tag_name_ns_compact(
+                t,
+                child as usize,
+                ns_id,
+                local_name,
+                results,
+            );
+            child = t.nodes[child as usize].next_sibling;
+        }
     }
 
     fn collect_elements_by_tag_name_ns(
@@ -1172,16 +1753,35 @@ impl<'a> Document<'a> {
         namespace_uri: &str,
         local_name: &str,
     ) -> Option<NodeId> {
-        let mut child = self.nodes.get(parent.0).and_then(|n| n.first_child);
-        while let Some(cid) = child {
-            if let Some(elem) = self.element(cid) {
-                if elem.matches_name_ns(namespace_uri, local_name) {
-                    return Some(cid);
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let ns_id = t.find_namespace_id(namespace_uri)?;
+                let mut child = t.nodes.get(parent.0)?.first_child;
+                while child != IDX_NONE {
+                    let n = t.nodes[child as usize];
+                    if n.kind == KIND_ELEMENT
+                        && n.ns_id == ns_id
+                        && t.elem_local_name(n, self.input) == local_name
+                    {
+                        return Some(NodeId(child as usize));
+                    }
+                    child = n.next_sibling;
                 }
+                None
             }
-            child = self.nodes.get(cid.0).and_then(|n| n.next_sibling);
+            DocStorage::Mutable(nodes) => {
+                let mut child = nodes.get(parent.0).and_then(|n| n.first_child.to_option());
+                while let Some(cid) = child {
+                    if let Some(elem) = self.element(cid) {
+                        if elem.matches_name_ns(namespace_uri, local_name) {
+                            return Some(cid);
+                        }
+                    }
+                    child = nodes.get(cid.0).and_then(|n| n.next_sibling.to_option());
+                }
+                None
+            }
         }
-        None
     }
 
     /// Find all direct child elements matching a namespace URI and local name.
@@ -1205,14 +1805,37 @@ impl<'a> Document<'a> {
         local_name: &str,
     ) -> Vec<NodeId> {
         let mut result = Vec::new();
-        let mut child = self.nodes.get(parent.0).and_then(|n| n.first_child);
-        while let Some(cid) = child {
-            if let Some(elem) = self.element(cid) {
-                if elem.matches_name_ns(namespace_uri, local_name) {
-                    result.push(cid);
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let Some(ns_id) = t.find_namespace_id(namespace_uri) else {
+                    return result;
+                };
+                let Some(p) = t.nodes.get(parent.0) else {
+                    return result;
+                };
+                let mut child = p.first_child;
+                while child != IDX_NONE {
+                    let n = t.nodes[child as usize];
+                    if n.kind == KIND_ELEMENT
+                        && n.ns_id == ns_id
+                        && t.elem_local_name(n, self.input) == local_name
+                    {
+                        result.push(NodeId(child as usize));
+                    }
+                    child = n.next_sibling;
                 }
             }
-            child = self.nodes.get(cid.0).and_then(|n| n.next_sibling);
+            DocStorage::Mutable(nodes) => {
+                let mut child = nodes.get(parent.0).and_then(|n| n.first_child.to_option());
+                while let Some(cid) = child {
+                    if let Some(elem) = self.element(cid) {
+                        if elem.matches_name_ns(namespace_uri, local_name) {
+                            result.push(cid);
+                        }
+                    }
+                    child = nodes.get(cid.0).and_then(|n| n.next_sibling.to_option());
+                }
+            }
         }
         result
     }
@@ -1220,8 +1843,30 @@ impl<'a> Document<'a> {
     /// Collect all text content of this node and its descendants (depth-first).
     pub fn text_content_deep(&self, id: NodeId) -> String {
         let mut buf = String::new();
-        self.collect_text(id, &mut buf);
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                if id.0 < t.nodes.len() {
+                    self.collect_text_compact(t, id.0, &mut buf);
+                }
+            }
+            DocStorage::Mutable(_) => {
+                self.collect_text(id, &mut buf);
+            }
+        }
         buf
+    }
+
+    fn collect_text_compact(&self, t: &CompactTree<'a>, idx: usize, buf: &mut String) {
+        let n = t.nodes[idx];
+        if n.kind == KIND_TEXT || n.kind == KIND_CDATA {
+            buf.push_str(t.text_str(n, self.input));
+        } else {
+            let mut child = n.first_child;
+            while child != IDX_NONE {
+                self.collect_text_compact(t, child as usize, buf);
+                child = t.nodes[child as usize].next_sibling;
+            }
+        }
     }
 
     fn collect_text(&self, id: NodeId, buf: &mut String) {
@@ -1260,19 +1905,21 @@ impl<'a> Document<'a> {
         debug_assert!(self.valid_node_id(parent));
         debug_assert!(self.valid_node_id(child));
         debug_assert!(!self.is_ancestor_of(child, parent));
+        let nodes = self.ensure_mutable();
+        let child_opt = OptNodeId::some(child);
         // Set new parent
-        self.nodes[child.0].parent = Some(parent);
+        nodes[child.0].parent = OptNodeId::some(parent);
         // Link into parent's child list
-        let last = self.nodes[parent.0].last_child;
-        if let Some(last_id) = last {
+        let last = nodes[parent.0].last_child;
+        if !last.is_none() {
             // Append after last child
-            self.nodes[last_id.0].next_sibling = Some(child);
-            self.nodes[child.0].prev_sibling = Some(last_id);
-            self.nodes[parent.0].last_child = Some(child);
+            nodes[last.0 as usize].next_sibling = child_opt;
+            nodes[child.0].prev_sibling = last;
+            nodes[parent.0].last_child = child_opt;
         } else {
             // First child
-            self.nodes[parent.0].first_child = Some(child);
-            self.nodes[parent.0].last_child = Some(child);
+            nodes[parent.0].first_child = child_opt;
+            nodes[parent.0].last_child = child_opt;
         }
     }
 
@@ -1290,26 +1937,30 @@ impl<'a> Document<'a> {
         }
         self.invalidate_xpath_caches();
         self.detach(new_child);
-        if let Some(node) = self.nodes.get_mut(new_child.0) {
-            node.parent = Some(parent);
+        let nodes = self.ensure_mutable();
+        let new_opt = OptNodeId::some(new_child);
+        if let Some(node) = nodes.get_mut(new_child.0) {
+            node.parent = OptNodeId::some(parent);
         }
-        let prev = self.nodes.get(reference.0).and_then(|n| n.prev_sibling);
+        let prev = nodes
+            .get(reference.0)
+            .map_or(OptNodeId::NONE, |n| n.prev_sibling);
         // Link new_child before reference
-        if let Some(nc) = self.nodes.get_mut(new_child.0) {
+        if let Some(nc) = nodes.get_mut(new_child.0) {
             nc.prev_sibling = prev;
-            nc.next_sibling = Some(reference);
+            nc.next_sibling = OptNodeId::some(reference);
         }
-        if let Some(r) = self.nodes.get_mut(reference.0) {
-            r.prev_sibling = Some(new_child);
+        if let Some(r) = nodes.get_mut(reference.0) {
+            r.prev_sibling = new_opt;
         }
-        if let Some(prev_id) = prev {
-            if let Some(p) = self.nodes.get_mut(prev_id.0) {
-                p.next_sibling = Some(new_child);
+        if let Some(prev_id) = prev.to_option() {
+            if let Some(p) = nodes.get_mut(prev_id.0) {
+                p.next_sibling = new_opt;
             }
         } else {
             // new_child is now the first child
-            if let Some(p) = self.nodes.get_mut(parent.0) {
-                p.first_child = Some(new_child);
+            if let Some(p) = nodes.get_mut(parent.0) {
+                p.first_child = new_opt;
             }
         }
     }
@@ -1326,25 +1977,29 @@ impl<'a> Document<'a> {
         }
         self.invalidate_xpath_caches();
         self.detach(new_child);
-        if let Some(node) = self.nodes.get_mut(new_child.0) {
-            node.parent = Some(parent);
+        let nodes = self.ensure_mutable();
+        let new_opt = OptNodeId::some(new_child);
+        if let Some(node) = nodes.get_mut(new_child.0) {
+            node.parent = OptNodeId::some(parent);
         }
-        let next = self.nodes.get(reference.0).and_then(|n| n.next_sibling);
-        if let Some(nc) = self.nodes.get_mut(new_child.0) {
-            nc.prev_sibling = Some(reference);
+        let next = nodes
+            .get(reference.0)
+            .map_or(OptNodeId::NONE, |n| n.next_sibling);
+        if let Some(nc) = nodes.get_mut(new_child.0) {
+            nc.prev_sibling = OptNodeId::some(reference);
             nc.next_sibling = next;
         }
-        if let Some(r) = self.nodes.get_mut(reference.0) {
-            r.next_sibling = Some(new_child);
+        if let Some(r) = nodes.get_mut(reference.0) {
+            r.next_sibling = new_opt;
         }
-        if let Some(next_id) = next {
-            if let Some(n) = self.nodes.get_mut(next_id.0) {
-                n.prev_sibling = Some(new_child);
+        if let Some(next_id) = next.to_option() {
+            if let Some(n) = nodes.get_mut(next_id.0) {
+                n.prev_sibling = new_opt;
             }
         } else {
             // new_child is now the last child
-            if let Some(p) = self.nodes.get_mut(parent.0) {
-                p.last_child = Some(new_child);
+            if let Some(p) = nodes.get_mut(parent.0) {
+                p.last_child = new_opt;
             }
         }
     }
@@ -1371,34 +2026,40 @@ impl<'a> Document<'a> {
         }
         self.invalidate_xpath_caches();
         self.detach(new_child);
-        let prev = self.nodes.get(old_child.0).and_then(|n| n.prev_sibling);
-        let next = self.nodes.get(old_child.0).and_then(|n| n.next_sibling);
+        let nodes = self.ensure_mutable();
+        let new_opt = OptNodeId::some(new_child);
+        let prev = nodes
+            .get(old_child.0)
+            .map_or(OptNodeId::NONE, |n| n.prev_sibling);
+        let next = nodes
+            .get(old_child.0)
+            .map_or(OptNodeId::NONE, |n| n.next_sibling);
         // Set new_child links
-        if let Some(nc) = self.nodes.get_mut(new_child.0) {
-            nc.parent = Some(parent);
+        if let Some(nc) = nodes.get_mut(new_child.0) {
+            nc.parent = OptNodeId::some(parent);
             nc.prev_sibling = prev;
             nc.next_sibling = next;
         }
         // Update neighbors
-        if let Some(prev_id) = prev {
-            if let Some(p) = self.nodes.get_mut(prev_id.0) {
-                p.next_sibling = Some(new_child);
+        if let Some(prev_id) = prev.to_option() {
+            if let Some(p) = nodes.get_mut(prev_id.0) {
+                p.next_sibling = new_opt;
             }
-        } else if let Some(p) = self.nodes.get_mut(parent.0) {
-            p.first_child = Some(new_child);
+        } else if let Some(p) = nodes.get_mut(parent.0) {
+            p.first_child = new_opt;
         }
-        if let Some(next_id) = next {
-            if let Some(n) = self.nodes.get_mut(next_id.0) {
-                n.prev_sibling = Some(new_child);
+        if let Some(next_id) = next.to_option() {
+            if let Some(n) = nodes.get_mut(next_id.0) {
+                n.prev_sibling = new_opt;
             }
-        } else if let Some(p) = self.nodes.get_mut(parent.0) {
-            p.last_child = Some(new_child);
+        } else if let Some(p) = nodes.get_mut(parent.0) {
+            p.last_child = new_opt;
         }
         // Detach old_child
-        if let Some(oc) = self.nodes.get_mut(old_child.0) {
-            oc.parent = None;
-            oc.prev_sibling = None;
-            oc.next_sibling = None;
+        if let Some(oc) = nodes.get_mut(old_child.0) {
+            oc.parent = OptNodeId::NONE;
+            oc.prev_sibling = OptNodeId::NONE;
+            oc.next_sibling = OptNodeId::NONE;
         }
     }
 
@@ -1419,35 +2080,39 @@ impl<'a> Document<'a> {
         if !self.is_linkable_node(id) {
             return;
         }
-        let (parent_id, prev, next) = match self.nodes.get(id.0) {
-            Some(n) => (n.parent, n.prev_sibling, n.next_sibling),
+        if self.parent(id).is_none() {
+            return;
+        }
+        // Only an attached node changes the tree shape; a parentless node is
+        // a no-op and leaves the caches valid.
+        self.invalidate_xpath_caches();
+        let nodes = self.ensure_mutable();
+        let (parent_id, prev, next) = match nodes.get(id.0) {
+            Some(n) => (n.parent.to_option(), n.prev_sibling, n.next_sibling),
             None => return,
         };
         if let Some(parent_id) = parent_id {
-            // Only an attached node changes the tree shape; a parentless node is
-            // a no-op and leaves the caches valid.
-            self.invalidate_xpath_caches();
             // Update prev sibling or parent's first_child
-            if let Some(prev_id) = prev {
-                if let Some(p) = self.nodes.get_mut(prev_id.0) {
+            if let Some(prev_id) = prev.to_option() {
+                if let Some(p) = nodes.get_mut(prev_id.0) {
                     p.next_sibling = next;
                 }
-            } else if let Some(p) = self.nodes.get_mut(parent_id.0) {
+            } else if let Some(p) = nodes.get_mut(parent_id.0) {
                 p.first_child = next;
             }
             // Update next sibling or parent's last_child
-            if let Some(next_id) = next {
-                if let Some(n) = self.nodes.get_mut(next_id.0) {
+            if let Some(next_id) = next.to_option() {
+                if let Some(n) = nodes.get_mut(next_id.0) {
                     n.prev_sibling = prev;
                 }
-            } else if let Some(p) = self.nodes.get_mut(parent_id.0) {
+            } else if let Some(p) = nodes.get_mut(parent_id.0) {
                 p.last_child = prev;
             }
             // Clear the detached node's links
-            if let Some(node) = self.nodes.get_mut(id.0) {
-                node.parent = None;
-                node.prev_sibling = None;
-                node.next_sibling = None;
+            if let Some(node) = nodes.get_mut(id.0) {
+                node.parent = OptNodeId::NONE;
+                node.prev_sibling = OptNodeId::NONE;
+                node.next_sibling = OptNodeId::NONE;
             }
         }
     }
@@ -1526,8 +2191,9 @@ impl<'a> Document<'a> {
                 NodeKind::Element(new_element);
             // The imported payload does not refer to the destination's source
             // text; ensure source APIs report it as programmatically replaced.
-            self.nodes[old_root.0].byte_pos = 0;
-            self.nodes[old_root.0].byte_end_pos = 0;
+            let nodes = self.ensure_mutable();
+            nodes[old_root.0].byte_pos = 0;
+            nodes[old_root.0].byte_end_pos = 0;
             replacements[new_root_index] = old_root;
         }
 
@@ -1605,7 +2271,7 @@ impl<'a> Document<'a> {
     }
 
     fn valid_node_id(&self, id: NodeId) -> bool {
-        id.0 < self.nodes.len()
+        id.0 < self.node_count()
     }
 
     /// True when `id` denotes a node that participates in the sibling-linked
@@ -1615,10 +2281,16 @@ impl<'a> Document<'a> {
     /// sibling links would wipe the owner's real `first_child`/`last_child`.
     /// Every mutator that unlinks or splices around a node checks this first.
     fn is_linkable_node(&self, id: NodeId) -> bool {
-        !matches!(
-            self.node_kind(id),
-            None | Some(NodeKind::Document) | Some(NodeKind::Attribute(_, _))
-        )
+        match &self.storage {
+            DocStorage::Compact(t) => match t.nodes.get(id.0) {
+                None => false,
+                Some(n) => n.kind != KIND_DOCUMENT && n.kind != KIND_ATTRIBUTE,
+            },
+            DocStorage::Mutable(_) => !matches!(
+                self.node_kind(id),
+                None | Some(NodeKind::Document) | Some(NodeKind::Attribute(_, _))
+            ),
+        }
     }
 
     fn can_reparent(&self, parent: NodeId, child: NodeId) -> bool {
@@ -1630,16 +2302,17 @@ impl<'a> Document<'a> {
     }
 
     fn is_ancestor_of(&self, maybe_ancestor: NodeId, node: NodeId) -> bool {
+        let len = self.node_count();
         let mut current = Some(node);
         let mut steps = 0usize;
         while let Some(id) = current {
             if id == maybe_ancestor {
                 return true;
             }
-            if steps >= self.nodes.len() {
+            if steps >= len {
                 return true;
             }
-            current = self.nodes.get(id.0).and_then(|n| n.parent);
+            current = self.parent(id);
             steps += 1;
         }
         false
@@ -1648,23 +2321,39 @@ impl<'a> Document<'a> {
     // ─── Navigation helpers ───
 
     /// Get the first child of a node.
+    #[inline]
     pub fn first_child(&self, id: NodeId) -> Option<NodeId> {
-        self.nodes.get(id.0).and_then(|n| n.first_child)
+        match &self.storage {
+            DocStorage::Compact(t) => t.nodes.get(id.0).and_then(|n| n.first_child_opt()),
+            DocStorage::Mutable(nodes) => nodes.get(id.0).and_then(|n| n.first_child.to_option()),
+        }
     }
 
     /// Get the last child of a node.
+    #[inline]
     pub fn last_child(&self, id: NodeId) -> Option<NodeId> {
-        self.nodes.get(id.0).and_then(|n| n.last_child)
+        match &self.storage {
+            DocStorage::Compact(t) => t.nodes.get(id.0).and_then(|n| n.last_child_opt()),
+            DocStorage::Mutable(nodes) => nodes.get(id.0).and_then(|n| n.last_child.to_option()),
+        }
     }
 
     /// Get the next sibling of a node.
+    #[inline]
     pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
-        self.nodes.get(id.0).and_then(|n| n.next_sibling)
+        match &self.storage {
+            DocStorage::Compact(t) => t.nodes.get(id.0).and_then(|n| n.next_sibling_opt()),
+            DocStorage::Mutable(nodes) => nodes.get(id.0).and_then(|n| n.next_sibling.to_option()),
+        }
     }
 
     /// Get the previous sibling of a node.
+    #[inline]
     pub fn previous_sibling(&self, id: NodeId) -> Option<NodeId> {
-        self.nodes.get(id.0).and_then(|n| n.prev_sibling)
+        match &self.storage {
+            DocStorage::Compact(t) => t.nodes.get(id.0).and_then(|n| n.prev_sibling_opt()),
+            DocStorage::Mutable(nodes) => nodes.get(id.0).and_then(|n| n.prev_sibling.to_option()),
+        }
     }
 
     /// Return all ancestor node ids from the node up to (but not including) the root.
@@ -1858,12 +2547,222 @@ impl<'a> Document<'a> {
                 out.write_str(dt)?;
             }
         }
+        if let DocStorage::Compact(t) = &self.storage {
+            let mut c = t.nodes[self.root.0].first_child;
+            while c != IDX_NONE {
+                self.write_compact_node_to(t, c, out, opts, 0, opts.indent.is_some())?;
+                c = t.nodes[c as usize].next_sibling;
+            }
+            return Ok(());
+        }
         let root_scope = NsScope {
             parent: None,
             local: &[],
         };
         for child in self.children(self.root) {
             self.write_node_to(child, out, opts, 0, opts.indent.is_some(), &root_scope)?;
+        }
+        Ok(())
+    }
+
+    /// Zero-materialization, zero-per-element-allocation serializer for intact
+    /// (unmutated) parsed `CompactTree` documents.
+    fn write_compact_node_to(
+        &self,
+        t: &CompactTree<'a>,
+        idx: u32,
+        out: &mut dyn fmt::Write,
+        opts: &XmlWriteOptions,
+        depth: usize,
+        indent_self: bool,
+    ) -> fmt::Result {
+        let n = t.nodes[idx as usize];
+        match n.kind {
+            KIND_ELEMENT => {
+                let ns = n.elem_name_start();
+                let raw_name = &self.input[ns..ns + n.elem_name_len()];
+                let colon = n.elem_colon_off();
+                // Reserved `xmlns:` element prefix requires `plan_element_namespaces`
+                // stripping/undeclaration — delegate that rare case to `write_node_to`.
+                if colon == 5 && raw_name.starts_with("xmlns:") {
+                    let nid = NodeId(idx as usize);
+                    let binds = self.ancestor_ns_bindings(nid);
+                    let scope = NsScope {
+                        parent: None,
+                        local: &binds,
+                    };
+                    return self.write_node_to(nid, out, opts, depth, indent_self, &scope);
+                }
+                if indent_self {
+                    write_indent(out, opts, depth)?;
+                }
+                out.write_char('<')?;
+                let name_clean = if colon == COLON_NONE {
+                    !raw_name.as_bytes().contains(&b':')
+                } else {
+                    !raw_name.as_bytes()[colon as usize + 1..].contains(&b':')
+                };
+                if name_clean {
+                    out.write_str(raw_name)?;
+                } else {
+                    crate::writer::write_qname_sanitized(
+                        out,
+                        t.elem_prefix(n, self.input),
+                        t.elem_local_name(n, self.input),
+                    )?;
+                }
+
+                // Emit stored namespace declarations (parsed XML guarantees uniqueness).
+                for &d in t.elem_ns_decls(idx, n) {
+                    let pfx = d.prefix(self.input);
+                    let uri = if d.ns_id == NS_NONE {
+                        ""
+                    } else {
+                        t.namespaces[d.ns_id as usize].as_ref()
+                    };
+                    if pfx.is_empty() {
+                        out.write_str(" xmlns=\"")?;
+                    } else {
+                        out.write_str(" xmlns:")?;
+                        out.write_str(pfx)?;
+                        out.write_str("=\"")?;
+                    }
+                    write_escaped_attr(out, uri)?;
+                    out.write_char('"')?;
+                }
+
+                // Emit attributes directly from `CompactTree::attrs`.
+                for &a in t.elem_attrs(n) {
+                    out.write_char(' ')?;
+                    let a_raw = a.raw_name(self.input);
+                    let a_col = a.colon_off();
+                    let a_clean = if a_col == 0xFF {
+                        !a_raw.as_bytes().contains(&b':')
+                    } else {
+                        !a_raw.as_bytes()[a_col as usize + 1..].contains(&b':')
+                    };
+                    if a_clean {
+                        out.write_str(a_raw)?;
+                    } else {
+                        crate::writer::write_qname_sanitized(
+                            out,
+                            a.prefix(self.input),
+                            a.local_name(self.input),
+                        )?;
+                    }
+                    out.write_str("=\"")?;
+                    write_escaped_attr(out, a.value_str(self.input, &t.owned_strings))?;
+                    out.write_char('"')?;
+                }
+
+                if n.first_child == IDX_NONE {
+                    if opts.expand_empty_elements {
+                        out.write_str("></")?;
+                        if name_clean {
+                            out.write_str(raw_name)?;
+                        } else {
+                            crate::writer::write_qname_sanitized(
+                                out,
+                                t.elem_prefix(n, self.input),
+                                t.elem_local_name(n, self.input),
+                            )?;
+                        }
+                        out.write_char('>')?;
+                    } else {
+                        out.write_str("/>")?;
+                    }
+                } else {
+                    out.write_char('>')?;
+                    let element_only = opts.indent.is_some() && {
+                        let mut only = true;
+                        let mut c = n.first_child;
+                        while c != IDX_NONE {
+                            let ck = t.nodes[c as usize].kind;
+                            if ck == KIND_TEXT || ck == KIND_CDATA {
+                                only = false;
+                                break;
+                            }
+                            c = t.nodes[c as usize].next_sibling;
+                        }
+                        only
+                    };
+                    if element_only {
+                        out.write_char('\n')?;
+                    }
+                    let mut c = n.first_child;
+                    while c != IDX_NONE {
+                        self.write_compact_node_to(t, c, out, opts, depth + 1, element_only)?;
+                        c = t.nodes[c as usize].next_sibling;
+                    }
+                    if element_only {
+                        write_indent(out, opts, depth)?;
+                    }
+                    out.write_str("</")?;
+                    if name_clean {
+                        out.write_str(raw_name)?;
+                    } else {
+                        crate::writer::write_qname_sanitized(
+                            out,
+                            t.elem_prefix(n, self.input),
+                            t.elem_local_name(n, self.input),
+                        )?;
+                    }
+                    out.write_char('>')?;
+                }
+                if indent_self {
+                    out.write_char('\n')?;
+                }
+            }
+            KIND_TEXT => {
+                write_escaped_text(out, t.text_str(n, self.input))?;
+            }
+            KIND_CDATA => {
+                out.write_str("<![CDATA[")?;
+                out.write_str(&crate::writer::split_cdata_content(
+                    t.text_str(n, self.input),
+                ))?;
+                out.write_str("]]>")?;
+            }
+            KIND_COMMENT => {
+                if indent_self {
+                    write_indent(out, opts, depth)?;
+                }
+                out.write_str("<!--")?;
+                out.write_str(&crate::writer::sanitize_comment_content(
+                    t.text_str(n, self.input),
+                ))?;
+                out.write_str("-->")?;
+                if indent_self {
+                    out.write_char('\n')?;
+                }
+            }
+            KIND_PI => {
+                if indent_self {
+                    write_indent(out, opts, depth)?;
+                }
+                let ts = n.byte_pos as usize + 2;
+                let target = &self.input[ts..ts + n.aux2 as usize];
+                out.write_str("<?")?;
+                out.write_str(&crate::writer::sanitize_pi_target(target))?;
+                if (n.flags & FLAG_PI_HAS_DATA) != 0 {
+                    let (ds, dl) = t.pi_data[n.aux1 as usize];
+                    let data = &self.input[ds as usize..ds as usize + dl as usize];
+                    out.write_char(' ')?;
+                    out.write_str(&crate::writer::sanitize_pi_data(data))?;
+                }
+                out.write_str("?>")?;
+                if indent_self {
+                    out.write_char('\n')?;
+                }
+            }
+            KIND_DOCUMENT => {
+                let mut c = n.first_child;
+                while c != IDX_NONE {
+                    self.write_compact_node_to(t, c, out, opts, depth, indent_self)?;
+                    c = t.nodes[c as usize].next_sibling;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -2647,7 +3546,7 @@ mod dom_tests {
             .parse(r#"<r a="1" b="2"><c d="3"/></r>"#)
             .unwrap();
         doc.prepare_xpath();
-        let baseline = doc.nodes.len();
+        let baseline = doc.node_count();
         let r = doc.first_child(doc.root).unwrap();
         for i in 0..100 {
             // Each round: one real new element (arena +1), then re-prepare.
@@ -2656,7 +3555,7 @@ mod dom_tests {
             doc.append_child(r, e);
             doc.prepare_xpath();
             assert_eq!(
-                doc.nodes.len(),
+                doc.node_count(),
                 baseline + i + 1,
                 "arena grew beyond the real nodes added (attribute nodes leaked)"
             );
@@ -2827,12 +3726,12 @@ mod dom_tests {
     fn prepare_xpath_is_idempotent_without_mutation() {
         let mut doc = Parser::new().parse(r#"<r x="1"><a y="2"/></r>"#).unwrap();
         doc.prepare_xpath();
-        let nodes_after_first = doc.nodes.len();
+        let nodes_after_first = doc.node_count();
 
         // No mutation in between -> the second call must short-circuit.
         doc.prepare_xpath();
         assert_eq!(
-            doc.nodes.len(),
+            doc.node_count(),
             nodes_after_first,
             "redundant prepare_xpath rebuilt the caches (allocated more attribute nodes)"
         );

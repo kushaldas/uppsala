@@ -125,15 +125,29 @@ impl Parser {
 
     /// Parse an XML string into a [`Document`].
     ///
-    /// Drives the shared tokenizer straight into the arena (see
-    /// `pull::build_document`); no pull event is materialized per node.
+    /// Parses directly into a flat, low-allocation compact DOM arena (falling
+    /// back to the unbounded mutable builder only if compact index limits are
+    /// exceeded, e.g. >2 GiB inputs or >65,535 attributes on a single element).
     pub fn parse<'a>(&self, input: &'a str) -> XmlResult<Document<'a>> {
-        let tokenizer = crate::pull::Tokenizer::new(input, self.namespace_aware)
-            .with_max_depth(self.max_depth)
-            .with_max_entity_expansion(self.max_entity_expansion)
-            .with_forbid_dtd(self.forbid_dtd)
-            .with_forbid_entities(self.forbid_entities);
-        crate::pull::build_document(input, tokenizer)
+        match crate::compact::parse_compact(
+            input,
+            self.namespace_aware,
+            self.max_depth,
+            self.max_entity_expansion,
+            self.forbid_dtd,
+            self.forbid_entities,
+        ) {
+            crate::compact::CompactOutcome::Ok(doc) => Ok(doc),
+            crate::compact::CompactOutcome::Err(err) => Err(err),
+            crate::compact::CompactOutcome::Overflow => {
+                let tokenizer = crate::pull::Tokenizer::new(input, self.namespace_aware)
+                    .with_max_depth(self.max_depth)
+                    .with_max_entity_expansion(self.max_entity_expansion)
+                    .with_forbid_dtd(self.forbid_dtd)
+                    .with_forbid_entities(self.forbid_entities);
+                crate::pull::build_document(input, tokenizer)
+            }
+        }
     }
 }
 
@@ -238,18 +252,26 @@ impl<'a> Cursor<'a> {
         self.pos += i;
     }
 
+    #[inline]
     pub(crate) fn expect(&mut self, expected: &str) -> XmlResult<()> {
-        if self.starts_with(expected) {
-            // Most expected strings are short ASCII with no newlines (e.g. "<", ">", "/>", "=")
-            self.advance_no_newlines(expected.len());
+        let rem = &self.input.as_bytes()[self.pos..];
+        let exp = expected.as_bytes();
+        if rem.len() >= exp.len() && &rem[..exp.len()] == exp {
+            self.pos += exp.len();
             Ok(())
         } else {
-            Err(XmlError::parse(
-                format!("Expected '{}'", expected),
-                self.line(),
-                self.column(),
-            ))
+            self.expect_err(expected)
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expect_err(&self, expected: &str) -> XmlResult<()> {
+        Err(XmlError::parse(
+            format!("Expected '{}'", expected),
+            self.line(),
+            self.column(),
+        ))
     }
 
     /// Read until the given delimiter is found. Returns the text before the delimiter
@@ -325,59 +347,95 @@ pub(crate) fn is_xml_char(c: char) -> bool {
 
 // ─── Parsing functions ──────────────────────────────────
 
-/// Check if a byte is a valid ASCII XML name start character.
+/// Scan an XML Name starting at `cursor.pos`, advancing `cursor.pos` past the
+/// name on success.
+///
+/// Returns `(end_pos, colon_offset)` in two registers (`rax`, `rdx`) with zero
+/// stack-return (`sret`) overhead:
+/// - `end_pos == 0` indicates missing or invalid XML Name (`cursor.pos` unchanged).
+/// - `colon_offset` is the byte offset of the first `:` relative to `start` if it
+///   splits the name into non-empty prefix and local parts, or `usize::MAX`
+///   otherwise (matching [`split_qname`]).
 #[inline(always)]
-fn is_ascii_name_start(b: u8) -> bool {
-    matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'_' | b':')
+pub(crate) fn scan_name_fast(cursor: &mut Cursor<'_>) -> (usize, usize) {
+    let bytes = cursor.input.as_bytes();
+    let start = cursor.pos;
+    if start >= bytes.len() {
+        return (0, usize::MAX);
+    }
+    let first = bytes[start];
+    if first < 0x80 {
+        if !((first | 0x20).wrapping_sub(b'a') < 26 || first == b'_' || first == b':') {
+            return (0, usize::MAX);
+        }
+        let (cont_len, cont_flagged) =
+            crate::simd::scan_name_continuation_and_colon_flagged(&bytes[start + 1..]);
+        let end = start + 1 + cont_len;
+        const NO_COLON: usize = !crate::simd::NAME_STOP_NON_ASCII;
+        let cont_raw = cont_flagged & NO_COLON;
+        if (cont_flagged & crate::simd::NAME_STOP_NON_ASCII) != 0 {
+            let cont_colon = if cont_raw == NO_COLON {
+                usize::MAX
+            } else {
+                cont_raw
+            };
+            return scan_name_unicode_tail(cursor, start, end, first == b':', cont_colon);
+        }
+        cursor.pos = end;
+        let colon = if first == b':' || cont_raw == NO_COLON || cont_raw + 1 == cont_len {
+            usize::MAX
+        } else {
+            cont_raw + 1
+        };
+        (end, colon)
+    } else {
+        scan_name_unicode_start(cursor, start)
+    }
 }
 
-/// Parse an XML Name. Returns a borrowed slice (names never contain entities).
-/// Uses fast ASCII byte scanning with fallback to Unicode for non-ASCII.
-pub(crate) fn parse_name<'a>(cursor: &mut Cursor<'a>) -> XmlResult<Cow<'a, str>> {
-    let start = cursor.pos;
+#[cold]
+#[inline(never)]
+pub(crate) fn scan_name_unicode_start(cursor: &mut Cursor<'_>, start: usize) -> (usize, usize) {
+    let Some(c) = cursor.input[start..].chars().next() else {
+        return (0, usize::MAX);
+    };
+    if !is_name_start_char(c) {
+        return (0, usize::MAX);
+    }
+    let pos = start + c.len_utf8();
+    scan_name_unicode_tail(cursor, start, pos, false, usize::MAX)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn scan_name_unicode_tail(
+    cursor: &mut Cursor<'_>,
+    start: usize,
+    mut pos: usize,
+    leading_colon: bool,
+    cont_colon: usize,
+) -> (usize, usize) {
     let bytes = cursor.input.as_bytes();
-
-    // Validate first character
-    let &first = bytes
-        .get(start)
-        .ok_or_else(|| XmlError::parse("Expected XML name", cursor.line(), cursor.column()))?;
-
-    let mut pos = if first < 0x80 {
-        if !is_ascii_name_start(first) {
-            return Err(XmlError::parse(
-                "Expected XML name",
-                cursor.line(),
-                cursor.column(),
-            ));
-        }
-        start + 1
+    let mut colon = if leading_colon {
+        0
+    } else if cont_colon != usize::MAX {
+        cont_colon + 1
     } else {
-        let c = cursor.input[start..]
-            .chars()
-            .next()
-            .ok_or_else(|| XmlError::parse("Expected XML name", cursor.line(), cursor.column()))?;
-        if !is_name_start_char(c) {
-            return Err(XmlError::parse(
-                "Expected XML name",
-                cursor.line(),
-                cursor.column(),
-            ));
-        }
-        start + c.len_utf8()
+        usize::MAX
     };
 
-    // Scan ASCII name continuation bytes in bulk, falling back only when a
-    // non-ASCII byte may start a Unicode NameChar.
     loop {
-        pos += crate::simd::scan_name_continuation(&bytes[pos..]);
+        let (seg_len, seg_colon) = crate::simd::scan_name_continuation_and_colon(&bytes[pos..]);
+        if colon == usize::MAX && seg_colon != usize::MAX {
+            colon = (pos - start) + seg_colon;
+        }
+        pos += seg_len;
         if pos >= bytes.len() || bytes[pos] < 0x80 {
             break;
         }
-
-        let c = cursor.input[pos..]
-            .chars()
-            .next()
-            .ok_or_else(|| XmlError::parse("Expected XML name", cursor.line(), cursor.column()))?;
+        let Some(c) = cursor.input[pos..].chars().next() else {
+            break;
+        };
         if is_name_char(c) {
             pos += c.len_utf8();
         } else {
@@ -385,39 +443,27 @@ pub(crate) fn parse_name<'a>(cursor: &mut Cursor<'a>) -> XmlResult<Cow<'a, str>>
         }
     }
 
-    // Names are almost always ASCII, so no newlines — use advance_no_newlines
-    cursor.advance_no_newlines(pos - start);
-    Ok(Cow::Borrowed(&cursor.input[start..pos]))
+    cursor.pos = pos;
+    let name_len = pos - start;
+    if colon == 0 || (colon != usize::MAX && colon + 1 >= name_len) {
+        colon = usize::MAX;
+    }
+    (pos, colon)
 }
 
-/// Convert a substring slice of a Cow into a Cow.
-/// If the source is Borrowed, the result is Borrowed; otherwise Owned.
-#[inline]
-pub(crate) fn borrow_from_cow<'a>(source: &Cow<'a, str>, slice: &str) -> Cow<'a, str> {
-    match source {
-        Cow::Borrowed(s) => {
-            // slice is a sub-slice of s, so we can compute the offset
-            let start = slice.as_ptr() as usize - s.as_ptr() as usize;
-            Cow::Borrowed(&s[start..start + slice.len()])
-        }
-        Cow::Owned(_) => Cow::Owned(slice.to_string()),
+/// Parse an XML Name. Returns a borrowed slice (names never contain entities).
+/// Uses fast ASCII byte scanning with fallback to Unicode for non-ASCII.
+pub(crate) fn parse_name<'a>(cursor: &mut Cursor<'a>) -> XmlResult<Cow<'a, str>> {
+    let start = cursor.pos;
+    let (end, _) = scan_name_fast(cursor);
+    if end == 0 {
+        return Err(XmlError::parse(
+            "Expected XML name",
+            cursor.line(),
+            cursor.column(),
+        ));
     }
-}
-
-/// Split a name into prefix and local parts.
-pub(crate) fn split_qname(name: &str) -> (Option<&str>, &str) {
-    if let Some(colon_pos) = name.find(':') {
-        let prefix = &name[..colon_pos];
-        let local = &name[colon_pos + 1..];
-        // A colon at the start or end is just a local name with colon
-        if prefix.is_empty() || local.is_empty() {
-            (None, name)
-        } else {
-            (Some(prefix), local)
-        }
-    } else {
-        (None, name)
-    }
+    Ok(Cow::Borrowed(&cursor.input[start..end]))
 }
 
 /// Parse an XML declaration (`<?xml ... ?>`).
@@ -742,24 +788,28 @@ pub(crate) fn parse_reference_with_entities(
 /// Parse a character or entity reference and append its replacement text into
 /// an existing buffer. This avoids per-reference `String` allocations on the
 /// hot predefined-entity and numeric-character-reference paths.
-fn parse_reference_into(
+pub(crate) fn parse_reference_into(
     cursor: &mut Cursor,
     entities: &EntityMap,
     entity_cache: &mut EntityCache,
     budget: &mut usize,
     out: &mut String,
 ) -> XmlResult<()> {
-    cursor.expect("&")?;
-    let after_amp = cursor.peek_byte();
+    let bytes = cursor.input.as_bytes();
+    if bytes.get(cursor.pos) != Some(&b'&') {
+        return cursor.expect("&");
+    }
+    cursor.pos += 1;
+    let rem = &bytes[cursor.pos..];
+    let after_amp = rem.first().copied();
     if after_amp == Some(b'#') {
-        cursor.advance_no_newlines(1); // skip '#'
+        cursor.pos += 1; // skip '#'
         let is_hex = cursor.peek_byte() == Some(b'x');
         if is_hex {
-            cursor.advance_no_newlines(1); // skip 'x'
+            cursor.pos += 1; // skip 'x'
         }
         // Scan digits until ';' using the configured byte-search backend.
         let start = cursor.pos;
-        let bytes = cursor.input.as_bytes();
         let end =
             start + crate::simd::find_byte(&bytes[start..], b';').ok_or(XmlError::UnexpectedEof)?;
         let digits = &cursor.input[start..end];
@@ -816,7 +866,7 @@ fn parse_reference_into(
                     )
                 })?;
         }
-        cursor.advance_no_newlines(end - start + 1); // +1 for ';'
+        cursor.pos = end + 1; // +1 for ';'
 
         let c = char::from_u32(code).ok_or_else(|| {
             XmlError::parse(
@@ -839,28 +889,28 @@ fn parse_reference_into(
         Ok(())
     } else {
         match after_amp {
-            Some(b'l') if cursor.remaining().starts_with("lt;") => {
-                cursor.advance_no_newlines(3);
+            Some(b'l') if rem.starts_with(b"lt;") => {
+                cursor.pos += 3;
                 out.push('<');
                 return Ok(());
             }
-            Some(b'g') if cursor.remaining().starts_with("gt;") => {
-                cursor.advance_no_newlines(3);
+            Some(b'g') if rem.starts_with(b"gt;") => {
+                cursor.pos += 3;
                 out.push('>');
                 return Ok(());
             }
-            Some(b'a') if cursor.remaining().starts_with("amp;") => {
-                cursor.advance_no_newlines(4);
+            Some(b'a') if rem.starts_with(b"amp;") => {
+                cursor.pos += 4;
                 out.push('&');
                 return Ok(());
             }
-            Some(b'a') if cursor.remaining().starts_with("apos;") => {
-                cursor.advance_no_newlines(5);
+            Some(b'a') if rem.starts_with(b"apos;") => {
+                cursor.pos += 5;
                 out.push('\'');
                 return Ok(());
             }
-            Some(b'q') if cursor.remaining().starts_with("quot;") => {
-                cursor.advance_no_newlines(5);
+            Some(b'q') if rem.starts_with(b"quot;") => {
+                cursor.pos += 5;
                 out.push('"');
                 return Ok(());
             }
