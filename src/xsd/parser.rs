@@ -31,7 +31,7 @@ use super::types::{
     NamespaceConstraint, Particle, ParticleKind, ProcessContents, SimpleTypeDef, TypeDef, TypeRef,
     WhiteSpaceHandling,
 };
-use super::XS_NAMESPACE;
+use super::{is_xs_element, XS_NAMESPACE};
 
 /// Parse a top-level or local `<xs:element>` declaration into an `ElementDecl`.
 ///
@@ -109,10 +109,10 @@ pub(super) fn parse_element_decl(
         let mut inline_type = TypeRef::BuiltIn(BuiltInType::AnyType);
         for child in doc.children(node) {
             if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-                let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                    || child_elem.name.prefix.as_deref() == Some("xs")
-                    || child_elem.name.prefix.as_deref() == Some("xsd");
-                if is_xs && child_elem.name.local_name == "complexType" {
+                if !is_xs_element(child_elem) {
+                    continue;
+                }
+                if child_elem.name.local_name == "complexType" {
                     inline_type = TypeRef::Inline(Box::new(parse_complex_type(
                         doc,
                         child,
@@ -124,7 +124,7 @@ pub(super) fn parse_element_decl(
                         block_default_ext,
                         block_default_rst,
                     )?));
-                } else if is_xs && child_elem.name.local_name == "simpleType" {
+                } else if child_elem.name.local_name == "simpleType" {
                     inline_type = TypeRef::Inline(Box::new(parse_simple_type(doc, child)?));
                 }
             }
@@ -157,10 +157,7 @@ fn parse_identity_constraints(doc: &Document, elem_node: NodeId) -> Vec<Identity
     let mut constraints = Vec::new();
     for child in doc.children(elem_node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-            let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || child_elem.name.prefix.as_deref() == Some("xs")
-                || child_elem.name.prefix.as_deref() == Some("xsd");
-            if !is_xs {
+            if !is_xs_element(child_elem) {
                 continue;
             }
             let kind = match child_elem.name.local_name.as_ref() {
@@ -187,10 +184,7 @@ fn parse_identity_constraints(doc: &Document, elem_node: NodeId) -> Vec<Identity
 
                 for gc in doc.children(child) {
                     if let Some(NodeKind::Element(gc_elem)) = doc.node_kind(gc) {
-                        let gc_is_xs = gc_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                            || gc_elem.name.prefix.as_deref() == Some("xs")
-                            || gc_elem.name.prefix.as_deref() == Some("xsd");
-                        if !gc_is_xs {
+                        if !is_xs_element(gc_elem) {
                             continue;
                         }
                         if let Some(gce) = doc.element(gc) {
@@ -292,32 +286,9 @@ pub(super) fn resolve_type_name(
         ("", type_name)
     };
 
-    let is_builtin = prefix == "xs" || prefix == "xsd";
-
-    if is_builtin {
-        if let Some(bt) = parse_builtin_type(local) {
-            return Ok(TypeRef::BuiltIn(bt));
-        }
-    }
-
-    // Even without an xs:/xsd: prefix, check if the local name matches a built-in type.
-    // This handles schemas where the XSD namespace is the default namespace
-    // (e.g., xmlns="http://www.w3.org/2001/XMLSchema").
-    if prefix.is_empty() {
-        if let Some(bt) = parse_builtin_type(local) {
-            return Ok(TypeRef::BuiltIn(bt));
-        }
-    }
-
-    // Named type reference
-    if is_builtin {
-        Ok(TypeRef::Named(
-            Some(XS_NAMESPACE.to_string()),
-            local.to_string(),
-        ))
-    } else if prefix.is_empty() {
-        Ok(TypeRef::Named(target_ns.clone(), local.to_string()))
-    } else {
+    // Resolve prefixed QNames strictly through in-scope namespace bindings
+    // rather than assuming `xs`/`xsd` prefixes always bind XS_NAMESPACE.
+    if !prefix.is_empty() {
         let resolver = build_resolver_for_node(doc, node);
         let ns_uri = resolver.resolve(prefix).ok_or_else(|| {
             XmlError::validation(format!(
@@ -330,8 +301,27 @@ pub(super) fn resolve_type_name(
                 return Ok(TypeRef::BuiltIn(bt));
             }
         }
-        Ok(TypeRef::Named(Some(ns_uri.to_string()), local.to_string()))
+        return Ok(TypeRef::Named(Some(ns_uri.to_string()), local.to_string()));
     }
+
+    // Unprefixed type name: if the default namespace in scope is XS_NAMESPACE,
+    // or if no target-namespace binding overrides a built-in, check built-ins.
+    let resolver = build_resolver_for_node(doc, node);
+    if resolver.resolve_default().map(|s| s.as_ref()) == Some(XS_NAMESPACE) {
+        if let Some(bt) = parse_builtin_type(local) {
+            return Ok(TypeRef::BuiltIn(bt));
+        }
+        return Ok(TypeRef::Named(
+            Some(XS_NAMESPACE.to_string()),
+            local.to_string(),
+        ));
+    }
+    if target_ns.is_none() {
+        if let Some(bt) = parse_builtin_type(local) {
+            return Ok(TypeRef::BuiltIn(bt));
+        }
+    }
+    Ok(TypeRef::Named(target_ns.clone(), local.to_string()))
 }
 
 /// Map a local type name to the corresponding `BuiltInType` variant.
@@ -443,11 +433,7 @@ pub(super) fn parse_complex_type(
 
     for child in doc.children(node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-            let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || child_elem.name.prefix.as_deref() == Some("xs")
-                || child_elem.name.prefix.as_deref() == Some("xsd");
-
-            if !is_xs {
+            if !is_xs_element(child_elem) {
                 continue;
             }
 
@@ -562,11 +548,7 @@ pub(super) fn parse_complex_type(
                     // Handle extension/restriction
                     for grandchild in doc.children(child) {
                         if let Some(NodeKind::Element(gc_elem)) = doc.node_kind(grandchild) {
-                            let gc_is_xs = gc_elem.name.namespace_uri.as_deref()
-                                == Some(XS_NAMESPACE)
-                                || gc_elem.name.prefix.as_deref() == Some("xs")
-                                || gc_elem.name.prefix.as_deref() == Some("xsd");
-                            if !gc_is_xs {
+                            if !is_xs_element(gc_elem) {
                                 continue;
                             }
                             match gc_elem.name.local_name.as_ref() {
@@ -593,14 +575,7 @@ pub(super) fn parse_complex_type(
                                         if let Some(NodeKind::Element(gc_child_elem)) =
                                             doc.node_kind(gc_child)
                                         {
-                                            let gcce_is_xs =
-                                                gc_child_elem.name.namespace_uri.as_deref()
-                                                    == Some(XS_NAMESPACE)
-                                                    || gc_child_elem.name.prefix.as_deref()
-                                                        == Some("xs")
-                                                    || gc_child_elem.name.prefix.as_deref()
-                                                        == Some("xsd");
-                                            if !gcce_is_xs {
+                                            if !is_xs_element(gc_child_elem) {
                                                 continue;
                                             }
                                             match gc_child_elem.name.local_name.as_ref() {
@@ -803,10 +778,7 @@ pub(super) fn parse_attribute_group_def(
 
     for child in doc.children(node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-            let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || child_elem.name.prefix.as_deref() == Some("xs")
-                || child_elem.name.prefix.as_deref() == Some("xsd");
-            if !is_xs {
+            if !is_xs_element(child_elem) {
                 continue;
             }
             match child_elem.name.local_name.as_ref() {
@@ -896,10 +868,7 @@ pub(super) fn parse_model_group_def(
 
     for child in doc.children(node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-            let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || child_elem.name.prefix.as_deref() == Some("xs")
-                || child_elem.name.prefix.as_deref() == Some("xsd");
-            if !is_xs {
+            if !is_xs_element(child_elem) {
                 continue;
             }
             match child_elem.name.local_name.as_ref() {
@@ -1028,11 +997,7 @@ fn parse_particles(
 
     for child in doc.children(node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-            let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || child_elem.name.prefix.as_deref() == Some("xs")
-                || child_elem.name.prefix.as_deref() == Some("xsd");
-
-            if !is_xs {
+            if !is_xs_element(child_elem) {
                 continue;
             }
 
@@ -1206,7 +1171,7 @@ fn local_attribute_is_qualified(doc: &Document, node: NodeId) -> bool {
     let mut current = doc.parent(node);
     while let Some(ancestor) = current {
         if let Some(NodeKind::Element(e)) = doc.node_kind(ancestor) {
-            if e.name.local_name == "schema" {
+            if is_xs_element(e) && e.name.local_name == "schema" {
                 return e.get_attribute("attributeFormDefault") == Some("qualified");
             }
         }
@@ -1257,10 +1222,7 @@ fn parse_attribute_decl(
         let mut found_inline = None;
         for child in doc.children(node) {
             if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-                let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                    || child_elem.name.prefix.as_deref() == Some("xs")
-                    || child_elem.name.prefix.as_deref() == Some("xsd");
-                if is_xs && child_elem.name.local_name == "simpleType" {
+                if is_xs_element(child_elem) && child_elem.name.local_name == "simpleType" {
                     found_inline = Some(TypeRef::Inline(Box::new(parse_simple_type(doc, child)?)));
                     break;
                 }
@@ -1310,16 +1272,29 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
 
     for child in doc.children(node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
+            if !is_xs_element(child_elem) {
+                continue;
+            }
             if child_elem.name.local_name == "list" {
                 // This is a list type
                 is_list = true;
                 if let Some(item_type_name) = child_elem.get_attribute("itemType") {
-                    let (_prefix, local) = if let Some(colon) = item_type_name.find(':') {
+                    let (prefix, local) = if let Some(colon) = item_type_name.find(':') {
                         (&item_type_name[..colon], &item_type_name[colon + 1..])
                     } else {
                         ("", item_type_name)
                     };
-                    item_type = parse_builtin_type(local);
+                    let resolver = build_resolver_for_node(doc, child);
+                    let item_is_xs = if prefix.is_empty() {
+                        resolver.resolve_default().map(|s| s.as_ref()) == Some(XS_NAMESPACE)
+                    } else {
+                        resolver.resolve(prefix).map(|s| s.as_ref()) == Some(XS_NAMESPACE)
+                    };
+                    item_type = if item_is_xs {
+                        parse_builtin_type(local)
+                    } else {
+                        None
+                    };
                     if item_type.is_none() {
                         // User-defined item type — store name for later resolution
                         item_type = Some(BuiltInType::String);
@@ -1333,8 +1308,14 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                     } else {
                         ("", base_name)
                     };
-                    if prefix == "xs" || prefix == "xsd" {
-                        // Explicitly XSD-prefixed: always a built-in type
+                    let resolver = build_resolver_for_node(doc, child);
+                    let base_is_xs = if prefix.is_empty() {
+                        resolver.resolve_default().map(|s| s.as_ref()) == Some(XS_NAMESPACE)
+                    } else {
+                        resolver.resolve(prefix).map(|s| s.as_ref()) == Some(XS_NAMESPACE)
+                    };
+                    if base_is_xs {
+                        // Explicitly in XSD namespace: built-in type
                         if matches!(local, "NMTOKENS" | "IDREFS" | "ENTITIES") {
                             is_list = true;
                             item_type = match local {
@@ -1346,22 +1327,8 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                         }
                         base = parse_builtin_type(local).unwrap_or(BuiltInType::String);
                     } else if prefix.is_empty() {
-                        // Unprefixed: try built-in first, fall back to user-defined
-                        if matches!(local, "NMTOKENS" | "IDREFS" | "ENTITIES") {
-                            is_list = true;
-                            item_type = match local {
-                                "NMTOKENS" => Some(BuiltInType::NMTOKEN),
-                                "IDREFS" => Some(BuiltInType::IDREF),
-                                "ENTITIES" => Some(BuiltInType::ENTITY),
-                                _ => None,
-                            };
-                            base = parse_builtin_type(local).unwrap_or(BuiltInType::String);
-                        } else if let Some(bt) = parse_builtin_type(local) {
-                            base = bt;
-                        } else {
-                            // Not a built-in type — user-defined type
-                            base_type_local = Some(local.to_string());
-                        }
+                        // Unprefixed without XS default namespace: user-defined type
+                        base_type_local = Some(local.to_string());
                     } else {
                         // Non-builtin base type — store for later resolution
                         base_type_local = Some(local.to_string());
@@ -1370,11 +1337,9 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                     // No base attribute — check for inline <simpleType> child as base type
                     for inner_child in doc.children(child) {
                         if let Some(NodeKind::Element(inner_elem)) = doc.node_kind(inner_child) {
-                            let inner_is_xs = inner_elem.name.namespace_uri.as_deref()
-                                == Some(XS_NAMESPACE)
-                                || inner_elem.name.prefix.as_deref() == Some("xs")
-                                || inner_elem.name.prefix.as_deref() == Some("xsd");
-                            if inner_is_xs && inner_elem.name.local_name == "simpleType" {
+                            if is_xs_element(inner_elem)
+                                && inner_elem.name.local_name == "simpleType"
+                            {
                                 if let Ok(TypeDef::Simple(inner_st)) =
                                     parse_simple_type(doc, inner_child)
                                 {
@@ -1392,6 +1357,9 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                 // Parse facets
                 for facet_child in doc.children(child) {
                     if let Some(NodeKind::Element(facet_elem)) = doc.node_kind(facet_child) {
+                        if !is_xs_element(facet_elem) {
+                            continue;
+                        }
                         let value = facet_elem.get_attribute("value").unwrap_or("").to_string();
 
                         match facet_elem.name.local_name.as_ref() {

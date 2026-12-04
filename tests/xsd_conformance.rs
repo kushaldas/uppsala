@@ -1157,3 +1157,199 @@ fn xsd_simple_content_checks_preserve_complex_content_extensions() {
         }
     }
 }
+
+#[test]
+fn xsd_schema_root_must_be_xs_schema() {
+    // W3C XSD Part 1 §3.1.2: a schema document's root element must be
+    // `{http://www.w3.org/2001/XMLSchema}schema`.
+    for invalid_schema in [
+        r#"<xs:schema xmlns:xs="http://example.com"/>"#,
+        r#"<schema/>"#,
+        r#"<xs:notASchema xmlns:xs="http://www.w3.org/2001/XMLSchema"/>"#,
+        r#"<root/>"#,
+    ] {
+        let doc = parse(invalid_schema).unwrap();
+        let err = match uppsala::XsdValidator::from_schema(&doc) {
+            Err(e) => e,
+            Ok(_) => panic!("expected error for invalid schema: {invalid_schema}"),
+        };
+        assert!(
+            err.to_string()
+                .contains("{http://www.w3.org/2001/XMLSchema}schema"),
+            "unexpected error for {invalid_schema}: {err}"
+        );
+    }
+
+    // Default namespace = XSD namespace is accepted.
+    let default_ns = parse(
+        r#"<schema xmlns="http://www.w3.org/2001/XMLSchema">
+             <element name="n" type="integer"/>
+           </schema>"#,
+    )
+    .unwrap();
+    let v_default = uppsala::XsdValidator::from_schema(&default_ns).unwrap();
+    assert!(v_default.validate(&parse("<n>42</n>").unwrap()).is_empty());
+    assert!(!v_default.validate(&parse("<n>abc</n>").unwrap()).is_empty());
+
+    // Arbitrary non-standard prefix bound to XSD namespace is accepted
+    // (including `restriction/@base` using that prefix).
+    let custom_prefix = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:element name="n">
+               <s:simpleType>
+                 <s:restriction base="s:integer">
+                   <s:minInclusive value="1"/>
+                 </s:restriction>
+               </s:simpleType>
+             </s:element>
+           </s:schema>"#,
+    )
+    .unwrap();
+    let v_custom = uppsala::XsdValidator::from_schema(&custom_prefix).unwrap();
+    assert!(v_custom.validate(&parse("<n>5</n>").unwrap()).is_empty());
+    assert!(!v_custom.validate(&parse("<n>0</n>").unwrap()).is_empty());
+    assert!(!v_custom.validate(&parse("<n>abc</n>").unwrap()).is_empty());
+}
+
+#[test]
+fn xsd_ignores_non_xs_children_with_xs_or_xsd_prefix() {
+    // `xs:` / `xsd:` prefixes bound to a foreign namespace must not be treated
+    // as XSD schema elements, facets, or built-in type references.
+    let schema = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema"
+                     xmlns:xs="http://example.com"
+                     xmlns:xsd="http://example.com">
+             <xs:element name="fake" type="s:string"/>
+             <xsd:element name="fake2" type="s:string"/>
+             <s:element name="item">
+               <s:simpleType>
+                 <s:restriction base="s:string">
+                   <xs:maxLength value="1"/>
+                 </s:restriction>
+               </s:simpleType>
+             </s:element>
+             <s:element name="foreignTyped" type="xs:string"/>
+           </s:schema>"#,
+    )
+    .unwrap();
+    let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
+
+    // Foreign `<xs:element>` / `<xsd:element>` were ignored, not registered.
+    assert!(!validator
+        .validate(&parse("<fake>a</fake>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<fake2>a</fake2>").unwrap())
+        .is_empty());
+
+    // Foreign `<xs:maxLength value="1"/>` was ignored, so longer strings pass.
+    assert!(validator
+        .validate(&parse("<item>longer</item>").unwrap())
+        .is_empty());
+
+    // `type="xs:string"` resolves to `{http://example.com}string`, not built-in string.
+    let errors = validator.validate(&parse("<foreignTyped>hello</foreignTyped>").unwrap());
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("{http://example.com}string")),
+        "expected unresolved foreign type error, got {errors:?}"
+    );
+}
+
+#[test]
+fn xsi_attributes_require_xsi_namespace() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="num" type="xs:integer" nillable="true"/>
+             <xs:element name="val" type="xs:anySimpleType" nillable="true"/>
+             <xs:element name="box" nillable="true">
+               <xs:complexType>
+                 <xs:sequence>
+                   <xs:element name="child" type="xs:string" minOccurs="0"/>
+                 </xs:sequence>
+               </xs:complexType>
+             </xs:element>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
+
+    // Foreign `xsi:*` attributes must NOT be treated as XSI:
+    // - On a complex type, foreign `xsi:*` attributes are rejected as undeclared.
+    // - On a nillable integer, foreign `xsi:nil="true"` does NOT nil the element,
+    //   so empty content fails integer validation.
+    for instance in [
+        r#"<box xmlns:xsi="http://example.com" xsi:bogus="1"/>"#,
+        r#"<box xmlns:xsi="http://example.com" xsi:type="xs:string" xmlns:xs="http://www.w3.org/2001/XMLSchema"/>"#,
+        r#"<box xmlns:xsi="http://example.com" xsi:nil="true"/>"#,
+        r#"<num xmlns:xsi="http://example.com" xsi:nil="true"/>"#,
+    ] {
+        let errors = validator.validate(&parse(instance).unwrap());
+        assert!(
+            !errors.is_empty(),
+            "expected validation error for foreign xsi attribute: {instance}"
+        );
+    }
+
+    // Valid XSI namespace with a non-standard prefix must work for `nil` and `type`.
+    let valid_nil_num =
+        parse(r#"<num xmlns:inst="http://www.w3.org/2001/XMLSchema-instance" inst:nil="true"/>"#)
+            .unwrap();
+    assert!(validator.validate(&valid_nil_num).is_empty());
+
+    let invalid_nil_with_content = parse(
+        r#"<num xmlns:inst="http://www.w3.org/2001/XMLSchema-instance" inst:nil="true">123</num>"#,
+    )
+    .unwrap();
+    assert!(!validator.validate(&invalid_nil_with_content).is_empty());
+
+    let valid_nil_box =
+        parse(r#"<box xmlns:inst="http://www.w3.org/2001/XMLSchema-instance" inst:nil="true"/>"#)
+            .unwrap();
+    assert!(validator.validate(&valid_nil_box).is_empty());
+
+    let valid_type = parse(
+        r#"<val xmlns:inst="http://www.w3.org/2001/XMLSchema-instance"
+                xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                inst:type="xs:integer">123</val>"#,
+    )
+    .unwrap();
+    assert!(validator.validate(&valid_type).is_empty());
+
+    let invalid_type_val = parse(
+        r#"<val xmlns:inst="http://www.w3.org/2001/XMLSchema-instance"
+                xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                inst:type="xs:integer">not-an-int</val>"#,
+    )
+    .unwrap();
+    assert!(!validator.validate(&invalid_type_val).is_empty());
+}
+
+#[test]
+fn xsd_include_and_import_reject_invalid_schema_root() {
+    let dir = import_test_dir("invalid_root");
+    let bad_path = dir.join("bad.xsd");
+    std::fs::write(&bad_path, r#"<xs:schema xmlns:xs="http://example.com"/>"#).unwrap();
+
+    for directive in [
+        r#"<xs:include schemaLocation="bad.xsd"/>"#,
+        r#"<xs:import namespace="urn:other" schemaLocation="bad.xsd"/>"#,
+    ] {
+        let main_path = dir.join("main.xsd");
+        let main_xml = format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">{directive}</xs:schema>"#
+        );
+        std::fs::write(&main_path, &main_xml).unwrap();
+        let doc = parse(&main_xml).unwrap();
+        let err = match uppsala::XsdValidator::from_schema_with_base_path(&doc, Some(&main_path)) {
+            Err(e) => e,
+            Ok(_) => panic!("expected error for {directive}"),
+        };
+        assert!(
+            err.to_string()
+                .contains("{http://www.w3.org/2001/XMLSchema}schema"),
+            "unexpected error for {directive}: {err}"
+        );
+    }
+}

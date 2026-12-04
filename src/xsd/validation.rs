@@ -23,7 +23,7 @@ use super::builtins::{
 use super::parser::parse_builtin_type;
 use super::types::*;
 use super::wildcard::wildcard_allows_namespace;
-use super::{XSI_NAMESPACE, XS_NAMESPACE};
+use super::{is_xsi_attribute, XSI_NAMESPACE, XS_NAMESPACE};
 
 fn attr_decl_matches(attr: &crate::dom::Attribute<'_>, decl: &AttributeDecl) -> bool {
     attr.name.local_name == decl.name
@@ -177,15 +177,8 @@ impl XsdValidator {
     fn resolve_xsi_type(&self, doc: &Document, node: NodeId) -> Option<XsiTypeResult> {
         let elem = doc.element(node)?;
 
-        // Look for xsi:type attribute
-        let xsi_type_value = elem.get_attribute_ns(XSI_NAMESPACE, "type").or_else(|| {
-            // Also try by prefix match for elements where namespace resolution
-            // hasn't been applied to attributes
-            elem.attributes
-                .iter()
-                .find(|a| a.name.local_name == "type" && a.name.prefix.as_deref() == Some("xsi"))
-                .map(|a| &*a.value)
-        })?;
+        // Look for {http://www.w3.org/2001/XMLSchema-instance}type attribute
+        let xsi_type_value = elem.get_attribute_ns(XSI_NAMESPACE, "type")?;
 
         // Parse the QName value (may be prefixed like "xs:int")
         let (prefix, local_name) = if let Some(colon_pos) = xsi_type_value.find(':') {
@@ -688,14 +681,9 @@ impl XsdValidator {
             return;
         }
 
-        // Check for xsi:nil="true"
+        // Check for {http://www.w3.org/2001/XMLSchema-instance}nil="true"
         if let Some(elem) = doc.element(node) {
-            let xsi_nil_value = elem.get_attribute_ns(XSI_NAMESPACE, "nil").or_else(|| {
-                elem.attributes
-                    .iter()
-                    .find(|a| a.name.local_name == "nil" && a.name.prefix.as_deref() == Some("xsi"))
-                    .map(|a| &*a.value)
-            });
+            let xsi_nil_value = elem.get_attribute_ns(XSI_NAMESPACE, "nil");
             if xsi_nil_value == Some("true") || xsi_nil_value == Some("1") {
                 if !decl.nillable {
                     errors.push(ValidationError {
@@ -1070,11 +1058,8 @@ impl XsdValidator {
                     {
                         continue;
                     }
-                    // Skip xsi:* attributes
-                    if attr.name.prefix.as_deref() == Some("xsi")
-                        || attr.name.namespace_uri.as_deref()
-                            == Some("http://www.w3.org/2001/XMLSchema-instance")
-                    {
+                    // Skip {http://www.w3.org/2001/XMLSchema-instance}* attributes
+                    if is_xsi_attribute(attr) {
                         continue;
                     }
                     // Skip if already matched by an explicit attribute declaration
@@ -1148,11 +1133,8 @@ impl XsdValidator {
                     {
                         continue;
                     }
-                    // Skip xsi:* attributes
-                    if attr.name.prefix.as_deref() == Some("xsi")
-                        || attr.name.namespace_uri.as_deref()
-                            == Some("http://www.w3.org/2001/XMLSchema-instance")
-                    {
+                    // Skip {http://www.w3.org/2001/XMLSchema-instance}* attributes
+                    if is_xsi_attribute(attr) {
                         continue;
                     }
                     // Check if declared

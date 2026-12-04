@@ -27,7 +27,7 @@ use super::parser::{
     parse_simple_type, resolve_type_name,
 };
 use super::types::{AttributeDecl, BuiltInType, Facet, TypeDef, TypeRef, XsdValidator};
-use super::XS_NAMESPACE;
+use super::{is_xs_element, XS_NAMESPACE};
 
 impl XsdValidator {
     /// Build a validator from a parsed XSD schema document.
@@ -204,24 +204,37 @@ impl XsdValidator {
             .document_element()
             .ok_or_else(|| XmlError::validation("Schema document has no root element"))?;
 
+        let root_elem = schema_doc
+            .element(schema_elem)
+            .ok_or_else(|| XmlError::validation("Schema document root is not an element"))?;
+
+        // W3C XSD Part 1 §3.1.2: a schema document's document element must be
+        // `{http://www.w3.org/2001/XMLSchema}schema`.
+        if !is_xs_element(root_elem) || root_elem.name.local_name != "schema" {
+            return Err(XmlError::validation(format!(
+                "Schema document element must be {{{XS_NAMESPACE}}}schema, found {{{}}}{}",
+                root_elem.name.namespace_uri.as_deref().unwrap_or(""),
+                root_elem.name.local_name
+            )));
+        }
+
         // Get target namespace and elementFormDefault
-        let mut element_form_qualified = false;
-        if let Some(elem) = schema_doc.element(schema_elem) {
-            validator.target_namespace =
-                elem.get_attribute("targetNamespace").map(|s| s.to_string());
-            element_form_qualified = elem.get_attribute("elementFormDefault") == Some("qualified");
-            // Parse blockDefault
-            if let Some(block_default) = elem.get_attribute("blockDefault") {
-                for token in block_default.split_whitespace() {
-                    match token {
-                        "extension" => validator.block_default_extension = true,
-                        "restriction" => validator.block_default_restriction = true,
-                        "#all" => {
-                            validator.block_default_extension = true;
-                            validator.block_default_restriction = true;
-                        }
-                        _ => {}
+        validator.target_namespace = root_elem
+            .get_attribute("targetNamespace")
+            .map(|s| s.to_string());
+        let element_form_qualified =
+            root_elem.get_attribute("elementFormDefault") == Some("qualified");
+        // Parse blockDefault
+        if let Some(block_default) = root_elem.get_attribute("blockDefault") {
+            for token in block_default.split_whitespace() {
+                match token {
+                    "extension" => validator.block_default_extension = true,
+                    "restriction" => validator.block_default_restriction = true,
+                    "#all" => {
+                        validator.block_default_extension = true;
+                        validator.block_default_restriction = true;
                     }
+                    _ => {}
                 }
             }
         }
@@ -243,10 +256,7 @@ impl XsdValidator {
         // definitions may reference them via <attribute ref="..."/>.
         for child in schema_doc.children(schema_elem) {
             if let Some(NodeKind::Element(elem)) = schema_doc.node_kind(child) {
-                let is_xs = elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                    || elem.name.prefix.as_deref() == Some("xs")
-                    || elem.name.prefix.as_deref() == Some("xsd");
-                if !is_xs {
+                if !is_xs_element(elem) {
                     continue;
                 }
                 if elem.name.local_name == "attribute" {
@@ -265,7 +275,7 @@ impl XsdValidator {
                                 let mut inline_type = None;
                                 for gc in schema_doc.children(child) {
                                     if let Some(NodeKind::Element(ge)) = schema_doc.node_kind(gc) {
-                                        if ge.name.local_name == "simpleType" {
+                                        if is_xs_element(ge) && ge.name.local_name == "simpleType" {
                                             if let Ok(td) = parse_simple_type(schema_doc, gc) {
                                                 inline_type = Some(TypeRef::Inline(Box::new(td)));
                                             }
@@ -298,10 +308,7 @@ impl XsdValidator {
         // (both needed by complexType parsing in Pass 2)
         for child in schema_doc.children(schema_elem) {
             if let Some(NodeKind::Element(elem)) = schema_doc.node_kind(child) {
-                let is_xs = elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                    || elem.name.prefix.as_deref() == Some("xs")
-                    || elem.name.prefix.as_deref() == Some("xsd");
-                if !is_xs {
+                if !is_xs_element(elem) {
                     continue;
                 }
                 if elem.name.local_name == "attributeGroup" {
@@ -364,14 +371,10 @@ impl XsdValidator {
         // Pass 2: Process all other top-level children
         for child in schema_doc.children(schema_elem) {
             if let Some(NodeKind::Element(elem)) = schema_doc.node_kind(child) {
-                let local = &elem.name.local_name;
-                let is_xs = elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                    || elem.name.prefix.as_deref() == Some("xs")
-                    || elem.name.prefix.as_deref() == Some("xsd");
-
-                if !is_xs {
+                if !is_xs_element(elem) {
                     continue;
                 }
+                let local = &elem.name.local_name;
 
                 match &**local {
                     "element" => {
@@ -437,7 +440,9 @@ impl XsdValidator {
                                         if let Some(NodeKind::Element(ge)) =
                                             schema_doc.node_kind(gc)
                                         {
-                                            if ge.name.local_name == "simpleType" {
+                                            if is_xs_element(ge)
+                                                && ge.name.local_name == "simpleType"
+                                            {
                                                 if let Ok(td) = parse_simple_type(schema_doc, gc) {
                                                     inline_type =
                                                         Some(TypeRef::Inline(Box::new(td)));

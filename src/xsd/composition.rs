@@ -31,6 +31,7 @@ use std::os::unix::fs::MetadataExt;
 use crate::dom::{Document, NodeId, NodeKind};
 use crate::error::{XmlError, XmlResult};
 
+use super::is_xs_element;
 use super::parser::{
     parse_attribute_group_def, parse_complex_type, parse_model_group_def, parse_simple_type,
 };
@@ -38,7 +39,6 @@ use super::types::{
     AttributeDecl, ContentModel, ElementDecl, Particle, ParticleKind, TypeDef, TypeRef,
     XsdValidator,
 };
-use super::XS_NAMESPACE;
 
 /// Maximum depth of `xs:include` / `xs:redefine` / `xs:import` nesting.
 ///
@@ -277,10 +277,7 @@ pub(super) fn process_schema_composition(
 
     for child in schema_doc.children(schema_elem) {
         if let Some(NodeKind::Element(elem)) = schema_doc.node_kind(child) {
-            let is_xs = elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || elem.name.prefix.as_deref() == Some("xs")
-                || elem.name.prefix.as_deref() == Some("xsd");
-            if !is_xs {
+            if !is_xs_element(elem) {
                 continue;
             }
 
@@ -622,10 +619,7 @@ fn process_redefine_children(
 
     for child in doc.children(redefine_node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-            let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || child_elem.name.prefix.as_deref() == Some("xs")
-                || child_elem.name.prefix.as_deref() == Some("xsd");
-            if !is_xs {
+            if !is_xs_element(child_elem) {
                 continue;
             }
 
