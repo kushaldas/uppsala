@@ -17,20 +17,8 @@ pub const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 /// bound to the `xmlns` prefix by definition.
 pub const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 
-/// A single namespace scope that maps prefixes to namespace URIs.
-#[derive(Debug, Clone)]
-struct NamespaceScope<'a> {
-    /// Maps prefix (empty string for default namespace) to namespace URI.
-    bindings: Vec<(Cow<'a, str>, Cow<'a, str>)>,
-}
-
-impl<'a> NamespaceScope<'a> {
-    fn new() -> Self {
-        NamespaceScope {
-            bindings: Vec::new(),
-        }
-    }
-}
+static XML_NS_COW: Cow<'static, str> = Cow::Borrowed(XML_NAMESPACE);
+static XMLNS_NS_COW: Cow<'static, str> = Cow::Borrowed(XMLNS_NAMESPACE);
 
 /// Resolves namespace prefixes to URIs, maintaining a stack of scopes.
 ///
@@ -39,40 +27,60 @@ impl<'a> NamespaceScope<'a> {
 /// `http://www.w3.org/2000/xmlns/`.
 #[derive(Debug, Clone)]
 pub struct NamespaceResolver<'a> {
-    scopes: Vec<NamespaceScope<'a>>,
+    /// Flat stack of `(prefix, uri)` bindings across all active scopes.
+    /// Avoids a heap `Vec` allocation per pushed scope.
+    bindings: Vec<(Cow<'a, str>, Cow<'a, str>)>,
+    /// Starting index into `bindings` for each pushed scope (excluding the
+    /// implicit root scope, so `depth() == scope_marks.len() + 1`).
+    scope_marks: Vec<usize>,
     default_namespace: Option<Cow<'a, str>>,
     default_namespace_stack: Vec<Option<Cow<'a, str>>>,
 }
 
 impl<'a> NamespaceResolver<'a> {
     /// Create a new resolver with the built-in `xml` and `xmlns` bindings.
+    #[inline]
     pub fn new() -> Self {
-        let mut root_scope = NamespaceScope::new();
-        root_scope
-            .bindings
-            .push((Cow::Borrowed("xml"), Cow::Borrowed(XML_NAMESPACE)));
-        root_scope
-            .bindings
-            .push((Cow::Borrowed("xmlns"), Cow::Borrowed(XMLNS_NAMESPACE)));
         NamespaceResolver {
-            scopes: vec![root_scope],
+            bindings: Vec::new(),
+            scope_marks: Vec::new(),
             default_namespace: None,
-            default_namespace_stack: vec![None],
+            default_namespace_stack: Vec::new(),
         }
     }
 
     /// Push a new (empty) namespace scope. Call this when entering an element.
+    #[inline]
     pub fn push_scope(&mut self) {
-        self.scopes.push(NamespaceScope::new());
+        self.scope_marks.push(self.bindings.len());
         self.default_namespace_stack
             .push(self.default_namespace.clone());
     }
 
     /// Pop the current namespace scope. Call this when leaving an element.
+    #[inline]
     pub fn pop_scope(&mut self) {
-        if self.scopes.len() > 1 {
-            self.scopes.pop();
+        if let Some(mark) = self.scope_marks.pop() {
+            self.bindings.truncate(mark);
             self.default_namespace = self.default_namespace_stack.pop().unwrap_or(None);
+        }
+    }
+
+    /// Pop the current namespace scope and return `true` if any removed binding
+    /// matched `cached_prefix` (so a caller's single-entry MRU cache can avoid
+    /// invalidation when an inner scope only bound unrelated prefixes).
+    #[inline]
+    pub(crate) fn pop_scope_invalidates(&mut self, cached_prefix: &str) -> bool {
+        if let Some(mark) = self.scope_marks.pop() {
+            let invalidated = !cached_prefix.is_empty()
+                && self.bindings[mark..]
+                    .iter()
+                    .any(|(p, _)| p.as_bytes() == cached_prefix.as_bytes());
+            self.bindings.truncate(mark);
+            self.default_namespace = self.default_namespace_stack.pop().unwrap_or(None);
+            invalidated
+        } else {
+            false
         }
     }
 
@@ -81,7 +89,7 @@ impl<'a> NamespaceResolver<'a> {
     /// balance in tests.
     #[cfg(test)]
     pub(crate) fn scope_depth(&self) -> usize {
-        self.scopes.len()
+        self.scope_marks.len() + 1
     }
 
     /// Declare a namespace binding in the current scope.
@@ -113,6 +121,12 @@ impl<'a> NamespaceResolver<'a> {
         if &*uri == XMLNS_NAMESPACE {
             return;
         }
+        self.declare_validated(prefix, uri);
+    }
+
+    /// Declare an already-validated namespace binding in the current scope.
+    #[inline]
+    pub(crate) fn declare_validated(&mut self, prefix: Cow<'a, str>, uri: Cow<'a, str>) {
         if prefix.is_empty() {
             self.default_namespace = if uri.is_empty() {
                 None
@@ -120,27 +134,32 @@ impl<'a> NamespaceResolver<'a> {
                 Some(uri.clone())
             };
         }
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.bindings.push((prefix, uri));
-        }
+        self.bindings.push((prefix, uri));
     }
 
     /// Resolve a prefixed name to a namespace URI.
     ///
     /// Searches from the innermost scope outward.
     /// Returns the Cow so callers can clone cheaply if it's borrowed.
+    #[inline]
     pub fn resolve(&self, prefix: &str) -> Option<&Cow<'a, str>> {
-        for scope in self.scopes.iter().rev() {
-            for (p, uri) in scope.bindings.iter().rev() {
-                if **p == *prefix {
-                    return Some(uri);
-                }
+        let pb = prefix.as_bytes();
+        for (p, uri) in self.bindings.iter().rev() {
+            if p.as_bytes() == pb {
+                return Some(uri);
             }
+        }
+        if pb == b"xml" {
+            return Some(&XML_NS_COW);
+        }
+        if pb == b"xmlns" {
+            return Some(&XMLNS_NS_COW);
         }
         None
     }
 
     /// Resolve the default namespace (empty prefix).
+    #[inline]
     pub fn resolve_default(&self) -> Option<&Cow<'a, str>> {
         self.default_namespace.as_ref()
     }
@@ -149,19 +168,24 @@ impl<'a> NamespaceResolver<'a> {
     pub fn in_scope_namespaces(&self) -> Vec<(&str, &str)> {
         let mut result: Vec<(&str, &str)> = Vec::new();
         let mut seen_prefixes = std::collections::HashSet::new();
-        for scope in self.scopes.iter().rev() {
-            for (p, uri) in scope.bindings.iter().rev() {
-                if seen_prefixes.insert(&**p) {
-                    result.push((&**p, &**uri));
-                }
+        for (p, uri) in self.bindings.iter().rev() {
+            if seen_prefixes.insert(&**p) {
+                result.push((&**p, &**uri));
             }
+        }
+        if seen_prefixes.insert("xmlns") {
+            result.push(("xmlns", XMLNS_NAMESPACE));
+        }
+        if seen_prefixes.insert("xml") {
+            result.push(("xml", XML_NAMESPACE));
         }
         result
     }
 
     /// Return the depth of the namespace scope stack.
+    #[inline]
     pub fn depth(&self) -> usize {
-        self.scopes.len()
+        self.scope_marks.len() + 1
     }
 }
 

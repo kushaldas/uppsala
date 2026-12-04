@@ -347,3 +347,139 @@ fn xml_prefix_may_be_declared_with_its_own_uri() {
         Some("http://www.w3.org/XML/1998/namespace")
     );
 }
+
+#[test]
+fn non_namespace_aware_compact_preserves_raw_qnames_across_paths() {
+    use uppsala::pull::{document_from_pull, PullParser};
+    use uppsala::{Parser, XPathEvaluator};
+
+    // Exercise both the short generic compact path and a >256-byte document
+    // that enters the streaming AVX2 block parser (`parse_blk` +
+    // `scan_start_element_attrs_blk`).
+    let short_xml =
+        r#"<p:r p:a="v" p:b='w' p:c="x&amp;y"><q:child q:k="1">text</q:child><q:empty/></p:r>"#;
+    let padding = "<!-- padding to exceed streaming block threshold -->".repeat(6);
+    let long_xml = format!(
+        r#"<p:r p:a="v" p:b='w' p:c="x&amp;y">{padding}<q:child q:k="1">text</q:child><q:empty/></p:r>"#
+    );
+
+    for xml in [short_xml, long_xml.as_str()] {
+        let mut doc = Parser::with_namespace_aware(false).parse(xml).unwrap();
+        assert!(doc.is_compact());
+        let pull_doc =
+            document_from_pull(xml, PullParser::with_namespace_aware(xml, false)).unwrap();
+
+        let root = doc.document_element().unwrap();
+        let pull_root = pull_doc.document_element().unwrap();
+
+        // Direct compact accessors must preserve raw QNames as local names with no prefix.
+        assert_eq!(doc.element_qname_parts(root), Some((None, None, "p:r")));
+        assert_eq!(doc.get_attribute(root, "p:a"), Some("v"));
+        assert_eq!(doc.get_attribute(root, "a"), None);
+        assert_eq!(doc.get_attribute_exact(root, None, "p:a"), Some("v"));
+        assert_eq!(doc.get_attribute(root, "p:b"), Some("w"));
+        assert_eq!(doc.get_attribute(root, "p:c"), Some("x&y"));
+
+        let mut compact_attrs = Vec::new();
+        doc.for_each_attribute(root, |ns, loc, val| {
+            compact_attrs.push((ns, loc, val));
+        });
+        assert_eq!(
+            compact_attrs,
+            vec![(None, "p:a", "v"), (None, "p:b", "w"), (None, "p:c", "x&y"),]
+        );
+
+        // Materialization (`element()`) must agree with the pull/mutable parser.
+        let elem = doc.element(root).unwrap();
+        let pull_elem = pull_doc.element(pull_root).unwrap();
+        assert_eq!(elem.name, pull_elem.name);
+        assert_eq!(elem.attributes, pull_elem.attributes);
+
+        // Descendant elements (both attributed leaf and self-closing) must agree too.
+        let children: Vec<_> = doc
+            .children(root)
+            .into_iter()
+            .filter(|&id| doc.element(id).is_some())
+            .collect();
+        assert_eq!(children.len(), 2);
+        assert_eq!(
+            doc.element_qname_parts(children[0]),
+            Some((None, None, "q:child"))
+        );
+        assert_eq!(doc.get_attribute(children[0], "q:k"), Some("1"));
+        assert_eq!(doc.get_attribute(children[0], "k"), None);
+        assert_eq!(
+            doc.element_qname_parts(children[1]),
+            Some((None, None, "q:empty"))
+        );
+
+        // XPath name tests must agree with pull/mutable DOM before and after `prepare_xpath()`.
+        let eval = XPathEvaluator::new();
+        for prepare in [false, true] {
+            if prepare {
+                doc.prepare_xpath();
+            }
+            assert_eq!(
+                eval.evaluate(&doc, root, "local-name(/*)")
+                    .unwrap()
+                    .to_string_value(&doc),
+                "p:r"
+            );
+            let matched = eval
+                .select_nodes(&doc, root, "//*[local-name() = 'q:child']")
+                .unwrap();
+            assert_eq!(matched, vec![children[0]]);
+            if prepare {
+                assert_eq!(
+                    eval.evaluate(&doc, root, "string(/*/@*[local-name() = 'p:a'])")
+                        .unwrap()
+                        .to_string_value(&doc),
+                    "v"
+                );
+            }
+        }
+
+        // Promotion to mutable storage must preserve the same representation.
+        let mut promoted = doc.clone();
+        promoted.element_mut(root).unwrap().set_attribute(
+            uppsala::QName::local("extra"),
+            std::borrow::Cow::Borrowed("1"),
+        );
+        assert!(!promoted.is_compact());
+        assert_eq!(
+            promoted.element_qname_parts(root),
+            Some((None, None, "p:r"))
+        );
+        assert_eq!(promoted.get_attribute(root, "p:a"), Some("v"));
+        assert_eq!(promoted.get_attribute(root, "a"), None);
+        assert_eq!(promoted.element(root).unwrap().name, pull_elem.name);
+
+        // Serialization must match pull/mutable DOM byte-for-byte.
+        assert_eq!(doc.to_xml(), pull_doc.to_xml());
+    }
+
+    // Default namespace + child under namespace_aware(false): serialization must
+    // match pull/mutable DOM byte-for-byte as well.
+    let default_ns_xml = r#"<r xmlns="urn:default"><p:c/></r>"#;
+    let doc = Parser::with_namespace_aware(false)
+        .parse(default_ns_xml)
+        .unwrap();
+    let pull_doc = document_from_pull(
+        default_ns_xml,
+        PullParser::with_namespace_aware(default_ns_xml, false),
+    )
+    .unwrap();
+    assert_eq!(doc.to_xml(), pull_doc.to_xml());
+
+    // Duplicate raw attribute names must still be rejected, while distinct prefixes
+    // pointing to the same URI are allowed when namespace awareness is disabled.
+    assert!(Parser::with_namespace_aware(false)
+        .parse(r#"<p:r p:a="1" p:a="2"/>"#)
+        .is_err());
+    let distinct_raw = Parser::with_namespace_aware(false)
+        .parse(r#"<p:r xmlns:a="urn:x" xmlns:b="urn:x" a:k="1" b:k="2"/>"#)
+        .unwrap();
+    let root = distinct_raw.document_element().unwrap();
+    assert_eq!(distinct_raw.get_attribute(root, "a:k"), Some("1"));
+    assert_eq!(distinct_raw.get_attribute(root, "b:k"), Some("2"));
+}

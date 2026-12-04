@@ -101,6 +101,8 @@
 
 use std::borrow::Cow;
 
+/// Compact flat-arena DOM storage for parsed documents.
+mod compact;
 /// Arena-based DOM representation of XML documents.
 pub mod dom;
 /// Error types: [`XmlError`], [`XmlResult`], and per-domain error structs.
@@ -134,8 +136,8 @@ pub mod xsd_regex;
 pub mod xslt;
 
 pub use dom::{
-    Attribute, ChildrenIter, Document, Element, NodeId, NodeKind, ProcessingInstruction, QName,
-    XmlDeclaration, XmlWriteOptions,
+    Attribute, ChildrenIter, Document, Element, NodeId, NodeKind, NodeKindTag,
+    ProcessingInstruction, QName, XmlDeclaration, XmlWriteOptions, COMPACT_NS_NONE,
 };
 pub use error::{
     NamespaceError, ParseError, ValidationError, WellFormednessError, XPathError, XmlError,
