@@ -170,6 +170,10 @@ pub(crate) fn find_byte(data: &[u8], byte: u8) -> Option<usize> {
 pub(crate) fn scan_escape_run(data: &[u8], is_attr: bool) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
+        if data.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was just checked.
+            return unsafe { scan_escape_avx2(data, is_attr) };
+        }
         // SAFETY: SSE2 is guaranteed on all x86_64 processors.
         unsafe { scan_escape_sse2(data, is_attr) }
     }
@@ -312,7 +316,16 @@ pub(crate) fn scan_name_continuation_and_colon_flagged(data: &[u8]) -> (usize, u
             // SAFETY: SSSE3 is implied by AVX2.
             unsafe { scan_name_and_colon_ssse3_flagged(data) }
         }
-        #[cfg(not(target_feature = "avx2"))]
+        #[cfg(all(not(target_feature = "avx2"), target_feature = "ssse3"))]
+        {
+            if data.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime.
+                return unsafe { scan_name_and_colon_avx2_flagged(data) };
+            }
+            // SAFETY: SSSE3 enabled at compile time.
+            unsafe { scan_name_and_colon_ssse3_flagged(data) }
+        }
+        #[cfg(all(not(target_feature = "avx2"), not(target_feature = "ssse3")))]
         {
             if data.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
                 return unsafe { scan_name_and_colon_avx2_flagged(data) };
@@ -877,7 +890,10 @@ unsafe fn scan_name_like_continuation_sse2<const ALLOW_COLON: bool>(data: &[u8])
     pos + scan_name_like_continuation_scalar::<ALLOW_COLON>(&data[pos..])
 }
 
-#[cfg(all(target_arch = "x86_64", any(not(target_feature = "ssse3"), test)))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(all(not(target_feature = "avx2"), not(target_feature = "ssse3")), test)
+))]
 #[target_feature(enable = "sse2")]
 unsafe fn scan_name_and_colon_sse2(data: &[u8]) -> (usize, usize) {
     use std::arch::x86_64::*;
@@ -1278,6 +1294,69 @@ fn scan_escape_scalar(data: &[u8], is_attr: bool) -> usize {
         pos += 1;
     }
     pos
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_escape_avx2(data: &[u8], is_attr: bool) -> usize {
+    use std::arch::x86_64::*;
+
+    let mut pos = 0;
+    let v_20 = _mm256_set1_epi8(0x20);
+    let v_amp = _mm256_set1_epi8(b'&' as i8);
+    let v_lt = _mm256_set1_epi8(b'<' as i8);
+    let v_gt = _mm256_set1_epi8(b'>' as i8);
+
+    if is_attr {
+        let v_quot = _mm256_set1_epi8(b'"' as i8);
+        while pos + 32 <= data.len() {
+            let chunk = _mm256_loadu_si256(data.as_ptr().add(pos) as *const __m256i);
+            // Signed `0x20 > chunk` catches BOTH C0 controls (0x00..=0x1F,
+            // including \t, \n, \r) AND non-ASCII bytes (0x80..=0xFF).
+            let lt_20 = _mm256_cmpgt_epi8(v_20, chunk);
+            let delims = _mm256_or_si256(
+                _mm256_or_si256(
+                    _mm256_cmpeq_epi8(chunk, v_amp),
+                    _mm256_cmpeq_epi8(chunk, v_lt),
+                ),
+                _mm256_or_si256(
+                    _mm256_cmpeq_epi8(chunk, v_gt),
+                    _mm256_cmpeq_epi8(chunk, v_quot),
+                ),
+            );
+            let mask = _mm256_movemask_epi8(_mm256_or_si256(lt_20, delims)) as u32;
+            if mask != 0 {
+                return pos + mask.trailing_zeros() as usize;
+            }
+            pos += 32;
+        }
+    } else {
+        let v_tab = _mm256_set1_epi8(0x09);
+        let v_lf = _mm256_set1_epi8(0x0A);
+        while pos + 32 <= data.len() {
+            let chunk = _mm256_loadu_si256(data.as_ptr().add(pos) as *const __m256i);
+            let lt_20 = _mm256_cmpgt_epi8(v_20, chunk);
+            let allowed = _mm256_or_si256(
+                _mm256_cmpeq_epi8(chunk, v_tab),
+                _mm256_cmpeq_epi8(chunk, v_lf),
+            );
+            let bad = _mm256_andnot_si256(allowed, lt_20);
+            let delims = _mm256_or_si256(
+                _mm256_or_si256(
+                    _mm256_cmpeq_epi8(chunk, v_amp),
+                    _mm256_cmpeq_epi8(chunk, v_lt),
+                ),
+                _mm256_cmpeq_epi8(chunk, v_gt),
+            );
+            let mask = _mm256_movemask_epi8(_mm256_or_si256(bad, delims)) as u32;
+            if mask != 0 {
+                return pos + mask.trailing_zeros() as usize;
+            }
+            pos += 32;
+        }
+    }
+
+    pos + scan_escape_sse2(&data[pos..], is_attr)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2297,6 +2376,43 @@ mod tests {
                 scan_name_and_colon_scalar(sample),
                 "sample={:?}",
                 std::str::from_utf8(sample)
+            );
+            let (slen, scolon) = scan_name_and_colon_scalar(sample);
+            let expected_c = if scolon == usize::MAX {
+                !NAME_STOP_NON_ASCII
+            } else {
+                scolon
+            };
+            let expected_flag = if slen < sample.len() && sample[slen] >= 0x80 {
+                NAME_STOP_NON_ASCII
+            } else {
+                0
+            };
+            assert_eq!(
+                scan_name_continuation_and_colon_flagged(sample),
+                (slen, expected_c | expected_flag),
+                "flagged sample={:?}",
+                std::str::from_utf8(sample)
+            );
+        }
+        // Also test non-ASCII stoppers across <16, 16..32, and >=32 lengths.
+        for prefix_len in [0, 5, 15, 16, 24, 31, 32, 48] {
+            let mut buf = vec![b'a'; prefix_len];
+            if prefix_len >= 4 {
+                buf[2] = b':';
+            }
+            buf.push(0xC3);
+            buf.push(0xA9);
+            let (slen, scolon) = scan_name_and_colon_scalar(&buf);
+            let expected_c = if scolon == usize::MAX {
+                !NAME_STOP_NON_ASCII
+            } else {
+                scolon
+            };
+            assert_eq!(
+                scan_name_continuation_and_colon_flagged(&buf),
+                (slen, expected_c | NAME_STOP_NON_ASCII),
+                "non-ASCII stopper prefix_len={prefix_len}"
             );
         }
     }

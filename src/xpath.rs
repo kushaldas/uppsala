@@ -2145,6 +2145,110 @@ fn apply_descendant_test(
     let doc = ctx.doc;
     // Resolve the prefix once here; `matches` below is then hash-free.
     let test = ResolvedTest::resolve(test, ctx.namespaces);
+
+    // Compact-arena fast path: scan the contiguous pre-order slice directly
+    // with pre-resolved 12-bit `ns_id` comparison and a single bulk budget charge.
+    if !attributes {
+        if let crate::dom::DocStorage::Compact(t) = &doc.storage {
+            if let Some(end) = t.subtree_end(context.0) {
+                let start = if include_self {
+                    context.0
+                } else {
+                    context.0 + 1
+                };
+                let count = end.saturating_sub(start);
+                ctx.budget.charge(count)?;
+                if count == 0 {
+                    return Ok(Vec::new());
+                }
+                let slice = &t.nodes[start..end];
+                let mut result = Vec::new();
+                match test {
+                    ResolvedTest::QName { ns, local } => {
+                        if let Some(target_ns) = t.find_namespace_id(ns) {
+                            let lb = local.as_bytes();
+                            for (off, &n) in slice.iter().enumerate() {
+                                if n.kind == crate::compact::KIND_ELEMENT && n.ns_id == target_ns {
+                                    let el = t.elem_local_name(n, doc.input).as_bytes();
+                                    if el.len() == lb.len() && el == lb {
+                                        result.push(NodeId(start + off));
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(result);
+                    }
+                    ResolvedTest::Name(local) => {
+                        let lb = local.as_bytes();
+                        for (off, &n) in slice.iter().enumerate() {
+                            if n.kind == crate::compact::KIND_ELEMENT
+                                && n.ns_id == crate::compact::NS_NONE
+                            {
+                                let el = t.elem_local_name(n, doc.input).as_bytes();
+                                if el.len() == lb.len() && el == lb {
+                                    result.push(NodeId(start + off));
+                                }
+                            }
+                        }
+                        return Ok(result);
+                    }
+                    ResolvedTest::Wildcard => {
+                        for (off, &n) in slice.iter().enumerate() {
+                            if n.kind == crate::compact::KIND_ELEMENT {
+                                result.push(NodeId(start + off));
+                            }
+                        }
+                        return Ok(result);
+                    }
+                    ResolvedTest::NsWildcard(ns) => {
+                        if let Some(target_ns) = t.find_namespace_id(ns) {
+                            for (off, &n) in slice.iter().enumerate() {
+                                if n.kind == crate::compact::KIND_ELEMENT && n.ns_id == target_ns {
+                                    result.push(NodeId(start + off));
+                                }
+                            }
+                        }
+                        return Ok(result);
+                    }
+                    ResolvedTest::AnyNode => {
+                        result.reserve(count);
+                        for off in 0..count {
+                            result.push(NodeId(start + off));
+                        }
+                        return Ok(result);
+                    }
+                    ResolvedTest::Text => {
+                        for (off, &n) in slice.iter().enumerate() {
+                            if n.kind == crate::compact::KIND_TEXT
+                                || n.kind == crate::compact::KIND_CDATA
+                            {
+                                result.push(NodeId(start + off));
+                            }
+                        }
+                        return Ok(result);
+                    }
+                    ResolvedTest::Comment => {
+                        for (off, &n) in slice.iter().enumerate() {
+                            if n.kind == crate::compact::KIND_COMMENT {
+                                result.push(NodeId(start + off));
+                            }
+                        }
+                        return Ok(result);
+                    }
+                    ResolvedTest::Pi => {
+                        for (off, &n) in slice.iter().enumerate() {
+                            if n.kind == crate::compact::KIND_PI {
+                                result.push(NodeId(start + off));
+                            }
+                        }
+                        return Ok(result);
+                    }
+                    ResolvedTest::Never => return Ok(result),
+                }
+            }
+        }
+    }
+
     let mut result = Vec::new();
     if attributes {
         walk_descendants(doc, context, include_self, |n| {

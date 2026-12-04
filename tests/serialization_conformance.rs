@@ -1431,3 +1431,100 @@ fn ns_default_declaration_of_xml_namespace_is_never_emitted() {
     assert_eq!(out, "<r/>", "forbidden default declaration must be dropped");
     parse(&out).expect("output must re-parse");
 }
+
+#[test]
+fn compact_writer_validates_element_and_attribute_qnames() {
+    use uppsala::pull::{document_from_pull, PullParser};
+    use uppsala::XmlWriteOptions;
+
+    // Regression: the compact serializer fast paths must validate both element
+    // and attribute QNames, delegating elements with invalid QNames (like `p:1`,
+    // `:a`, `a:`, `p:a:b`) to `write_node_to` so names are sanitized and
+    // collisions like `<r :a="1" :b="2"/>` are deduplicated into re-parseable XML.
+    let cases = [
+        r#"<p:1 xmlns:p="urn:x"/>"#,
+        r#"<r xmlns:p="urn:x"><p:1>text</p:1></r>"#,
+        r#"<r :a="1" :b="2"/>"#,
+        r#"<r :a="1" :b="2"><child/></r>"#,
+        r#"<r xmlns:p="urn:x" p:1="1" p:2="2"/>"#,
+        r#"<r><:a/><a:/></r>"#,
+        r#"<r xmlns:p="urn:x"><p:a:b/></r>"#,
+        r#"<outer xmlns:p="urn:x"><r :a="1" :b="2" p:1="3"><p:1>é</p:1></r><ok/></outer>"#,
+    ];
+
+    for xml in cases {
+        let doc = parse(xml).unwrap_or_else(|e| panic!("failed to parse {xml}: {e}"));
+        assert!(doc.is_compact(), "expected compact storage for {xml}");
+        let pull_doc = document_from_pull(xml, PullParser::new(xml)).unwrap();
+
+        // 1. Default compact `to_xml()` (exercises `write_compact_subtree_bytes_fast`).
+        let out_compact = doc.to_xml();
+        let out_pull = pull_doc.to_xml();
+        assert_eq!(out_compact, out_pull, "to_xml mismatch for {xml}");
+        let reparsed = parse(&out_compact)
+            .unwrap_or_else(|e| panic!("reparse failed for {xml} -> {out_compact}: {e}"));
+        assert_eq!(
+            reparsed.to_xml(),
+            out_compact,
+            "not a one-pass fixpoint for {xml} -> {out_compact}"
+        );
+
+        // 2. `write_to()` (`fmt::Write` -> `write_compact_node_to`).
+        let mut buf = Vec::new();
+        doc.write_to(&mut buf).unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            out_pull,
+            "write_to mismatch for {xml}"
+        );
+
+        // 3. Pretty-printed (`write_compact_node_to_bytes`) and expanded empty elements.
+        for opts in [
+            XmlWriteOptions::pretty("  "),
+            XmlWriteOptions::compact().with_expand_empty_elements(true),
+        ] {
+            let c_opt = doc.to_xml_with_options(&opts);
+            let p_opt = pull_doc.to_xml_with_options(&opts);
+            assert_eq!(c_opt, p_opt, "options mismatch for {xml}");
+            parse(&c_opt).unwrap_or_else(|e| panic!("reparse failed for {xml} -> {c_opt}: {e}"));
+
+            // `write_node_to_with_options` on root element.
+            let root = doc.document_element().unwrap();
+            let pull_root = pull_doc.document_element().unwrap();
+            let mut s_c = String::new();
+            let mut s_p = String::new();
+            doc.write_node_to_with_options(root, &mut s_c, &opts)
+                .unwrap();
+            pull_doc
+                .write_node_to_with_options(pull_root, &mut s_p, &opts)
+                .unwrap();
+            assert_eq!(s_c, s_p, "write_node_to_with_options mismatch for {xml}");
+        }
+
+        // 4. `write_node_standalone_bytes` (both UTF-8 and ASCII charrefs, on root and first child).
+        let root = doc.document_element().unwrap();
+        let pull_root = pull_doc.document_element().unwrap();
+        for (c_id, p_id) in std::iter::once((root, pull_root)).chain(
+            doc.children(root)
+                .into_iter()
+                .zip(pull_doc.children(pull_root)),
+        ) {
+            for ascii in [false, true] {
+                let mut bc = Vec::new();
+                let mut bp = Vec::new();
+                doc.write_node_standalone_bytes(c_id, &XmlWriteOptions::compact(), ascii, &mut bc);
+                pull_doc.write_node_standalone_bytes(
+                    p_id,
+                    &XmlWriteOptions::compact(),
+                    ascii,
+                    &mut bp,
+                );
+                assert_eq!(
+                    String::from_utf8(bc).unwrap(),
+                    String::from_utf8(bp).unwrap(),
+                    "write_node_standalone_bytes (ascii={ascii}) mismatch for {xml}"
+                );
+            }
+        }
+    }
+}

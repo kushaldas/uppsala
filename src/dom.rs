@@ -6,8 +6,9 @@
 //! mutation straightforward.
 
 use crate::compact::{
-    CompactNode, CompactTree, COLON_NONE, FLAG_PI_HAS_DATA, IDX_NONE, KIND_ATTRIBUTE, KIND_CDATA,
-    KIND_COMMENT, KIND_DOCUMENT, KIND_ELEMENT, KIND_PI, KIND_TEXT, NS_NONE,
+    CompactNode, CompactTree, COLON_NONE, FLAG_HAS_CONTENT_CHILD, FLAG_HAS_NS_DECLS, IDX_NONE,
+    KIND_ATTRIBUTE, KIND_CDATA, KIND_COMMENT, KIND_DOCUMENT, KIND_ELEMENT, KIND_PI, KIND_TEXT,
+    NS_NONE,
 };
 use crate::fasthash::{FastHashMap, FastHashSet};
 use std::borrow::Cow;
@@ -241,6 +242,28 @@ impl<'a> ProcessingInstruction<'a> {
             data: self.data.map(|s| Cow::Owned(s.into_owned())),
         }
     }
+}
+
+/// Sentinel interned namespace ID meaning "no namespace" in compact documents.
+pub const COMPACT_NS_NONE: u16 = NS_NONE;
+
+/// Lightweight discriminant of a node's kind without materializing [`NodeKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKindTag {
+    /// Document root.
+    Document,
+    /// Element node.
+    Element,
+    /// Text node.
+    Text,
+    /// CDATA section node.
+    CData,
+    /// Comment node.
+    Comment,
+    /// Processing instruction node.
+    ProcessingInstruction,
+    /// Virtual XPath attribute node.
+    Attribute,
 }
 
 /// The different kinds of nodes in the DOM tree.
@@ -1222,7 +1245,7 @@ impl<'a> Document<'a> {
                     Some((local, ns))
                 } else if n.kind == KIND_ATTRIBUTE {
                     let a = t.attrs[n.aux1 as usize];
-                    let local = a.local_name(self.input);
+                    let local = a.local_name_in(self.input, &t.owned_strings);
                     let ns_id = a.ns_id();
                     let ns = if ns_id == NS_NONE {
                         None
@@ -1260,14 +1283,10 @@ impl<'a> Document<'a> {
                     KIND_ATTRIBUTE => t.attrs[n.aux1 as usize]
                         .value_str(self.input, &t.owned_strings)
                         .to_string(),
-                    KIND_PI => {
-                        if (n.flags & FLAG_PI_HAS_DATA) != 0 {
-                            let (ds, dl) = t.pi_data[n.aux1 as usize];
-                            self.input[ds as usize..ds as usize + dl as usize].to_string()
-                        } else {
-                            String::new()
-                        }
-                    }
+                    KIND_PI => t
+                        .pi_data_str(n, self.input)
+                        .map(str::to_string)
+                        .unwrap_or_default(),
                     _ => String::new(),
                 }
             }
@@ -1283,6 +1302,1228 @@ impl<'a> Document<'a> {
                 None => String::new(),
             },
         }
+    }
+
+    /// Returns `true` if this document is backed by compact flat-arena storage.
+    #[inline(always)]
+    pub fn is_compact(&self) -> bool {
+        matches!(self.storage, DocStorage::Compact(_))
+    }
+
+    /// Returns `false` when the document is an intact namespace-aware compact
+    /// tree (where XML Namespaces parsing guarantees no bare element exists
+    /// under a non-empty default namespace).
+    #[inline(always)]
+    pub fn can_have_bare_name_under_default_ns(&self) -> bool {
+        match &self.storage {
+            DocStorage::Compact(t) => !t.namespace_aware || !t.compact_serializable,
+            DocStorage::Mutable(_) => true,
+        }
+    }
+
+    /// Zero-materialization kind discriminant of `id`.
+    #[inline(always)]
+    pub fn node_kind_tag_of(&self, id: NodeId) -> Option<NodeKindTag> {
+        match self.node_kind_tag(id)? {
+            KIND_DOCUMENT => Some(NodeKindTag::Document),
+            KIND_ELEMENT => Some(NodeKindTag::Element),
+            KIND_TEXT => Some(NodeKindTag::Text),
+            KIND_CDATA => Some(NodeKindTag::CData),
+            KIND_COMMENT => Some(NodeKindTag::Comment),
+            KIND_PI => Some(NodeKindTag::ProcessingInstruction),
+            KIND_ATTRIBUTE => Some(NodeKindTag::Attribute),
+            _ => None,
+        }
+    }
+
+    /// Zero-materialization `(namespace_uri, prefix, local_name)` of an element node.
+    #[inline(always)]
+    pub fn element_qname_parts(&self, id: NodeId) -> Option<(Option<&str>, Option<&str>, &str)> {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let n = *t.nodes.get(id.0)?;
+                if n.kind != KIND_ELEMENT {
+                    return None;
+                }
+                let ns = if n.ns_id == NS_NONE {
+                    None
+                } else {
+                    t.namespaces.get(n.ns_id as usize).map(|c| c.as_ref())
+                };
+                let pfx = t.elem_prefix(n, self.input);
+                let local = t.elem_local_name(n, self.input);
+                Some((ns, pfx, local))
+            }
+            DocStorage::Mutable(nodes) => match &nodes.get(id.0)?.kind {
+                NodeKind::Element(e) => Some((
+                    e.name.namespace_uri.as_deref(),
+                    e.name.prefix.as_deref(),
+                    e.name.local_name.as_ref(),
+                )),
+                _ => None,
+            },
+        }
+    }
+
+    /// Zero-materialization `(interned_ns_id, namespace_uri, local_name)` of an element.
+    /// `interned_ns_id` is `u16::MAX` for mutable documents or `NS_NONE` (`0x0FFF`) for no namespace.
+    #[inline(always)]
+    pub fn element_ns_id_and_local(&self, id: NodeId) -> Option<(u16, Option<&str>, &str)> {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let n = *t.nodes.get(id.0)?;
+                if n.kind != KIND_ELEMENT {
+                    return None;
+                }
+                let ns = if n.ns_id == NS_NONE {
+                    None
+                } else {
+                    t.namespaces.get(n.ns_id as usize).map(|c| c.as_ref())
+                };
+                Some((n.ns_id, ns, t.elem_local_name(n, self.input)))
+            }
+            DocStorage::Mutable(nodes) => match &nodes.get(id.0)?.kind {
+                NodeKind::Element(e) => Some((
+                    u16::MAX,
+                    e.name.namespace_uri.as_deref(),
+                    e.name.local_name.as_ref(),
+                )),
+                _ => None,
+            },
+        }
+    }
+
+    /// Look up the compact interned namespace id for `uri`, if this document
+    /// is compact and contains `uri`.
+    #[inline(always)]
+    pub fn resolve_namespace_id(&self, uri: &str) -> Option<u16> {
+        match &self.storage {
+            DocStorage::Compact(t) => t.find_namespace_id(uri),
+            DocStorage::Mutable(_) => None,
+        }
+    }
+
+    /// Return the contiguous pre-order index range `(start, end)` for `id`'s
+    /// subtree when backed by a pre-order contiguous compact tree.
+    #[inline(always)]
+    pub fn compact_subtree_range(&self, id: NodeId) -> Option<(usize, usize)> {
+        match &self.storage {
+            DocStorage::Compact(t) => t.subtree_end(id.0).map(|end| (id.0, end)),
+            DocStorage::Mutable(_) => None,
+        }
+    }
+
+    /// Advance a flat compact-tree scan over `*pos..end` to the next matching
+    /// node, updating `*pos` past the returned match.
+    #[inline]
+    pub fn compact_scan_next(
+        &self,
+        pos: &mut usize,
+        end: usize,
+        mode: u8,
+        target_ns_id: u16,
+        local: &str,
+    ) -> Option<NodeId> {
+        let DocStorage::Compact(t) = &self.storage else {
+            return None;
+        };
+        let end = end.min(t.tree_node_len as usize);
+        let mut i = *pos;
+        let nodes = &t.nodes;
+        match mode {
+            0 => {
+                while i < end {
+                    let n = nodes[i];
+                    i += 1;
+                    if matches!(n.kind, KIND_ELEMENT | KIND_COMMENT | KIND_PI) {
+                        *pos = i;
+                        return Some(NodeId(i - 1));
+                    }
+                }
+            }
+            1 => {
+                while i < end {
+                    let n = nodes[i];
+                    i += 1;
+                    if n.kind == KIND_ELEMENT {
+                        *pos = i;
+                        return Some(NodeId(i - 1));
+                    }
+                }
+            }
+            _ => {
+                let lb = local.as_bytes();
+                while i < end {
+                    let n = nodes[i];
+                    i += 1;
+                    if n.kind == KIND_ELEMENT && n.ns_id == target_ns_id {
+                        let el = t.elem_local_name(n, self.input).as_bytes();
+                        if el.len() == lb.len() && el == lb {
+                            *pos = i;
+                            return Some(NodeId(i - 1));
+                        }
+                    }
+                }
+            }
+        }
+        *pos = end;
+        None
+    }
+
+    /// Fill up to `limit` matching node IDs from a compact-tree scan over
+    /// `*pos..end`, updating `*pos`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn compact_scan_batch(
+        &self,
+        pos: &mut usize,
+        end: usize,
+        mode: u8,
+        target_ns_id: u16,
+        local: &str,
+        limit: usize,
+        out: &mut Vec<NodeId>,
+    ) {
+        let DocStorage::Compact(t) = &self.storage else {
+            return;
+        };
+        let end = end.min(t.tree_node_len as usize);
+        let mut i = *pos;
+        let nodes = &t.nodes;
+        match mode {
+            0 => {
+                while i < end {
+                    let n = nodes[i];
+                    i += 1;
+                    if matches!(n.kind, KIND_ELEMENT | KIND_COMMENT | KIND_PI) {
+                        out.push(NodeId(i - 1));
+                        if out.len() >= limit {
+                            *pos = i;
+                            return;
+                        }
+                    }
+                }
+            }
+            1 => {
+                while i < end {
+                    let n = nodes[i];
+                    i += 1;
+                    if n.kind == KIND_ELEMENT {
+                        out.push(NodeId(i - 1));
+                        if out.len() >= limit {
+                            *pos = i;
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => {
+                let lb = local.as_bytes();
+                while i < end {
+                    let n = nodes[i];
+                    i += 1;
+                    if n.kind == KIND_ELEMENT && n.ns_id == target_ns_id {
+                        let el = t.elem_local_name(n, self.input).as_bytes();
+                        if el.len() == lb.len() && el == lb {
+                            out.push(NodeId(i - 1));
+                            if out.len() >= limit {
+                                *pos = i;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        *pos = end;
+    }
+
+    /// Zero-materialization exact `(namespace_uri, local_name)` attribute lookup.
+    /// `namespace_uri = None` matches only attributes with no namespace.
+    #[inline]
+    pub fn get_attribute_exact(
+        &self,
+        id: NodeId,
+        namespace_uri: Option<&str>,
+        local_name: &str,
+    ) -> Option<&str> {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let n = *t.nodes.get(id.0)?;
+                if n.kind != KIND_ELEMENT {
+                    return None;
+                }
+                let target_ns = match namespace_uri {
+                    None => NS_NONE,
+                    Some(uri) => t.find_namespace_id(uri)?,
+                };
+                for &a in t.elem_attrs(n) {
+                    if a.ns_id() == target_ns
+                        && a.local_name_in(self.input, &t.owned_strings) == local_name
+                    {
+                        return Some(a.value_str(self.input, &t.owned_strings));
+                    }
+                }
+                None
+            }
+            DocStorage::Mutable(nodes) => match &nodes.get(id.0)?.kind {
+                NodeKind::Element(e) => e
+                    .attributes
+                    .iter()
+                    .find(|a| {
+                        a.name.local_name.as_ref() == local_name
+                            && a.name.namespace_uri.as_deref() == namespace_uri
+                    })
+                    .map(|a| a.value.as_ref()),
+                _ => None,
+            },
+        }
+    }
+
+    /// Zero-materialization attribute value of a virtual XPath `Attribute` node.
+    #[inline(always)]
+    pub fn attribute_value(&self, id: NodeId) -> Option<&str> {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let n = *t.nodes.get(id.0)?;
+                if n.kind == KIND_ATTRIBUTE {
+                    Some(t.attrs[n.aux1 as usize].value_str(self.input, &t.owned_strings))
+                } else {
+                    None
+                }
+            }
+            DocStorage::Mutable(nodes) => match &nodes.get(id.0)?.kind {
+                NodeKind::Attribute(_, v) => Some(v.as_ref()),
+                _ => None,
+            },
+        }
+    }
+
+    /// Zero-materialization text of a Comment node.
+    #[inline(always)]
+    pub fn comment_text(&self, id: NodeId) -> Option<&str> {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let n = *t.nodes.get(id.0)?;
+                if n.kind == KIND_COMMENT {
+                    Some(t.text_str(n, self.input))
+                } else {
+                    None
+                }
+            }
+            DocStorage::Mutable(nodes) => match &nodes.get(id.0)?.kind {
+                NodeKind::Comment(s) => Some(s.as_ref()),
+                _ => None,
+            },
+        }
+    }
+
+    /// Zero-materialization `(target, data)` of a ProcessingInstruction node.
+    #[inline(always)]
+    pub fn pi_parts(&self, id: NodeId) -> Option<(&str, Option<&str>)> {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let n = *t.nodes.get(id.0)?;
+                if n.kind == KIND_PI {
+                    Some((t.pi_target_str(n, self.input), t.pi_data_str(n, self.input)))
+                } else {
+                    None
+                }
+            }
+            DocStorage::Mutable(nodes) => match &nodes.get(id.0)?.kind {
+                NodeKind::ProcessingInstruction(pi) => {
+                    Some((pi.target.as_ref(), pi.data.as_deref()))
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Zero-materialization visitor over an element's attributes: `(ns_uri, local_name, value)`.
+    #[inline]
+    pub fn for_each_attribute<'d>(
+        &'d self,
+        id: NodeId,
+        mut f: impl FnMut(Option<&'d str>, &'d str, &'d str),
+    ) {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let Some(&n) = t.nodes.get(id.0) else { return };
+                if n.kind != KIND_ELEMENT {
+                    return;
+                }
+                for &a in t.elem_attrs(n) {
+                    let ns_id = a.ns_id();
+                    let ns = if ns_id == NS_NONE {
+                        None
+                    } else {
+                        t.namespaces.get(ns_id as usize).map(|c| c.as_ref())
+                    };
+                    let local = a.local_name_in(self.input, &t.owned_strings);
+                    let val = a.value_str(self.input, &t.owned_strings);
+                    f(ns, local, val);
+                }
+            }
+            DocStorage::Mutable(nodes) => {
+                if let Some(NodeKind::Element(e)) = nodes.get(id.0).map(|n| &n.kind) {
+                    for a in &e.attributes {
+                        f(
+                            a.name.namespace_uri.as_deref(),
+                            a.name.local_name.as_ref(),
+                            a.value.as_ref(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Zero-materialization visitor over an element's own namespace declarations: `(prefix, uri)`.
+    #[inline]
+    pub fn for_each_ns_decl<'d>(&'d self, id: NodeId, mut f: impl FnMut(&'d str, &'d str)) {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let Some(&n) = t.nodes.get(id.0) else { return };
+                if n.kind != KIND_ELEMENT || (n.flags & FLAG_HAS_NS_DECLS) == 0 {
+                    return;
+                }
+                for &d in t.elem_ns_decls(id.0 as u32, n) {
+                    let pfx = d.prefix_in(self.input, &t.owned_strings);
+                    let uri = if d.ns_id == NS_NONE {
+                        ""
+                    } else {
+                        t.namespaces[d.ns_id as usize].as_ref()
+                    };
+                    f(pfx, uri);
+                }
+            }
+            DocStorage::Mutable(nodes) => {
+                if let Some(NodeKind::Element(e)) = nodes.get(id.0).map(|n| &n.kind) {
+                    for (p, u) in &e.namespace_declarations {
+                        f(p.as_ref(), u.as_ref());
+                    }
+                }
+            }
+        }
+    }
+
+    /// O(1) check whether an element has any own namespace declarations.
+    #[inline(always)]
+    pub fn has_own_ns_decls(&self, id: NodeId) -> bool {
+        match &self.storage {
+            DocStorage::Compact(t) => t
+                .nodes
+                .get(id.0)
+                .is_some_and(|n| n.kind == KIND_ELEMENT && (n.flags & FLAG_HAS_NS_DECLS) != 0),
+            DocStorage::Mutable(nodes) => matches!(
+                nodes.get(id.0).map(|n| &n.kind),
+                Some(NodeKind::Element(e)) if !e.namespace_declarations.is_empty()
+            ),
+        }
+    }
+
+    /// Count content children (Element, Comment, PI) without materializing views.
+    #[inline]
+    pub fn content_child_count(&self, id: NodeId) -> usize {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let Some(p) = t.nodes.get(id.0) else {
+                    return 0;
+                };
+                if (p.flags & FLAG_HAS_CONTENT_CHILD) == 0 {
+                    return 0;
+                }
+                let mut n = 0usize;
+                let mut c = p.first_child;
+                while c != IDX_NONE {
+                    let node = t.nodes[c as usize];
+                    if matches!(node.kind, KIND_ELEMENT | KIND_COMMENT | KIND_PI) {
+                        n += 1;
+                    }
+                    c = node.next_sibling;
+                }
+                n
+            }
+            DocStorage::Mutable(nodes) => {
+                let mut n = 0usize;
+                let mut c = nodes.get(id.0).and_then(|p| p.first_child.to_option());
+                while let Some(cid) = c {
+                    let node = &nodes[cid.0];
+                    if matches!(
+                        node.kind,
+                        NodeKind::Element(_)
+                            | NodeKind::Comment(_)
+                            | NodeKind::ProcessingInstruction(_)
+                    ) {
+                        n += 1;
+                    }
+                    c = node.next_sibling.to_option();
+                }
+                n
+            }
+        }
+    }
+
+    /// First content child (Element, Comment, PI) of `id`, skipping Text/CData.
+    #[inline]
+    pub fn first_content_child(&self, id: NodeId) -> Option<NodeId> {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let p = t.nodes.get(id.0)?;
+                if (p.flags & FLAG_HAS_CONTENT_CHILD) == 0 {
+                    return None;
+                }
+                let mut c = p.first_child;
+                while c != IDX_NONE {
+                    let node = t.nodes[c as usize];
+                    if matches!(node.kind, KIND_ELEMENT | KIND_COMMENT | KIND_PI) {
+                        return Some(NodeId(c as usize));
+                    }
+                    c = node.next_sibling;
+                }
+                None
+            }
+            DocStorage::Mutable(nodes) => {
+                let mut c = nodes.get(id.0)?.first_child.to_option();
+                while let Some(cid) = c {
+                    let node = &nodes[cid.0];
+                    if matches!(
+                        node.kind,
+                        NodeKind::Element(_)
+                            | NodeKind::Comment(_)
+                            | NodeKind::ProcessingInstruction(_)
+                    ) {
+                        return Some(cid);
+                    }
+                    c = node.next_sibling.to_option();
+                }
+                None
+            }
+        }
+    }
+
+    /// Next content sibling (Element, Comment, PI) after `id`, skipping Text/CData.
+    #[inline]
+    pub fn next_content_sibling(&self, id: NodeId) -> Option<NodeId> {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let mut c = t.nodes.get(id.0)?.next_sibling;
+                while c != IDX_NONE {
+                    let node = t.nodes[c as usize];
+                    if matches!(node.kind, KIND_ELEMENT | KIND_COMMENT | KIND_PI) {
+                        return Some(NodeId(c as usize));
+                    }
+                    c = node.next_sibling;
+                }
+                None
+            }
+            DocStorage::Mutable(nodes) => {
+                let mut c = nodes.get(id.0)?.next_sibling.to_option();
+                while let Some(cid) = c {
+                    let node = &nodes[cid.0];
+                    if matches!(
+                        node.kind,
+                        NodeKind::Element(_)
+                            | NodeKind::Comment(_)
+                            | NodeKind::ProcessingInstruction(_)
+                    ) {
+                        return Some(cid);
+                    }
+                    c = node.next_sibling.to_option();
+                }
+                None
+            }
+        }
+    }
+
+    /// Previous content sibling (Element, Comment, PI) before `id`, skipping Text/CData.
+    #[inline]
+    pub fn prev_content_sibling(&self, id: NodeId) -> Option<NodeId> {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let mut c = t.nodes.get(id.0)?.prev_sibling;
+                while c != IDX_NONE {
+                    let node = t.nodes[c as usize];
+                    if matches!(node.kind, KIND_ELEMENT | KIND_COMMENT | KIND_PI) {
+                        return Some(NodeId(c as usize));
+                    }
+                    c = node.prev_sibling;
+                }
+                None
+            }
+            DocStorage::Mutable(nodes) => {
+                let mut c = nodes.get(id.0)?.prev_sibling.to_option();
+                while let Some(cid) = c {
+                    let node = &nodes[cid.0];
+                    if matches!(
+                        node.kind,
+                        NodeKind::Element(_)
+                            | NodeKind::Comment(_)
+                            | NodeKind::ProcessingInstruction(_)
+                    ) {
+                        return Some(cid);
+                    }
+                    c = node.prev_sibling.to_option();
+                }
+                None
+            }
+        }
+    }
+
+    /// Collect all content children (Element, Comment, PI) of `id` into `out`.
+    #[inline]
+    pub fn content_children_ids(&self, id: NodeId, out: &mut Vec<NodeId>) {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let Some(p) = t.nodes.get(id.0) else { return };
+                let mut c = p.first_child;
+                while c != IDX_NONE {
+                    let node = t.nodes[c as usize];
+                    if matches!(node.kind, KIND_ELEMENT | KIND_COMMENT | KIND_PI) {
+                        out.push(NodeId(c as usize));
+                    }
+                    c = node.next_sibling;
+                }
+            }
+            DocStorage::Mutable(nodes) => {
+                let mut c = nodes.get(id.0).and_then(|p| p.first_child.to_option());
+                while let Some(cid) = c {
+                    let node = &nodes[cid.0];
+                    if matches!(
+                        node.kind,
+                        NodeKind::Element(_)
+                            | NodeKind::Comment(_)
+                            | NodeKind::ProcessingInstruction(_)
+                    ) {
+                        out.push(cid);
+                    }
+                    c = node.next_sibling.to_option();
+                }
+            }
+        }
+    }
+
+    /// Fast zero-materialization pre-order descendant scan matching `(ns, local)`
+    /// (or `None` for all content nodes, or `Some((None, "*"))` for elements only),
+    /// starting at `start` (inclusive).
+    ///
+    /// On pre-order contiguous compact trees this scans a flat slice of 40-byte
+    /// `CompactNode`s with pre-resolved 12-bit `ns_id` comparison.
+    pub fn scan_descendants_matching(
+        &self,
+        start: NodeId,
+        mode: u8, // 0 = All content, 1 = Elements only, 2 = Named(ns, local)
+        ns: Option<&str>,
+        local: &str,
+        limit: usize,
+        out: &mut Vec<NodeId>,
+    ) {
+        if limit == 0 {
+            return;
+        }
+        if let DocStorage::Compact(t) = &self.storage {
+            if let Some(end) = t.subtree_end(start.0) {
+                let nodes = &t.nodes[start.0..end];
+                match mode {
+                    0 => {
+                        for (off, &n) in nodes.iter().enumerate() {
+                            if matches!(n.kind, KIND_ELEMENT | KIND_COMMENT | KIND_PI) {
+                                out.push(NodeId(start.0 + off));
+                                if out.len() >= limit {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    1 => {
+                        for (off, &n) in nodes.iter().enumerate() {
+                            if n.kind == KIND_ELEMENT {
+                                out.push(NodeId(start.0 + off));
+                                if out.len() >= limit {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let target_ns = match ns {
+                            None => NS_NONE,
+                            Some(uri) => match t.find_namespace_id(uri) {
+                                Some(id) => id,
+                                None => return,
+                            },
+                        };
+                        let local_bytes = local.as_bytes();
+                        for (off, &n) in nodes.iter().enumerate() {
+                            if n.kind == KIND_ELEMENT && n.ns_id == target_ns {
+                                let el_local = t.elem_local_name(n, self.input).as_bytes();
+                                if el_local.len() == local_bytes.len() && el_local == local_bytes {
+                                    out.push(NodeId(start.0 + off));
+                                    if out.len() >= limit {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        // Generic pointer walk (zero heap allocation for stack).
+        let mut cur = start;
+        loop {
+            let matched = match mode {
+                0 => matches!(
+                    self.node_kind_tag(cur),
+                    Some(KIND_ELEMENT | KIND_COMMENT | KIND_PI)
+                ),
+                1 => self.node_kind_tag(cur) == Some(KIND_ELEMENT),
+                _ => self
+                    .element_qname_parts(cur)
+                    .is_some_and(|(ens, _, elocal)| ens == ns && elocal == local),
+            };
+            if matched {
+                out.push(cur);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+            if let Some(fc) = self.first_child(cur) {
+                cur = fc;
+                continue;
+            }
+            loop {
+                if cur == start {
+                    return;
+                }
+                if let Some(s) = self.next_sibling(cur) {
+                    cur = s;
+                    break;
+                }
+                match self.parent(cur) {
+                    Some(p) => cur = p,
+                    None => return,
+                }
+            }
+        }
+    }
+
+    /// Count descendants (including `start`) matching `mode`/`ns`/`local` with zero allocation.
+    pub fn count_descendants_matching(
+        &self,
+        start: NodeId,
+        mode: u8,
+        ns: Option<&str>,
+        local: &str,
+    ) -> usize {
+        if let DocStorage::Compact(t) = &self.storage {
+            if let Some(end) = t.subtree_end(start.0) {
+                let nodes = &t.nodes[start.0..end];
+                let mut count = 0usize;
+                match mode {
+                    0 => {
+                        for &n in nodes {
+                            if matches!(n.kind, KIND_ELEMENT | KIND_COMMENT | KIND_PI) {
+                                count += 1;
+                            }
+                        }
+                    }
+                    1 => {
+                        for &n in nodes {
+                            if n.kind == KIND_ELEMENT {
+                                count += 1;
+                            }
+                        }
+                    }
+                    _ => {
+                        let target_ns = match ns {
+                            None => NS_NONE,
+                            Some(uri) => match t.find_namespace_id(uri) {
+                                Some(id) => id,
+                                None => return 0,
+                            },
+                        };
+                        let local_bytes = local.as_bytes();
+                        for &n in nodes {
+                            if n.kind == KIND_ELEMENT && n.ns_id == target_ns {
+                                let el_local = t.elem_local_name(n, self.input).as_bytes();
+                                if el_local.len() == local_bytes.len() && el_local == local_bytes {
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                return count;
+            }
+        }
+        let mut count = 0usize;
+        let mut cur = start;
+        loop {
+            let matched = match mode {
+                0 => matches!(
+                    self.node_kind_tag(cur),
+                    Some(KIND_ELEMENT | KIND_COMMENT | KIND_PI)
+                ),
+                1 => self.node_kind_tag(cur) == Some(KIND_ELEMENT),
+                _ => self
+                    .element_qname_parts(cur)
+                    .is_some_and(|(ens, _, elocal)| ens == ns && elocal == local),
+            };
+            if matched {
+                count += 1;
+            }
+            if let Some(fc) = self.first_child(cur) {
+                cur = fc;
+                continue;
+            }
+            loop {
+                if cur == start {
+                    return count;
+                }
+                if let Some(s) = self.next_sibling(cur) {
+                    cur = s;
+                    break;
+                }
+                match self.parent(cur) {
+                    Some(p) => cur = p,
+                    None => return count,
+                }
+            }
+        }
+    }
+
+    /// Find direct child elements (or descendants when `descendants == true`)
+    /// matching optional tag filter and optional attribute presence/value predicate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_elements_by_tag_and_attr(
+        &self,
+        parent: NodeId,
+        descendants: bool,
+        tag_wildcard: bool,
+        tag_ns: Option<&str>,
+        tag_local: &str,
+        attr_filter: Option<(Option<&str>, &str, Option<&str>)>,
+        limit: usize,
+        out: &mut Vec<NodeId>,
+    ) {
+        if limit == 0 {
+            return;
+        }
+        if let DocStorage::Compact(t) = &self.storage {
+            let target_tag_ns = if tag_wildcard {
+                NS_NONE
+            } else {
+                match tag_ns {
+                    None => NS_NONE,
+                    Some(uri) => match t.find_namespace_id(uri) {
+                        Some(id) => id,
+                        None => return,
+                    },
+                }
+            };
+            let target_attr = match attr_filter {
+                None => None,
+                Some((ans, alocal, aval)) => {
+                    let ans_id = match ans {
+                        None => NS_NONE,
+                        Some(uri) => match t.find_namespace_id(uri) {
+                            Some(id) => id,
+                            None => return,
+                        },
+                    };
+                    Some((ans_id, alocal.as_bytes(), aval.map(str::as_bytes)))
+                }
+            };
+            let tag_local_b = tag_local.as_bytes();
+            let check_node = |n: CompactNode| -> bool {
+                if n.kind != KIND_ELEMENT {
+                    return false;
+                }
+                if !tag_wildcard {
+                    if n.ns_id != target_tag_ns {
+                        return false;
+                    }
+                    let el_local = t.elem_local_name(n, self.input).as_bytes();
+                    if el_local.len() != tag_local_b.len() || el_local != tag_local_b {
+                        return false;
+                    }
+                }
+                if let Some((ans_id, alocal_b, aval_b)) = target_attr {
+                    let mut ok = false;
+                    for &a in t.elem_attrs(n) {
+                        if a.ns_id() == ans_id {
+                            let al = a.local_name_in(self.input, &t.owned_strings).as_bytes();
+                            if al.len() == alocal_b.len() && al == alocal_b {
+                                ok = match aval_b {
+                                    None => true,
+                                    Some(expected) => {
+                                        a.value_str(self.input, &t.owned_strings).as_bytes()
+                                            == expected
+                                    }
+                                };
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
+            };
+
+            if descendants {
+                if let Some(end) = t.subtree_end(parent.0) {
+                    let start = parent.0 + 1;
+                    if start < end {
+                        for (off, &n) in t.nodes[start..end].iter().enumerate() {
+                            if check_node(n) {
+                                out.push(NodeId(start + off));
+                                if out.len() >= limit {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+            } else {
+                let Some(p) = t.nodes.get(parent.0) else {
+                    return;
+                };
+                let mut c = p.first_child;
+                while c != IDX_NONE {
+                    let n = t.nodes[c as usize];
+                    if check_node(n) {
+                        out.push(NodeId(c as usize));
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                    c = n.next_sibling;
+                }
+                return;
+            }
+        }
+
+        // Generic fallback for Mutable or non-contiguous trees.
+        let matches_node = |id: NodeId| -> bool {
+            let Some((ens, _, elocal)) = self.element_qname_parts(id) else {
+                return false;
+            };
+            if !tag_wildcard && (ens != tag_ns || elocal != tag_local) {
+                return false;
+            }
+            if let Some((ans, alocal, aval)) = attr_filter {
+                match self.get_attribute_exact(id, ans, alocal) {
+                    None => return false,
+                    Some(v) => {
+                        if let Some(expected) = aval {
+                            if v != expected {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        };
+
+        if !descendants {
+            let mut c = self.first_child(parent);
+            while let Some(cid) = c {
+                if matches_node(cid) {
+                    out.push(cid);
+                    if out.len() >= limit {
+                        return;
+                    }
+                }
+                c = self.next_sibling(cid);
+            }
+        } else {
+            let Some(mut cur) = self.first_child(parent) else {
+                return;
+            };
+            loop {
+                if matches_node(cur) {
+                    out.push(cur);
+                    if out.len() >= limit {
+                        return;
+                    }
+                }
+                if let Some(fc) = self.first_child(cur) {
+                    cur = fc;
+                    continue;
+                }
+                loop {
+                    if cur == parent {
+                        return;
+                    }
+                    if let Some(s) = self.next_sibling(cur) {
+                        cur = s;
+                        break;
+                    }
+                    match self.parent(cur) {
+                        Some(p) => cur = p,
+                        None => return,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Create a compact-backed document with a single root element attached to
+    /// the document node. Falls back to mutable storage on compact overflow.
+    pub fn create_compact_root_element(
+        local_name: &str,
+        namespace_uri: Option<&str>,
+        prefix: Option<&str>,
+        ns_decls: &[(&str, &str)],
+    ) -> Document<'static> {
+        if let Some(tree) =
+            CompactTree::new_single_element(local_name, namespace_uri, prefix, ns_decls)
+        {
+            return Document {
+                storage: DocStorage::Compact(tree),
+                root: NodeId(0),
+                xml_declaration: None,
+                doctype: None,
+                attribute_nodes: FastHashMap::default(),
+                doc_order: Vec::new(),
+                xpath_dirty: true,
+                attr_node_pool: Vec::new(),
+                input: "",
+                source_hint_valid: false,
+            };
+        }
+        let mut doc = Document::new();
+        let qname = match (namespace_uri, prefix) {
+            (Some(ns), Some(p)) if !p.is_empty() => {
+                QName::full(p.to_string(), ns.to_string(), local_name.to_string())
+            }
+            (Some(ns), _) => QName::with_namespace(ns.to_string(), local_name.to_string()),
+            _ => QName::local(local_name.to_string()),
+        };
+        let nid = doc.create_element(qname);
+        for &(p, u) in ns_decls {
+            let pfx = if p.is_empty() { None } else { Some(p) };
+            doc.declare_namespace(nid, pfx, u.to_string());
+        }
+        doc.append_child(doc.root, nid);
+        doc
+    }
+
+    /// Clone a full document into a self-contained `'static` document preserving
+    /// every `NodeId` 1-to-1 (used for Copy-on-Write materialization).
+    pub fn clone_as_static(&self) -> Document<'static> {
+        if let DocStorage::Compact(src_t) = &self.storage {
+            if let Some(root_el) = self.document_element() {
+                if self.first_child(self.root) == Some(root_el)
+                    && self.last_child(self.root) == Some(root_el)
+                    && root_el.0 == 1
+                {
+                    let mut dst_t = CompactTree::with_capacity(src_t.tree_node_len as usize, 0);
+                    dst_t.has_source_ranges = false;
+                    dst_t.namespace_aware = src_t.namespace_aware;
+                    dst_t.compact_serializable = src_t.compact_serializable;
+                    if dst_t
+                        .import_subtree_from(src_t, self.input, 1, &[], Some(0))
+                        .is_some()
+                    {
+                        return Document {
+                            storage: DocStorage::Compact(dst_t),
+                            root: NodeId(0),
+                            xml_declaration: self
+                                .xml_declaration
+                                .as_ref()
+                                .map(|d| d.clone().into_static()),
+                            doctype: self
+                                .doctype
+                                .as_ref()
+                                .map(|s| Cow::Owned(s.as_ref().to_string())),
+                            attribute_nodes: FastHashMap::default(),
+                            doc_order: Vec::new(),
+                            xpath_dirty: true,
+                            attr_node_pool: Vec::new(),
+                            input: "",
+                            source_hint_valid: false,
+                        };
+                    }
+                }
+            }
+        }
+        self.clone().into_static()
+    }
+
+    /// Clone a subtree into a brand new standalone `Document<'static>`, optionally
+    /// redeclaring ancestor-inherited namespaces on the cloned root.
+    /// Uses zero-per-node-allocation compact copy when `self` is compact.
+    pub fn clone_subtree_as_document(
+        &self,
+        id: NodeId,
+        inherit_ns: bool,
+    ) -> Option<(Document<'static>, NodeId)> {
+        if let DocStorage::Compact(src_t) = &self.storage {
+            let extra = if inherit_ns {
+                self.inherited_ns_nearest_first(id)
+            } else {
+                Vec::new()
+            };
+            let mut dst_t = CompactTree::with_capacity(
+                src_t
+                    .subtree_end(id.0)
+                    .map_or(16, |e| e.saturating_sub(id.0)),
+                0,
+            );
+            dst_t.has_source_ranges = false;
+            dst_t.namespace_aware = src_t.namespace_aware;
+            dst_t.compact_serializable = src_t.compact_serializable;
+            if let Some(new_idx) = dst_t.import_subtree_from(src_t, self.input, id.0, &extra, None)
+            {
+                let doc = Document {
+                    storage: DocStorage::Compact(dst_t),
+                    root: NodeId(0),
+                    xml_declaration: None,
+                    doctype: None,
+                    attribute_nodes: FastHashMap::default(),
+                    doc_order: Vec::new(),
+                    xpath_dirty: true,
+                    attr_node_pool: Vec::new(),
+                    input: "",
+                    source_hint_valid: false,
+                };
+                return Some((doc, NodeId(new_idx)));
+            }
+        }
+        let mut dst = Document::new();
+        let new_id = dst.import_subtree_with_ns(self, id, inherit_ns, None)?;
+        Some((dst, new_id))
+    }
+
+    /// Import a subtree from `src` into `self`, optionally redeclaring inherited
+    /// ancestor namespaces on the imported root and optionally appending it as
+    /// the last child of `append_to`. Uses compact-to-compact flat copy when
+    /// both documents are compact.
+    pub fn import_subtree_with_ns(
+        &mut self,
+        src: &Document<'_>,
+        src_id: NodeId,
+        inherit_ns: bool,
+        append_to: Option<NodeId>,
+    ) -> Option<NodeId> {
+        let extra = if inherit_ns {
+            src.inherited_ns_nearest_first(src_id)
+        } else {
+            Vec::new()
+        };
+        if let (DocStorage::Compact(dst_t), DocStorage::Compact(src_t)) =
+            (&mut self.storage, &src.storage)
+        {
+            if let Some(new_idx) = dst_t.import_subtree_from(
+                src_t,
+                src.input,
+                src_id.0,
+                &extra,
+                append_to.map(|p| p.0),
+            ) {
+                self.invalidate_xpath_caches();
+                return Some(NodeId(new_idx));
+            }
+        }
+        let new_id = self.import_subtree(src, src_id)?;
+        if !extra.is_empty() {
+            let owned_extra: Vec<(Cow<'static, str>, Cow<'static, str>)> = extra
+                .into_iter()
+                .map(|(p, u)| (Cow::Owned(p.to_string()), Cow::Owned(u.to_string())))
+                .collect();
+            if let Some(el) = self.element_mut(new_id) {
+                el.namespace_declarations.extend(owned_extra);
+            }
+        }
+        if let Some(pid) = append_to {
+            self.append_child(pid, new_id);
+        }
+        Some(new_id)
+    }
+
+    /// Namespace declarations `id` inherits from element ancestors and does not
+    /// declare itself, nearest ancestor first (zero-materialization).
+    fn inherited_ns_nearest_first(&self, id: NodeId) -> Vec<(&str, &str)> {
+        if self.node_kind_tag(id) != Some(KIND_ELEMENT) {
+            return Vec::new();
+        }
+        let mut parent = self.parent(id);
+        // Fast path: root element has no element ancestors.
+        match parent {
+            Some(pid) if self.node_kind_tag(pid) == Some(KIND_ELEMENT) => {}
+            _ => return Vec::new(),
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        self.for_each_ns_decl(id, |p, _| seen.push(p));
+        let mut out: Vec<(&str, &str)> = Vec::new();
+        while let Some(anc) = parent {
+            if self.node_kind_tag(anc) != Some(KIND_ELEMENT) {
+                break;
+            }
+            self.for_each_ns_decl(anc, |p, u| {
+                if !seen.contains(&p) {
+                    seen.push(p);
+                    out.push((p, u));
+                }
+            });
+            parent = self.parent(anc);
+        }
+        out
+    }
+
+    /// Outermost-first inherited namespace declarations not redeclared on `id`
+    /// (inner binding overrides outer in place, matching `dict(nsmap)` order).
+    fn inherited_ns_outermost_first(&self, id: NodeId) -> Vec<(&str, &str)> {
+        if self.node_kind_tag(id) != Some(KIND_ELEMENT) {
+            return Vec::new();
+        }
+        let mut chain: [NodeId; 32] = [NodeId(0); 32];
+        let mut depth = 0usize;
+        let mut overflow: Vec<NodeId> = Vec::new();
+        let mut cur = self.parent(id);
+        while let Some(aid) = cur {
+            if self.node_kind_tag(aid) != Some(KIND_ELEMENT) {
+                break;
+            }
+            if depth < 32 {
+                chain[depth] = aid;
+                depth += 1;
+            } else {
+                overflow.push(aid);
+            }
+            cur = self.parent(aid);
+        }
+        if depth == 0 {
+            return Vec::new();
+        }
+        let mut scope: Vec<(&str, &str)> = Vec::new();
+        let mut visit = |aid: NodeId| {
+            self.for_each_ns_decl(aid, |p, u| {
+                match scope.iter_mut().find(|(sp, _)| *sp == p) {
+                    Some(slot) => slot.1 = u,
+                    None => scope.push((p, u)),
+                }
+            });
+        };
+        for &aid in overflow.iter().rev() {
+            visit(aid);
+        }
+        for i in (0..depth).rev() {
+            visit(chain[i]);
+        }
+        if self.has_own_ns_decls(id) {
+            let mut own: Vec<&str> = Vec::new();
+            self.for_each_ns_decl(id, |p, _| own.push(p));
+            scope.retain(|(p, _)| !own.contains(p));
+        }
+        scope
     }
 
     /// Get the kind of a node.
@@ -1402,7 +2643,7 @@ impl<'a> Document<'a> {
                     return None;
                 }
                 for &a in t.elem_attrs(n) {
-                    if a.local_name(self.input) == local_name {
+                    if a.local_name_in(self.input, &t.owned_strings) == local_name {
                         return Some(a.value_str(self.input, &t.owned_strings));
                     }
                 }
@@ -1429,7 +2670,9 @@ impl<'a> Document<'a> {
                 }
                 let target_ns = t.find_namespace_id(namespace_uri)?;
                 for &a in t.elem_attrs(n) {
-                    if a.ns_id() == target_ns && a.local_name(self.input) == local_name {
+                    if a.ns_id() == target_ns
+                        && a.local_name_in(self.input, &t.owned_strings) == local_name
+                    {
                         return Some(a.value_str(self.input, &t.owned_strings));
                     }
                 }
@@ -1500,10 +2743,15 @@ impl<'a> Document<'a> {
     /// Get the source line of a node (computed lazily from byte position).
     pub fn node_line(&self, id: NodeId) -> usize {
         let byte_pos = match &self.storage {
-            DocStorage::Compact(t) => match t.nodes.get(id.0) {
-                Some(n) => n.byte_pos as usize,
-                None => return 0,
-            },
+            DocStorage::Compact(t) => {
+                if !t.has_source_ranges {
+                    return 1;
+                }
+                match t.nodes.get(id.0) {
+                    Some(n) => n.byte_pos as usize,
+                    None => return 0,
+                }
+            }
             DocStorage::Mutable(nodes) => match nodes.get(id.0) {
                 Some(n) => n.byte_pos,
                 None => return 0,
@@ -1522,10 +2770,15 @@ impl<'a> Document<'a> {
     /// Get the source column of a node (computed lazily from byte position).
     pub fn node_column(&self, id: NodeId) -> usize {
         let byte_pos = match &self.storage {
-            DocStorage::Compact(t) => match t.nodes.get(id.0) {
-                Some(n) => n.byte_pos as usize,
-                None => return 0,
-            },
+            DocStorage::Compact(t) => {
+                if !t.has_source_ranges {
+                    return 1;
+                }
+                match t.nodes.get(id.0) {
+                    Some(n) => n.byte_pos as usize,
+                    None => return 0,
+                }
+            }
             DocStorage::Mutable(nodes) => match nodes.get(id.0) {
                 Some(n) => n.byte_pos,
                 None => return 0,
@@ -1561,6 +2814,9 @@ impl<'a> Document<'a> {
     pub fn node_range(&self, id: NodeId) -> Option<std::ops::Range<usize>> {
         let (byte_pos, byte_end_pos) = match &self.storage {
             DocStorage::Compact(t) => {
+                if !t.has_source_ranges {
+                    return None;
+                }
                 let n = t.nodes.get(id.0)?;
                 (n.byte_pos as usize, n.byte_end_pos as usize)
             }
@@ -2390,6 +3646,14 @@ impl<'a> Document<'a> {
 
     /// Serialize the document back to an XML string (compact, no indentation).
     pub fn to_xml(&self) -> String {
+        if let DocStorage::Compact(t) = &self.storage {
+            if t.compact_serializable {
+                let mut buf = Vec::with_capacity(self.serialized_size_hint(self.root));
+                self.write_document_to_bytes_compact(t, &XmlWriteOptions::default(), &mut buf);
+                // SAFETY: all written literals and slices are valid UTF-8.
+                return unsafe { String::from_utf8_unchecked(buf) };
+            }
+        }
         let mut output = String::with_capacity(self.serialized_size_hint(self.root));
         // write_document_to cannot fail when writing to String
         self.write_document_to(&mut output, &XmlWriteOptions::default())
@@ -2399,6 +3663,14 @@ impl<'a> Document<'a> {
 
     /// Serialize the document with formatting options.
     pub fn to_xml_with_options(&self, opts: &XmlWriteOptions) -> String {
+        if let DocStorage::Compact(t) = &self.storage {
+            if t.compact_serializable {
+                let mut buf = Vec::with_capacity(self.serialized_size_hint(self.root));
+                self.write_document_to_bytes_compact(t, opts, &mut buf);
+                // SAFETY: all written literals and slices are valid UTF-8.
+                return unsafe { String::from_utf8_unchecked(buf) };
+            }
+        }
         let mut output = String::with_capacity(self.serialized_size_hint(self.root));
         self.write_document_to(&mut output, opts).unwrap();
         output
@@ -2427,6 +3699,23 @@ impl<'a> Document<'a> {
     ///
     /// Useful for extracting XML fragments without the XML declaration or DOCTYPE.
     pub fn node_to_xml(&self, id: NodeId) -> String {
+        if let DocStorage::Compact(t) = &self.storage {
+            if t.compact_serializable && id.0 < t.nodes.len() {
+                let mut buf = Vec::with_capacity(self.serialized_size_hint(id));
+                self.write_compact_node_to_bytes(
+                    t,
+                    id.0 as u32,
+                    &mut buf,
+                    &XmlWriteOptions::default(),
+                    0,
+                    false,
+                    &[],
+                    false,
+                );
+                // SAFETY: all written literals and slices are valid UTF-8.
+                return unsafe { String::from_utf8_unchecked(buf) };
+            }
+        }
         let mut output = String::with_capacity(self.serialized_size_hint(id));
         let binds = self.ancestor_ns_bindings(id);
         let scope = NsScope {
@@ -2447,10 +3736,95 @@ impl<'a> Document<'a> {
 
     /// Serialize a single node (and its subtree) with formatting options.
     pub fn node_to_xml_with_options(&self, id: NodeId, opts: &XmlWriteOptions) -> String {
+        if let DocStorage::Compact(t) = &self.storage {
+            if t.compact_serializable && id.0 < t.nodes.len() {
+                let mut buf = Vec::with_capacity(self.serialized_size_hint(id));
+                self.write_compact_node_to_bytes(
+                    t,
+                    id.0 as u32,
+                    &mut buf,
+                    opts,
+                    0,
+                    false,
+                    &[],
+                    false,
+                );
+                // SAFETY: all written literals and slices are valid UTF-8.
+                return unsafe { String::from_utf8_unchecked(buf) };
+            }
+        }
         let mut output = String::with_capacity(self.serialized_size_hint(id));
         self.write_node_to_with_options(id, &mut output, opts)
             .unwrap();
         output
+    }
+
+    /// Serialize a single node standalone (injecting ancestor-inherited
+    /// namespace declarations directly into the root start tag) into `out`.
+    /// When `ascii_charrefs` is `true`, non-ASCII characters are emitted as
+    /// decimal character references (`&#NNN;`) inline in a single pass.
+    pub fn write_node_standalone_bytes(
+        &self,
+        id: NodeId,
+        opts: &XmlWriteOptions,
+        ascii_charrefs: bool,
+        out: &mut Vec<u8>,
+    ) {
+        let missing = self.inherited_ns_outermost_first(id);
+        let hint = self.serialized_size_hint(id);
+        if hint > 0 {
+            out.reserve(hint + missing.len() * 48);
+        }
+        if let DocStorage::Compact(t) = &self.storage {
+            if t.compact_serializable && id.0 < t.nodes.len() {
+                if opts.indent.is_none() && t.namespace_aware {
+                    self.write_compact_subtree_bytes_fast(
+                        t,
+                        id.0 as u32,
+                        out,
+                        opts,
+                        &missing,
+                        ascii_charrefs,
+                    );
+                } else {
+                    self.write_compact_node_to_bytes(
+                        t,
+                        id.0 as u32,
+                        out,
+                        opts,
+                        0,
+                        false,
+                        &missing,
+                        ascii_charrefs,
+                    );
+                }
+                return;
+            }
+        }
+        // Fallback for mutable or non-compact-serializable documents.
+        let mut text = String::with_capacity(hint);
+        let _ = self.write_node_to_with_options(id, &mut text, opts);
+        if !missing.is_empty() {
+            if let Some(at) = find_open_tag_end(&text) {
+                let mut decls = String::new();
+                for (prefix, uri) in missing {
+                    decls.push_str(" xmlns");
+                    if !prefix.is_empty() {
+                        decls.push(':');
+                        decls.push_str(prefix);
+                    }
+                    decls.push_str("=\"");
+                    let _ = write_escaped_attr(&mut decls, uri);
+                    decls.push('"');
+                }
+                text.insert_str(at, &decls);
+            }
+        }
+        if ascii_charrefs {
+            write_ascii_charrefs_into(&text, out);
+        } else {
+            out.extend_from_slice(text.as_bytes());
+        }
     }
 
     /// Serialize a single node (and its subtree) into any `fmt::Write` sink
@@ -2487,6 +3861,11 @@ impl<'a> Document<'a> {
         out: &mut dyn fmt::Write,
         opts: &XmlWriteOptions,
     ) -> fmt::Result {
+        if let DocStorage::Compact(t) = &self.storage {
+            if t.compact_serializable && id.0 < t.nodes.len() {
+                return self.write_compact_node_to(t, id.0 as u32, out, opts, 0, false);
+            }
+        }
         let binds = self.ancestor_ns_bindings(id);
         let scope = NsScope {
             parent: None,
@@ -2548,12 +3927,14 @@ impl<'a> Document<'a> {
             }
         }
         if let DocStorage::Compact(t) = &self.storage {
-            let mut c = t.nodes[self.root.0].first_child;
-            while c != IDX_NONE {
-                self.write_compact_node_to(t, c, out, opts, 0, opts.indent.is_some())?;
-                c = t.nodes[c as usize].next_sibling;
+            if t.compact_serializable {
+                let mut c = t.nodes[self.root.0].first_child;
+                while c != IDX_NONE {
+                    self.write_compact_node_to(t, c, out, opts, 0, opts.indent.is_some())?;
+                    c = t.nodes[c as usize].next_sibling;
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         let root_scope = NsScope {
             parent: None,
@@ -2579,12 +3960,10 @@ impl<'a> Document<'a> {
         let n = t.nodes[idx as usize];
         match n.kind {
             KIND_ELEMENT => {
-                let ns = n.elem_name_start();
-                let raw_name = &self.input[ns..ns + n.elem_name_len()];
-                let colon = n.elem_colon_off();
-                // Reserved `xmlns:` element prefix requires `plan_element_namespaces`
-                // stripping/undeclaration — delegate that rare case to `write_node_to`.
-                if colon == 5 && raw_name.starts_with("xmlns:") {
+                // Delegate elements with reserved `xmlns:` prefix or any
+                // invalid element/attribute QName to `write_node_to` so
+                // namespace planning and sanitized-name deduplication run.
+                if !compact_elem_can_fast_write(t, n, self.input) {
                     let nid = NodeId(idx as usize);
                     let binds = self.ancestor_ns_bindings(nid);
                     let scope = NsScope {
@@ -2593,28 +3972,16 @@ impl<'a> Document<'a> {
                     };
                     return self.write_node_to(nid, out, opts, depth, indent_self, &scope);
                 }
+                let raw_name = t.elem_raw_name(n, self.input);
                 if indent_self {
                     write_indent(out, opts, depth)?;
                 }
                 out.write_char('<')?;
-                let name_clean = if colon == COLON_NONE {
-                    !raw_name.as_bytes().contains(&b':')
-                } else {
-                    !raw_name.as_bytes()[colon as usize + 1..].contains(&b':')
-                };
-                if name_clean {
-                    out.write_str(raw_name)?;
-                } else {
-                    crate::writer::write_qname_sanitized(
-                        out,
-                        t.elem_prefix(n, self.input),
-                        t.elem_local_name(n, self.input),
-                    )?;
-                }
+                out.write_str(raw_name)?;
 
                 // Emit stored namespace declarations (parsed XML guarantees uniqueness).
                 for &d in t.elem_ns_decls(idx, n) {
-                    let pfx = d.prefix(self.input);
+                    let pfx = d.prefix_in(self.input, &t.owned_strings);
                     let uri = if d.ns_id == NS_NONE {
                         ""
                     } else {
@@ -2634,22 +4001,7 @@ impl<'a> Document<'a> {
                 // Emit attributes directly from `CompactTree::attrs`.
                 for &a in t.elem_attrs(n) {
                     out.write_char(' ')?;
-                    let a_raw = a.raw_name(self.input);
-                    let a_col = a.colon_off();
-                    let a_clean = if a_col == 0xFF {
-                        !a_raw.as_bytes().contains(&b':')
-                    } else {
-                        !a_raw.as_bytes()[a_col as usize + 1..].contains(&b':')
-                    };
-                    if a_clean {
-                        out.write_str(a_raw)?;
-                    } else {
-                        crate::writer::write_qname_sanitized(
-                            out,
-                            a.prefix(self.input),
-                            a.local_name(self.input),
-                        )?;
-                    }
+                    out.write_str(a.raw_name_in(self.input, &t.owned_strings))?;
                     out.write_str("=\"")?;
                     write_escaped_attr(out, a.value_str(self.input, &t.owned_strings))?;
                     out.write_char('"')?;
@@ -2658,15 +4010,7 @@ impl<'a> Document<'a> {
                 if n.first_child == IDX_NONE {
                     if opts.expand_empty_elements {
                         out.write_str("></")?;
-                        if name_clean {
-                            out.write_str(raw_name)?;
-                        } else {
-                            crate::writer::write_qname_sanitized(
-                                out,
-                                t.elem_prefix(n, self.input),
-                                t.elem_local_name(n, self.input),
-                            )?;
-                        }
+                        out.write_str(raw_name)?;
                         out.write_char('>')?;
                     } else {
                         out.write_str("/>")?;
@@ -2698,15 +4042,7 @@ impl<'a> Document<'a> {
                         write_indent(out, opts, depth)?;
                     }
                     out.write_str("</")?;
-                    if name_clean {
-                        out.write_str(raw_name)?;
-                    } else {
-                        crate::writer::write_qname_sanitized(
-                            out,
-                            t.elem_prefix(n, self.input),
-                            t.elem_local_name(n, self.input),
-                        )?;
-                    }
+                    out.write_str(raw_name)?;
                     out.write_char('>')?;
                 }
                 if indent_self {
@@ -2740,13 +4076,10 @@ impl<'a> Document<'a> {
                 if indent_self {
                     write_indent(out, opts, depth)?;
                 }
-                let ts = n.byte_pos as usize + 2;
-                let target = &self.input[ts..ts + n.aux2 as usize];
+                let target = t.pi_target_str(n, self.input);
                 out.write_str("<?")?;
                 out.write_str(&crate::writer::sanitize_pi_target(target))?;
-                if (n.flags & FLAG_PI_HAS_DATA) != 0 {
-                    let (ds, dl) = t.pi_data[n.aux1 as usize];
-                    let data = &self.input[ds as usize..ds as usize + dl as usize];
+                if let Some(data) = t.pi_data_str(n, self.input) {
                     out.write_char(' ')?;
                     out.write_str(&crate::writer::sanitize_pi_data(data))?;
                 }
@@ -2765,6 +4098,621 @@ impl<'a> Document<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Monomorphized compact document serializer writing directly into `Vec<u8>`.
+    fn write_document_to_bytes_compact(
+        &self,
+        t: &CompactTree<'a>,
+        opts: &XmlWriteOptions,
+        out: &mut Vec<u8>,
+    ) {
+        if let Some(decl) = &self.xml_declaration {
+            out.extend_from_slice(b"<?xml version=\"");
+            out.extend_from_slice(crate::writer::safe_xml_version(&decl.version).as_bytes());
+            out.push(b'"');
+            if let Some(enc) = &decl.encoding {
+                out.extend_from_slice(b" encoding=\"");
+                out.extend_from_slice(crate::writer::safe_xml_encoding(enc).as_bytes());
+                out.push(b'"');
+            }
+            if let Some(sa) = decl.standalone {
+                out.extend_from_slice(b" standalone=\"");
+                out.extend_from_slice(if sa { b"yes" } else { b"no" });
+                out.push(b'"');
+            }
+            out.extend_from_slice(b"?>");
+        }
+        if opts.include_doctype {
+            if let Some(dt) = &self.doctype {
+                out.extend_from_slice(dt.as_bytes());
+            }
+        }
+        let indent_self = opts.indent.is_some();
+        let mut c = t.nodes[self.root.0].first_child;
+        if !indent_self && t.namespace_aware {
+            while c != IDX_NONE {
+                self.write_compact_subtree_bytes_fast(t, c, out, opts, &[], false);
+                c = t.nodes[c as usize].next_sibling;
+            }
+        } else {
+            while c != IDX_NONE {
+                self.write_compact_node_to_bytes(t, c, out, opts, 0, indent_self, &[], false);
+                c = t.nodes[c as usize].next_sibling;
+            }
+        }
+    }
+
+    /// Dispatch to the iterative `FastBuf` + inlined-AVX2/LUT compact byte
+    /// serializer for `indent == None && namespace_aware`.
+    fn write_compact_subtree_bytes_fast(
+        &self,
+        t: &CompactTree<'a>,
+        idx: u32,
+        out: &mut Vec<u8>,
+        opts: &XmlWriteOptions,
+        extra_root_ns: &[(&str, &str)],
+        ascii_charrefs: bool,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                if ascii_charrefs {
+                    // SAFETY: AVX2 availability verified above.
+                    unsafe {
+                        self.write_compact_subtree_avx2::<true>(t, idx, out, opts, extra_root_ns);
+                    }
+                } else {
+                    unsafe {
+                        self.write_compact_subtree_avx2::<false>(t, idx, out, opts, extra_root_ns);
+                    }
+                }
+                return;
+            }
+        }
+        if ascii_charrefs {
+            self.write_compact_subtree_scalar::<true>(t, idx, out, opts, extra_root_ns);
+        } else {
+            self.write_compact_subtree_scalar::<false>(t, idx, out, opts, extra_root_ns);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn write_compact_subtree_avx2<const ASCII: bool>(
+        &self,
+        t: &CompactTree<'a>,
+        idx: u32,
+        out: &mut Vec<u8>,
+        opts: &XmlWriteOptions,
+        extra_root_ns: &[(&str, &str)],
+    ) {
+        self.write_compact_subtree_impl::<ASCII, true>(t, idx, out, opts, extra_root_ns);
+    }
+
+    fn write_compact_subtree_scalar<const ASCII: bool>(
+        &self,
+        t: &CompactTree<'a>,
+        idx: u32,
+        out: &mut Vec<u8>,
+        opts: &XmlWriteOptions,
+        extra_root_ns: &[(&str, &str)],
+    ) {
+        // SAFETY: `USE_AVX2 = false` never invokes AVX2 intrinsics.
+        unsafe {
+            self.write_compact_subtree_impl::<ASCII, false>(t, idx, out, opts, extra_root_ns);
+        }
+    }
+
+    /// Iterative, register-resident `FastBuf` compact byte serializer.
+    #[inline(always)]
+    unsafe fn write_compact_subtree_impl<const ASCII: bool, const USE_AVX2: bool>(
+        &self,
+        t: &CompactTree<'a>,
+        root_idx: u32,
+        out: &mut Vec<u8>,
+        opts: &XmlWriteOptions,
+        extra_root_ns: &[(&str, &str)],
+    ) {
+        let input = self.input;
+        let owned = &t.owned_strings;
+        let nodes = &t.nodes;
+        let expand_empty = opts.expand_empty_elements;
+        let mut fb = FastBuf::new(out);
+        let mut close_stack: Vec<u32> = Vec::with_capacity(32);
+        let mut cur = root_idx;
+        let mut is_root = true;
+
+        loop {
+            let n = *nodes.get_unchecked(cur as usize);
+            match n.kind {
+                KIND_ELEMENT => {
+                    if !compact_elem_can_fast_write(t, n, input) {
+                        let extra = if is_root { extra_root_ns } else { &[] };
+                        is_root = false;
+                        fb.flush();
+                        self.write_compact_node_to_bytes(
+                            t, cur, fb.vec, opts, 0, false, extra, ASCII,
+                        );
+                        fb.reload();
+                    } else {
+                        let raw_name = t.elem_raw_name(n, input);
+                        let rb = raw_name.as_bytes();
+                        if !ASCII || rb.is_ascii() {
+                            fb.ensure(rb.len() + 2);
+                            fb.put_byte(b'<');
+                            fb.put_bytes(rb);
+                        } else {
+                            fb.ensure(2);
+                            fb.put_byte(b'<');
+                            fb.write_ascii_charrefs(raw_name);
+                        }
+
+                        if (n.flags & FLAG_HAS_NS_DECLS) != 0 {
+                            for &d in t.elem_ns_decls(cur, n) {
+                                let pfx = d.prefix_in(input, owned);
+                                let uri = if d.ns_id == NS_NONE {
+                                    ""
+                                } else {
+                                    t.namespaces[d.ns_id as usize].as_ref()
+                                };
+                                if pfx.is_empty() {
+                                    fb.ensure(8);
+                                    fb.put_bytes(b" xmlns=\"");
+                                } else {
+                                    let pb = pfx.as_bytes();
+                                    if !ASCII || pb.is_ascii() {
+                                        fb.ensure(pb.len() + 9);
+                                        fb.put_bytes(b" xmlns:");
+                                        fb.put_bytes(pb);
+                                        fb.put_bytes(b"=\"");
+                                    } else {
+                                        fb.ensure(9);
+                                        fb.put_bytes(b" xmlns:");
+                                        fb.write_ascii_charrefs(pfx);
+                                        fb.ensure(2);
+                                        fb.put_bytes(b"=\"");
+                                    }
+                                }
+                                fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(uri);
+                                fb.ensure(1);
+                                fb.put_byte(b'"');
+                            }
+                        }
+
+                        for &a in t.elem_attrs(n) {
+                            let a_raw = a.raw_name_in(input, owned);
+                            let ab = a_raw.as_bytes();
+                            if !ASCII || ab.is_ascii() {
+                                fb.ensure(ab.len() + 3);
+                                fb.put_byte(b' ');
+                                fb.put_bytes(ab);
+                                fb.put_bytes(b"=\"");
+                            } else {
+                                fb.ensure(1);
+                                fb.put_byte(b' ');
+                                fb.write_ascii_charrefs(a_raw);
+                                fb.ensure(2);
+                                fb.put_bytes(b"=\"");
+                            }
+                            fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(
+                                a.value_str(input, owned),
+                            );
+                            fb.ensure(1);
+                            fb.put_byte(b'"');
+                        }
+
+                        if is_root {
+                            is_root = false;
+                            for &(pfx, uri) in extra_root_ns {
+                                if pfx.is_empty() {
+                                    fb.ensure(8);
+                                    fb.put_bytes(b" xmlns=\"");
+                                } else {
+                                    let pb = pfx.as_bytes();
+                                    if !ASCII || pb.is_ascii() {
+                                        fb.ensure(pb.len() + 9);
+                                        fb.put_bytes(b" xmlns:");
+                                        fb.put_bytes(pb);
+                                        fb.put_bytes(b"=\"");
+                                    } else {
+                                        fb.ensure(7);
+                                        fb.put_bytes(b" xmlns:");
+                                        fb.write_ascii_charrefs(pfx);
+                                        fb.ensure(2);
+                                        fb.put_bytes(b"=\"");
+                                    }
+                                }
+                                fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(uri);
+                                fb.ensure(1);
+                                fb.put_byte(b'"');
+                            }
+                        }
+
+                        if n.first_child == IDX_NONE {
+                            if expand_empty {
+                                if !ASCII || rb.is_ascii() {
+                                    fb.ensure(rb.len() + 4);
+                                    fb.put_bytes(b"></");
+                                    fb.put_bytes(rb);
+                                    fb.put_byte(b'>');
+                                } else {
+                                    fb.ensure(3);
+                                    fb.put_bytes(b"></");
+                                    fb.write_ascii_charrefs(raw_name);
+                                    fb.ensure(1);
+                                    fb.put_byte(b'>');
+                                }
+                            } else {
+                                fb.ensure(2);
+                                fb.put_bytes(b"/>");
+                            }
+                        } else {
+                            fb.ensure(1);
+                            fb.put_byte(b'>');
+                            close_stack.push(cur);
+                            cur = n.first_child;
+                            continue;
+                        }
+                    }
+                }
+                KIND_TEXT => {
+                    is_root = false;
+                    fb.write_escaped_dispatch::<false, ASCII, USE_AVX2>(t.text_str(n, input));
+                }
+                KIND_CDATA => {
+                    is_root = false;
+                    let content = crate::writer::split_cdata_content(t.text_str(n, input));
+                    fb.ensure(9);
+                    fb.put_bytes(b"<![CDATA[");
+                    if ASCII {
+                        fb.write_ascii_charrefs(&content);
+                    } else {
+                        let cb = content.as_bytes();
+                        fb.ensure(cb.len());
+                        fb.put_bytes(cb);
+                    }
+                    fb.ensure(3);
+                    fb.put_bytes(b"]]>");
+                }
+                KIND_COMMENT => {
+                    is_root = false;
+                    let content = crate::writer::sanitize_comment_content(t.text_str(n, input));
+                    fb.ensure(4);
+                    fb.put_bytes(b"<!--");
+                    if ASCII {
+                        fb.write_ascii_charrefs(&content);
+                    } else {
+                        let cb = content.as_bytes();
+                        fb.ensure(cb.len());
+                        fb.put_bytes(cb);
+                    }
+                    fb.ensure(3);
+                    fb.put_bytes(b"-->");
+                }
+                KIND_PI => {
+                    is_root = false;
+                    let target = crate::writer::sanitize_pi_target(t.pi_target_str(n, input));
+                    fb.ensure(2);
+                    fb.put_bytes(b"<?");
+                    if !ASCII || target.is_ascii() {
+                        let tb = target.as_bytes();
+                        fb.ensure(tb.len());
+                        fb.put_bytes(tb);
+                    } else {
+                        fb.write_ascii_charrefs(&target);
+                    }
+                    if let Some(data) = t.pi_data_str(n, input) {
+                        let sdata = crate::writer::sanitize_pi_data(data);
+                        fb.ensure(1);
+                        fb.put_byte(b' ');
+                        if ASCII {
+                            fb.write_ascii_charrefs(&sdata);
+                        } else {
+                            let db = sdata.as_bytes();
+                            fb.ensure(db.len());
+                            fb.put_bytes(db);
+                        }
+                    }
+                    fb.ensure(2);
+                    fb.put_bytes(b"?>");
+                }
+                KIND_DOCUMENT => {
+                    is_root = false;
+                    if n.first_child != IDX_NONE {
+                        close_stack.push(cur);
+                        cur = n.first_child;
+                        continue;
+                    }
+                }
+                _ => {
+                    is_root = false;
+                }
+            }
+
+            // Advance to next sibling or close ancestor elements.
+            loop {
+                if cur == root_idx {
+                    return;
+                }
+                let next = nodes.get_unchecked(cur as usize).next_sibling;
+                if next != IDX_NONE {
+                    cur = next;
+                    break;
+                }
+                let Some(parent_idx) = close_stack.pop() else {
+                    return;
+                };
+                let pn = *nodes.get_unchecked(parent_idx as usize);
+                if pn.kind == KIND_ELEMENT {
+                    let raw_name = t.elem_raw_name(pn, input);
+                    let rb = raw_name.as_bytes();
+                    if !ASCII || rb.is_ascii() {
+                        fb.ensure(rb.len() + 3);
+                        fb.put_bytes(b"</");
+                        fb.put_bytes(rb);
+                        fb.put_byte(b'>');
+                    } else {
+                        fb.ensure(2);
+                        fb.put_bytes(b"</");
+                        fb.write_ascii_charrefs(raw_name);
+                        fb.ensure(1);
+                        fb.put_byte(b'>');
+                    }
+                }
+                cur = parent_idx;
+            }
+        }
+    }
+
+    /// Monomorphized zero-vtable compact serializer writing directly into `Vec<u8>`.
+    /// Supports inline `extra_root_ns` (injected into the start tag of `idx` only,
+    /// avoiding a post-pass `open_tag_end` scan + `memmove`) and single-pass
+    /// `ascii_charrefs` (`&#NNN;` for non-ASCII characters).
+    #[allow(clippy::too_many_arguments)]
+    fn write_compact_node_to_bytes(
+        &self,
+        t: &CompactTree<'a>,
+        idx: u32,
+        out: &mut Vec<u8>,
+        opts: &XmlWriteOptions,
+        depth: usize,
+        indent_self: bool,
+        extra_root_ns: &[(&str, &str)],
+        ascii_charrefs: bool,
+    ) {
+        let n = t.nodes[idx as usize];
+        match n.kind {
+            KIND_ELEMENT => {
+                if !compact_elem_can_fast_write(t, n, self.input) {
+                    let nid = NodeId(idx as usize);
+                    let binds = self.ancestor_ns_bindings(nid);
+                    let scope = NsScope {
+                        parent: None,
+                        local: &binds,
+                    };
+                    let mut tmp = String::new();
+                    let _ = self.write_node_to(nid, &mut tmp, opts, depth, indent_self, &scope);
+                    if !extra_root_ns.is_empty() {
+                        if let Some(at) = find_open_tag_end(&tmp) {
+                            let mut decls = String::new();
+                            for &(pfx, uri) in extra_root_ns {
+                                decls.push_str(" xmlns");
+                                if !pfx.is_empty() {
+                                    decls.push(':');
+                                    decls.push_str(pfx);
+                                }
+                                decls.push_str("=\"");
+                                let _ = write_escaped_attr(&mut decls, uri);
+                                decls.push('"');
+                            }
+                            tmp.insert_str(at, &decls);
+                        }
+                    }
+                    if ascii_charrefs {
+                        write_ascii_charrefs_into(&tmp, out);
+                    } else {
+                        out.extend_from_slice(tmp.as_bytes());
+                    }
+                    return;
+                }
+                let raw_name = t.elem_raw_name(n, self.input);
+                if indent_self {
+                    if let Some(ref indent) = opts.indent {
+                        let ib = indent.as_bytes();
+                        for _ in 0..depth {
+                            out.extend_from_slice(ib);
+                        }
+                    }
+                }
+                out.push(b'<');
+                write_name_bytes(out, raw_name, ascii_charrefs);
+
+                // Stored namespace declarations.
+                for &d in t.elem_ns_decls(idx, n) {
+                    let pfx = d.prefix_in(self.input, &t.owned_strings);
+                    let uri = if d.ns_id == NS_NONE {
+                        ""
+                    } else {
+                        t.namespaces[d.ns_id as usize].as_ref()
+                    };
+                    if pfx.is_empty() {
+                        out.extend_from_slice(b" xmlns=\"");
+                    } else {
+                        out.extend_from_slice(b" xmlns:");
+                        write_name_bytes(out, pfx, ascii_charrefs);
+                        out.extend_from_slice(b"=\"");
+                    }
+                    write_escaped_bytes(out, uri, true, ascii_charrefs);
+                    out.push(b'"');
+                }
+
+                // Attributes.
+                for &a in t.elem_attrs(n) {
+                    out.push(b' ');
+                    write_name_bytes(
+                        out,
+                        a.raw_name_in(self.input, &t.owned_strings),
+                        ascii_charrefs,
+                    );
+                    out.extend_from_slice(b"=\"");
+                    write_escaped_bytes(
+                        out,
+                        a.value_str(self.input, &t.owned_strings),
+                        true,
+                        ascii_charrefs,
+                    );
+                    out.push(b'"');
+                }
+
+                // Inherited root namespace declarations (appended at end of start
+                // tag, matching `open_tag_end` + `insert_str` byte-for-byte!).
+                for &(pfx, uri) in extra_root_ns {
+                    if pfx.is_empty() {
+                        out.extend_from_slice(b" xmlns=\"");
+                    } else {
+                        out.extend_from_slice(b" xmlns:");
+                        write_name_bytes(out, pfx, ascii_charrefs);
+                        out.extend_from_slice(b"=\"");
+                    }
+                    write_escaped_bytes(out, uri, true, ascii_charrefs);
+                    out.push(b'"');
+                }
+
+                if n.first_child == IDX_NONE {
+                    if opts.expand_empty_elements {
+                        out.extend_from_slice(b"></");
+                        write_name_bytes(out, raw_name, ascii_charrefs);
+                        out.push(b'>');
+                    } else {
+                        out.extend_from_slice(b"/>");
+                    }
+                } else {
+                    out.push(b'>');
+                    let element_only = opts.indent.is_some() && {
+                        let mut only = true;
+                        let mut c = n.first_child;
+                        while c != IDX_NONE {
+                            let ck = t.nodes[c as usize].kind;
+                            if ck == KIND_TEXT || ck == KIND_CDATA {
+                                only = false;
+                                break;
+                            }
+                            c = t.nodes[c as usize].next_sibling;
+                        }
+                        only
+                    };
+                    if element_only {
+                        out.push(b'\n');
+                    }
+                    let mut c = n.first_child;
+                    while c != IDX_NONE {
+                        self.write_compact_node_to_bytes(
+                            t,
+                            c,
+                            out,
+                            opts,
+                            depth + 1,
+                            element_only,
+                            &[],
+                            ascii_charrefs,
+                        );
+                        c = t.nodes[c as usize].next_sibling;
+                    }
+                    if element_only {
+                        if let Some(ref indent) = opts.indent {
+                            let ib = indent.as_bytes();
+                            for _ in 0..depth {
+                                out.extend_from_slice(ib);
+                            }
+                        }
+                    }
+                    out.extend_from_slice(b"</");
+                    write_name_bytes(out, raw_name, ascii_charrefs);
+                    out.push(b'>');
+                }
+                if indent_self {
+                    out.push(b'\n');
+                }
+            }
+            KIND_TEXT => {
+                write_escaped_bytes(out, t.text_str(n, self.input), false, ascii_charrefs);
+            }
+            KIND_CDATA => {
+                out.extend_from_slice(b"<![CDATA[");
+                let content = crate::writer::split_cdata_content(t.text_str(n, self.input));
+                if ascii_charrefs {
+                    write_ascii_charrefs_into(&content, out);
+                } else {
+                    out.extend_from_slice(content.as_bytes());
+                }
+                out.extend_from_slice(b"]]>");
+            }
+            KIND_COMMENT => {
+                if indent_self {
+                    if let Some(ref indent) = opts.indent {
+                        let ib = indent.as_bytes();
+                        for _ in 0..depth {
+                            out.extend_from_slice(ib);
+                        }
+                    }
+                }
+                out.extend_from_slice(b"<!--");
+                let content = crate::writer::sanitize_comment_content(t.text_str(n, self.input));
+                if ascii_charrefs {
+                    write_ascii_charrefs_into(&content, out);
+                } else {
+                    out.extend_from_slice(content.as_bytes());
+                }
+                out.extend_from_slice(b"-->");
+                if indent_self {
+                    out.push(b'\n');
+                }
+            }
+            KIND_PI => {
+                if indent_self {
+                    if let Some(ref indent) = opts.indent {
+                        let ib = indent.as_bytes();
+                        for _ in 0..depth {
+                            out.extend_from_slice(ib);
+                        }
+                    }
+                }
+                let target = crate::writer::sanitize_pi_target(t.pi_target_str(n, self.input));
+                out.extend_from_slice(b"<?");
+                write_name_bytes(out, &target, ascii_charrefs);
+                if let Some(data) = t.pi_data_str(n, self.input) {
+                    let sdata = crate::writer::sanitize_pi_data(data);
+                    out.push(b' ');
+                    if ascii_charrefs {
+                        write_ascii_charrefs_into(&sdata, out);
+                    } else {
+                        out.extend_from_slice(sdata.as_bytes());
+                    }
+                }
+                out.extend_from_slice(b"?>");
+                if indent_self {
+                    out.push(b'\n');
+                }
+            }
+            KIND_DOCUMENT => {
+                let mut c = n.first_child;
+                while c != IDX_NONE {
+                    self.write_compact_node_to_bytes(
+                        t,
+                        c,
+                        out,
+                        opts,
+                        depth,
+                        indent_self,
+                        &[],
+                        ascii_charrefs,
+                    );
+                    c = t.nodes[c as usize].next_sibling;
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Collect the namespace bindings in scope at `id` from its ancestors (not
@@ -3492,6 +5440,562 @@ fn write_escaped_text(out: &mut dyn fmt::Write, s: &str) -> fmt::Result {
 fn write_escaped_attr(out: &mut dyn fmt::Write, s: &str) -> fmt::Result {
     // Run-based; see write_escaped_text above.
     crate::writer::write_escaped_run_dyn(out, s, true)
+}
+
+#[inline(always)]
+fn push_decimal_charref(out: &mut Vec<u8>, ch: char) {
+    let mut code = ch as u32;
+    let mut digits = [0u8; 10];
+    let mut len = 0usize;
+    if code == 0 {
+        digits[0] = b'0';
+        len = 1;
+    } else {
+        while code > 0 {
+            digits[len] = b'0' + (code % 10) as u8;
+            code /= 10;
+            len += 1;
+        }
+    }
+    out.extend_from_slice(b"&#");
+    while len > 0 {
+        len -= 1;
+        out.push(digits[len]);
+    }
+    out.push(b';');
+}
+
+#[inline]
+fn write_ascii_charrefs_into(s: &str, out: &mut Vec<u8>) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let start = i;
+        while i + 8 <= bytes.len() {
+            let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+            if word & 0x8080_8080_8080_8080 != 0 {
+                break;
+            }
+            i += 8;
+        }
+        while i < bytes.len() && bytes[i] < 0x80 {
+            i += 1;
+        }
+        if i > start {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        push_decimal_charref(out, ch);
+        i += ch.len_utf8();
+    }
+}
+
+/// 256-byte L1-resident LUT: 1 iff byte passes through unescaped in XML text.
+const TEXT_SAFE_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0x20usize;
+    while i < 0x80 {
+        t[i] = 1;
+        i += 1;
+    }
+    t[b'\t' as usize] = 1;
+    t[b'\n' as usize] = 1;
+    t[b'&' as usize] = 0;
+    t[b'<' as usize] = 0;
+    t[b'>' as usize] = 0;
+    t
+};
+
+/// 256-byte L1-resident LUT: 1 iff byte passes through unescaped in double-quoted XML attributes.
+const ATTR_SAFE_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0x20usize;
+    while i < 0x80 {
+        t[i] = 1;
+        i += 1;
+    }
+    t[b'&' as usize] = 0;
+    t[b'<' as usize] = 0;
+    t[b'>' as usize] = 0;
+    t[b'"' as usize] = 0;
+    t
+};
+
+/// Register-resident byte writer wrapping `&mut Vec<u8>` to avoid reloading
+/// `ptr`/`len`/`cap` and branching on every tiny token (`<`, `>`, `="`, etc.).
+struct FastBuf<'b> {
+    vec: &'b mut Vec<u8>,
+    ptr: *mut u8,
+    len: usize,
+    cap: usize,
+}
+
+impl<'b> FastBuf<'b> {
+    #[inline(always)]
+    fn new(vec: &'b mut Vec<u8>) -> Self {
+        let ptr = vec.as_mut_ptr();
+        let len = vec.len();
+        let cap = vec.capacity();
+        FastBuf { vec, ptr, len, cap }
+    }
+
+    #[inline(always)]
+    fn flush(&mut self) {
+        // SAFETY: `self.len <= self.cap` and `0..self.len` are initialized.
+        unsafe {
+            self.vec.set_len(self.len);
+        }
+    }
+
+    #[inline(always)]
+    fn reload(&mut self) {
+        self.ptr = self.vec.as_mut_ptr();
+        self.len = self.vec.len();
+        self.cap = self.vec.capacity();
+    }
+
+    #[inline(always)]
+    fn ensure(&mut self, extra: usize) {
+        if self.cap - self.len < extra {
+            self.grow(extra);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, extra: usize) {
+        self.flush();
+        self.vec.reserve(extra.max(self.len / 2).max(256));
+        self.reload();
+    }
+
+    #[inline(always)]
+    unsafe fn put_byte(&mut self, b: u8) {
+        *self.ptr.add(self.len) = b;
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    unsafe fn put_bytes(&mut self, s: &[u8]) {
+        std::ptr::copy_nonoverlapping(s.as_ptr(), self.ptr.add(self.len), s.len());
+        self.len += s.len();
+    }
+
+    #[inline(always)]
+    unsafe fn put_decimal_charref(&mut self, ch: char) {
+        let mut n = ch as u32;
+        let mut digits = [0u8; 10];
+        let mut idx = 10usize;
+        while n > 0 {
+            idx -= 1;
+            digits[idx] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        let dlen = 10 - idx;
+        self.ensure(dlen + 3);
+        self.put_byte(b'&');
+        self.put_byte(b'#');
+        self.put_bytes(&digits[idx..10]);
+        self.put_byte(b';');
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn write_ascii_charrefs(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let start = i;
+            while i < bytes.len() && bytes[i] < 0x80 {
+                i += 1;
+            }
+            if i > start {
+                let run = &bytes[start..i];
+                self.ensure(run.len());
+                self.put_bytes(run);
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let ch = s[i..].chars().next().unwrap();
+            self.put_decimal_charref(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn write_escaped_dispatch<
+        const IS_ATTR: bool,
+        const ASCII: bool,
+        const USE_AVX2: bool,
+    >(
+        &mut self,
+        s: &str,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if USE_AVX2 {
+            self.write_escaped_avx2::<IS_ATTR, ASCII>(s);
+            return;
+        }
+        self.write_escaped_scalar::<IS_ATTR, ASCII>(s);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn write_escaped_avx2<const IS_ATTR: bool, const ASCII: bool>(&mut self, s: &str) {
+        use std::arch::x86_64::*;
+
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        if len == 0 {
+            return;
+        }
+        let lut = if IS_ATTR {
+            &ATTR_SAFE_LUT
+        } else {
+            &TEXT_SAFE_LUT
+        };
+        let mut i = 0usize;
+        loop {
+            let start = i;
+            if len - i >= 32 {
+                let v_20 = _mm256_set1_epi8(0x20);
+                let v_amp = _mm256_set1_epi8(b'&' as i8);
+                let v_lt = _mm256_set1_epi8(b'<' as i8);
+                let v_gt = _mm256_set1_epi8(b'>' as i8);
+                if IS_ATTR {
+                    let v_quot = _mm256_set1_epi8(b'"' as i8);
+                    while i + 32 <= len {
+                        let chunk = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
+                        let lt_20 = _mm256_cmpgt_epi8(v_20, chunk);
+                        let delims = _mm256_or_si256(
+                            _mm256_or_si256(
+                                _mm256_cmpeq_epi8(chunk, v_amp),
+                                _mm256_cmpeq_epi8(chunk, v_lt),
+                            ),
+                            _mm256_or_si256(
+                                _mm256_cmpeq_epi8(chunk, v_gt),
+                                _mm256_cmpeq_epi8(chunk, v_quot),
+                            ),
+                        );
+                        let mask = _mm256_movemask_epi8(_mm256_or_si256(lt_20, delims)) as u32;
+                        if mask != 0 {
+                            i += mask.trailing_zeros() as usize;
+                            break;
+                        }
+                        i += 32;
+                    }
+                } else {
+                    let v_tab = _mm256_set1_epi8(0x09);
+                    let v_lf = _mm256_set1_epi8(0x0A);
+                    while i + 64 <= len {
+                        let c0 = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
+                        let c1 = _mm256_loadu_si256(bytes.as_ptr().add(i + 32) as *const __m256i);
+                        let lt0 = _mm256_cmpgt_epi8(v_20, c0);
+                        let a0 = _mm256_or_si256(
+                            _mm256_cmpeq_epi8(c0, v_tab),
+                            _mm256_cmpeq_epi8(c0, v_lf),
+                        );
+                        let bad0 = _mm256_or_si256(
+                            _mm256_andnot_si256(a0, lt0),
+                            _mm256_or_si256(
+                                _mm256_or_si256(
+                                    _mm256_cmpeq_epi8(c0, v_amp),
+                                    _mm256_cmpeq_epi8(c0, v_lt),
+                                ),
+                                _mm256_cmpeq_epi8(c0, v_gt),
+                            ),
+                        );
+                        let lt1 = _mm256_cmpgt_epi8(v_20, c1);
+                        let a1 = _mm256_or_si256(
+                            _mm256_cmpeq_epi8(c1, v_tab),
+                            _mm256_cmpeq_epi8(c1, v_lf),
+                        );
+                        let bad1 = _mm256_or_si256(
+                            _mm256_andnot_si256(a1, lt1),
+                            _mm256_or_si256(
+                                _mm256_or_si256(
+                                    _mm256_cmpeq_epi8(c1, v_amp),
+                                    _mm256_cmpeq_epi8(c1, v_lt),
+                                ),
+                                _mm256_cmpeq_epi8(c1, v_gt),
+                            ),
+                        );
+                        if _mm256_movemask_epi8(_mm256_or_si256(bad0, bad1)) == 0 {
+                            i += 64;
+                            continue;
+                        }
+                        let m0 = _mm256_movemask_epi8(bad0) as u32;
+                        if m0 != 0 {
+                            i += m0.trailing_zeros() as usize;
+                        } else {
+                            let m1 = _mm256_movemask_epi8(bad1) as u32;
+                            i += 32 + m1.trailing_zeros() as usize;
+                        }
+                        break;
+                    }
+                    while i + 32 <= len {
+                        let chunk = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
+                        let lt_20 = _mm256_cmpgt_epi8(v_20, chunk);
+                        let allowed = _mm256_or_si256(
+                            _mm256_cmpeq_epi8(chunk, v_tab),
+                            _mm256_cmpeq_epi8(chunk, v_lf),
+                        );
+                        let bad = _mm256_andnot_si256(allowed, lt_20);
+                        let delims = _mm256_or_si256(
+                            _mm256_or_si256(
+                                _mm256_cmpeq_epi8(chunk, v_amp),
+                                _mm256_cmpeq_epi8(chunk, v_lt),
+                            ),
+                            _mm256_cmpeq_epi8(chunk, v_gt),
+                        );
+                        let mask = _mm256_movemask_epi8(_mm256_or_si256(bad, delims)) as u32;
+                        if mask != 0 {
+                            i += mask.trailing_zeros() as usize;
+                            break;
+                        }
+                        i += 32;
+                    }
+                }
+            }
+            while i < len && *lut.get_unchecked(*bytes.get_unchecked(i) as usize) != 0 {
+                i += 1;
+            }
+            if i > start {
+                let run = i - start;
+                self.ensure(run);
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(start),
+                    self.ptr.add(self.len),
+                    run,
+                );
+                self.len += run;
+            }
+            if i >= len {
+                break;
+            }
+            i = self.write_escaped_special::<IS_ATTR, ASCII>(s, bytes, i);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn write_escaped_scalar<const IS_ATTR: bool, const ASCII: bool>(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        if len == 0 {
+            return;
+        }
+        let lut = if IS_ATTR {
+            &ATTR_SAFE_LUT
+        } else {
+            &TEXT_SAFE_LUT
+        };
+        let mut i = 0usize;
+        loop {
+            let start = i;
+            while i < len && *lut.get_unchecked(*bytes.get_unchecked(i) as usize) != 0 {
+                i += 1;
+            }
+            if i > start {
+                let run = i - start;
+                self.ensure(run);
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(start),
+                    self.ptr.add(self.len),
+                    run,
+                );
+                self.len += run;
+            }
+            if i >= len {
+                break;
+            }
+            i = self.write_escaped_special::<IS_ATTR, ASCII>(s, bytes, i);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn write_escaped_special<const IS_ATTR: bool, const ASCII: bool>(
+        &mut self,
+        s: &str,
+        bytes: &[u8],
+        i: usize,
+    ) -> usize {
+        let b = *bytes.get_unchecked(i);
+        if b >= 0x80 {
+            let ch = s[i..].chars().next().unwrap();
+            let n = ch.len_utf8();
+            let valid = crate::parser::is_xml_char(ch);
+            if ASCII {
+                self.put_decimal_charref(if valid { ch } else { '\u{FFFD}' });
+            } else if valid {
+                self.ensure(n);
+                self.put_bytes(&bytes[i..i + n]);
+            } else {
+                self.ensure(3);
+                self.put_bytes("\u{FFFD}".as_bytes());
+            }
+            i + n
+        } else {
+            self.ensure(6);
+            match b {
+                b'&' => self.put_bytes(b"&amp;"),
+                b'<' => self.put_bytes(b"&lt;"),
+                b'>' => self.put_bytes(b"&gt;"),
+                b'\r' => self.put_bytes(b"&#xD;"),
+                b'"' if IS_ATTR => self.put_bytes(b"&quot;"),
+                b'\t' if IS_ATTR => self.put_bytes(b"&#x9;"),
+                b'\n' if IS_ATTR => self.put_bytes(b"&#xA;"),
+                _ => {
+                    if ASCII {
+                        self.put_decimal_charref('\u{FFFD}');
+                    } else {
+                        self.put_bytes("\u{FFFD}".as_bytes());
+                    }
+                }
+            }
+            i + 1
+        }
+    }
+}
+
+impl Drop for FastBuf<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Returns `true` when `raw` (with precomputed `colon` offset or `COLON_NONE`)
+/// is a valid XML QName (`NCName` or `NCName:NCName`).
+#[inline]
+fn is_valid_compact_qname(raw: &str, colon: usize) -> bool {
+    if colon == COLON_NONE as usize {
+        crate::writer::is_valid_xml_qname(raw)
+    } else {
+        crate::writer::is_valid_xml_ncname(&raw[..colon])
+            && crate::writer::is_valid_xml_ncname(&raw[colon + 1..])
+    }
+}
+
+/// Returns `true` iff compact element `n` can be serialized directly without
+/// delegating to `write_node_to`:
+/// - its element name does not use the reserved `xmlns:` prefix,
+/// - its element name is a valid XML QName, and
+/// - every attribute name is a valid XML QName (preventing invalid QNames and
+///   duplicate sanitized attribute names from being emitted).
+#[inline]
+fn compact_elem_can_fast_write(t: &CompactTree<'_>, n: CompactNode, input: &str) -> bool {
+    let raw_name = t.elem_raw_name(n, input);
+    let colon = n.elem_colon_off();
+    if colon == 5 && raw_name.starts_with("xmlns:") {
+        return false;
+    }
+    if !is_valid_compact_qname(raw_name, colon as usize) {
+        return false;
+    }
+    for &a in t.elem_attrs(n) {
+        let a_raw = a.raw_name_in(input, &t.owned_strings);
+        let a_col = a.colon_off();
+        let a_col_usize = if a_col == 0xFF {
+            COLON_NONE as usize
+        } else {
+            a_col as usize
+        };
+        if !is_valid_compact_qname(a_raw, a_col_usize) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(always)]
+fn write_name_bytes(out: &mut Vec<u8>, s: &str, ascii_charrefs: bool) {
+    if !ascii_charrefs || s.is_ascii() {
+        out.extend_from_slice(s.as_bytes());
+    } else {
+        write_ascii_charrefs_into(s, out);
+    }
+}
+
+/// Write XML-escaped text or attribute bytes directly into `out`, using SIMD
+/// run scanning and optional inline ASCII decimal character references.
+#[inline]
+fn write_escaped_bytes(out: &mut Vec<u8>, s: &str, is_attr: bool, ascii_charrefs: bool) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let run = crate::simd::scan_escape_run(&bytes[i..], is_attr);
+        if run > 0 {
+            out.extend_from_slice(&bytes[i..i + run]);
+            i += run;
+            if i >= bytes.len() {
+                break;
+            }
+        }
+        let b = bytes[i];
+        if b >= 0x80 {
+            let ch = s[i..].chars().next().unwrap();
+            let n = ch.len_utf8();
+            let valid = crate::parser::is_xml_char(ch);
+            if ascii_charrefs {
+                push_decimal_charref(out, if valid { ch } else { '\u{FFFD}' });
+            } else if valid {
+                out.extend_from_slice(&bytes[i..i + n]);
+            } else {
+                out.extend_from_slice("\u{FFFD}".as_bytes());
+            }
+            i += n;
+        } else {
+            match b {
+                b'&' => out.extend_from_slice(b"&amp;"),
+                b'<' => out.extend_from_slice(b"&lt;"),
+                b'>' => out.extend_from_slice(b"&gt;"),
+                b'\r' => out.extend_from_slice(b"&#xD;"),
+                b'"' if is_attr => out.extend_from_slice(b"&quot;"),
+                b'\t' if is_attr => out.extend_from_slice(b"&#x9;"),
+                b'\n' if is_attr => out.extend_from_slice(b"&#xA;"),
+                _ => {
+                    if ascii_charrefs {
+                        push_decimal_charref(out, '\u{FFFD}');
+                    } else {
+                        out.extend_from_slice("\u{FFFD}".as_bytes());
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+fn find_open_tag_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &c) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'>' => {
+                    return Some(if i > 0 && bytes[i - 1] == b'/' {
+                        i - 1
+                    } else {
+                        i
+                    })
+                }
+                _ => {}
+            },
+        }
+    }
+    None
 }
 
 /// Adapter that allows writing to an `io::Write` via the `fmt::Write` trait.

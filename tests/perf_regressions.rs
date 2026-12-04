@@ -114,3 +114,66 @@ fn streamed_axis_filtering_preserves_visit_budgets() {
         .unwrap();
     assert_eq!(nodes.len(), 2);
 }
+
+#[test]
+fn compact_ns_decl_lookup_handles_many_siblings() {
+    // Regression: `CompactTree::elem_ns_decls` must use binary search rather than
+    // a linear scan over `ns_decl_ranges`, avoiding O(N^2) work when many
+    // siblings declare namespaces during serialization, materialization, and
+    // promotion.
+    let count = 4_000usize;
+    let mut xml = String::with_capacity(count * 48 + 16);
+    xml.push_str("<root>");
+    for i in 0..count {
+        if i % 2 == 0 {
+            xml.push_str(&format!(r#"<item xmlns:p="urn:shared" p:i="{i}"/>"#));
+        } else {
+            xml.push_str(&format!(r#"<plain i="{i}"/>"#));
+        }
+    }
+    xml.push_str("</root>");
+
+    let doc = parse(&xml).unwrap();
+    assert!(doc.is_compact());
+    let root = doc.document_element().unwrap();
+    let children = doc.children(root);
+    assert_eq!(children.len(), count);
+
+    for idx in [0, 1, count / 2, count / 2 + 1, count - 2, count - 1] {
+        let mut decls = Vec::new();
+        doc.for_each_ns_decl(children[idx], |p, u| decls.push((p, u)));
+        if idx % 2 == 0 {
+            assert_eq!(decls, vec![("p", "urn:shared")]);
+        } else {
+            assert!(decls.is_empty());
+        }
+    }
+
+    // Serialization, materialization, and promotion all exercise `elem_ns_decls`.
+    let serialized = doc.to_xml();
+    assert_eq!(serialized, xml);
+
+    let last_decl = doc.element(children[count - 2]).unwrap();
+    assert_eq!(last_decl.namespace_declarations.len(), 1);
+    assert_eq!(last_decl.namespace_declarations[0].0.as_ref(), "p");
+    assert_eq!(last_decl.namespace_declarations[0].1.as_ref(), "urn:shared");
+
+    let mut promoted = doc.clone();
+    promoted.element_mut(root).unwrap().set_attribute(
+        uppsala::QName::local("promoted"),
+        std::borrow::Cow::Borrowed("yes"),
+    );
+    assert!(!promoted.is_compact());
+    let promoted_last = promoted.element(children[count - 2]).unwrap();
+    assert_eq!(promoted_last.namespace_declarations.len(), 1);
+    assert_eq!(promoted_last.namespace_declarations[0].0.as_ref(), "p");
+    assert_eq!(
+        promoted_last.namespace_declarations[0].1.as_ref(),
+        "urn:shared"
+    );
+    assert!(promoted
+        .element(children[count - 1])
+        .unwrap()
+        .namespace_declarations
+        .is_empty());
+}
