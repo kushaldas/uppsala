@@ -1545,3 +1545,114 @@ fn xsd_simple_type_rejects_unbound_unresolved_and_cyclic_references() {
         );
     }
 }
+
+#[test]
+fn xsd_nested_redefine_simple_type_preserves_chain() {
+    // Regression (PR #79 review): nested redefines of the same simpleType must
+    // allocate distinct saved-base keys rather than overwriting `__redefine_base_T`
+    // and creating a false cycle.
+    let dir = import_test_dir("nested_redefine_simple");
+    std::fs::write(
+        dir.join("base.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:simpleType name="T">
+               <xs:restriction base="xs:integer">
+                 <xs:minInclusive value="1"/>
+               </xs:restriction>
+             </xs:simpleType>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("mid.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:redefine schemaLocation="base.xsd">
+               <xs:simpleType name="T">
+                 <xs:restriction base="T">
+                   <xs:maxInclusive value="100"/>
+                 </xs:restriction>
+               </xs:simpleType>
+             </xs:redefine>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    let top_path = dir.join("top.xsd");
+    let top_xml = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:redefine schemaLocation="mid.xsd">
+               <xs:simpleType name="T">
+                 <xs:restriction base="T">
+                   <xs:minInclusive value="10"/>
+                 </xs:restriction>
+               </xs:simpleType>
+             </xs:redefine>
+             <xs:element name="n" type="T"/>
+           </xs:schema>"#;
+    std::fs::write(&top_path, top_xml).unwrap();
+
+    let doc = parse(top_xml).unwrap();
+    let validator =
+        uppsala::XsdValidator::from_schema_with_base_path(&doc, Some(&top_path)).unwrap();
+
+    assert!(validator.validate(&parse("<n>10</n>").unwrap()).is_empty());
+    assert!(validator.validate(&parse("<n>100</n>").unwrap()).is_empty());
+    assert!(!validator.validate(&parse("<n>5</n>").unwrap()).is_empty());
+    assert!(!validator.validate(&parse("<n>101</n>").unwrap()).is_empty());
+    assert!(!validator.validate(&parse("<n>abc</n>").unwrap()).is_empty());
+}
+
+#[test]
+fn xsd_inline_base_restriction_enforces_both_enumerations() {
+    // Regression (PR #79 review): an outer restriction's `<enumeration>` must
+    // not merge into the inner anonymous base's `Facet::Enumeration`; both
+    // constraints must be enforced (intersection, not union).
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="color">
+               <xs:simpleType>
+                 <xs:restriction>
+                   <xs:simpleType>
+                     <xs:restriction base="xs:string">
+                       <xs:enumeration value="red"/>
+                       <xs:enumeration value="blue"/>
+                     </xs:restriction>
+                   </xs:simpleType>
+                   <xs:enumeration value="red"/>
+                 </xs:restriction>
+               </xs:simpleType>
+             </xs:element>
+             <xs:element name="narrow">
+               <xs:simpleType>
+                 <xs:restriction>
+                   <xs:simpleType>
+                     <xs:restriction base="xs:string">
+                       <xs:enumeration value="red"/>
+                       <xs:enumeration value="blue"/>
+                     </xs:restriction>
+                   </xs:simpleType>
+                   <xs:enumeration value="red"/>
+                   <xs:enumeration value="green"/>
+                 </xs:restriction>
+               </xs:simpleType>
+             </xs:element>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
+
+    assert!(validator
+        .validate(&parse("<color>red</color>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<color>blue</color>").unwrap())
+        .is_empty());
+
+    assert!(validator
+        .validate(&parse("<narrow>red</narrow>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<narrow>blue</narrow>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<narrow>green</narrow>").unwrap())
+        .is_empty());
+}

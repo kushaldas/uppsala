@@ -20,7 +20,7 @@
 //! 5. **`reresolve_types_after_redefine`** updates complex types whose
 //!    group or attributeGroup references may have changed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -617,6 +617,29 @@ fn chameleon_fixup_particles(particles: &mut [Particle], target_ns: &Option<Stri
     }
 }
 
+/// Allocate an unused synthetic key for saving the pre-redefinition version of
+/// a self-referencing `simpleType` or `complexType` in `xs:redefine`.
+/// Nested redefines of the same type each get a distinct key so an outer
+/// redefine never overwrites an inner redefine's saved base.
+fn alloc_redefine_base_key(
+    types: &HashMap<(Option<String>, String), TypeDef>,
+    target_ns: &Option<String>,
+    name: &str,
+) -> (Option<String>, String) {
+    let first = (target_ns.clone(), format!("__redefine_base_{name}"));
+    if !types.contains_key(&first) {
+        return first;
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = (target_ns.clone(), format!("__redefine_base_{name}_{n}"));
+        if !types.contains_key(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 /// Process inline redefinition children within an `xs:redefine` element.
 ///
 /// Handles `simpleType`, `complexType`, `group`, and `attributeGroup` redefinitions.
@@ -647,8 +670,11 @@ fn process_redefine_children(
                             // type's `base_type_ref` at it.
                             if let Some(ref base) = st.base_type_ref {
                                 if base.1 == name && base.0 == target_ns {
-                                    let old_key =
-                                        (target_ns.clone(), format!("__redefine_base_{}", name));
+                                    let old_key = alloc_redefine_base_key(
+                                        &validator.types,
+                                        &target_ns,
+                                        &name,
+                                    );
                                     if let Some(old_td) = validator.types.get(&key).cloned() {
                                         validator.types.insert(old_key.clone(), old_td);
                                     }
@@ -684,7 +710,7 @@ fn process_redefine_children(
                             if let Some(ref base) = ct.base_type {
                                 if base.1 == *name && base.0 == target_ns {
                                     let old_key =
-                                        (target_ns.clone(), format!("__redefine_base_{}", name));
+                                        alloc_redefine_base_key(&validator.types, &target_ns, name);
                                     if let Some(old_td) = validator.types.get(&key).cloned() {
                                         validator.types.insert(old_key.clone(), old_td);
                                     }

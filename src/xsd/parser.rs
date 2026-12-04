@@ -1412,7 +1412,11 @@ pub(super) fn parse_simple_type(
                     }
                 }
 
-                // Parse facets
+                // Parse this restriction's own facets separately before
+                // combining with any inherited inline-base facets so sibling
+                // `<enumeration>` elements merge with each other without
+                // merging into an inherited `Facet::Enumeration`.
+                let mut own_facets = Vec::new();
                 for facet_child in doc.children(child) {
                     if let Some(NodeKind::Element(facet_elem)) = doc.node_kind(facet_child) {
                         if !is_xs_element(facet_elem) {
@@ -1423,49 +1427,49 @@ pub(super) fn parse_simple_type(
                         match facet_elem.name.local_name.as_ref() {
                             "minLength" => {
                                 if let Ok(n) = value.parse() {
-                                    facets.push(Facet::MinLength(n));
+                                    own_facets.push(Facet::MinLength(n));
                                 }
                             }
                             "maxLength" => {
                                 if let Ok(n) = value.parse() {
-                                    facets.push(Facet::MaxLength(n));
+                                    own_facets.push(Facet::MaxLength(n));
                                 }
                             }
                             "length" => {
                                 if let Ok(n) = value.parse() {
-                                    facets.push(Facet::Length(n));
+                                    own_facets.push(Facet::Length(n));
                                 }
                             }
                             "pattern" => {
-                                facets.push(Facet::Pattern(value));
+                                own_facets.push(Facet::Pattern(value));
                             }
                             "enumeration" => {
-                                // Collect all enumerations
-                                if let Some(Facet::Enumeration(ref mut vals)) = facets
+                                // Collect all sibling enumerations in this restriction step
+                                if let Some(Facet::Enumeration(ref mut vals)) = own_facets
                                     .iter_mut()
                                     .find(|f| matches!(f, Facet::Enumeration(_)))
                                 {
                                     vals.push(value);
                                 } else {
-                                    facets.push(Facet::Enumeration(vec![value]));
+                                    own_facets.push(Facet::Enumeration(vec![value]));
                                 }
                             }
-                            "minInclusive" => facets.push(Facet::MinInclusive(value)),
-                            "maxInclusive" => facets.push(Facet::MaxInclusive(value)),
-                            "minExclusive" => facets.push(Facet::MinExclusive(value)),
-                            "maxExclusive" => facets.push(Facet::MaxExclusive(value)),
+                            "minInclusive" => own_facets.push(Facet::MinInclusive(value)),
+                            "maxInclusive" => own_facets.push(Facet::MaxInclusive(value)),
+                            "minExclusive" => own_facets.push(Facet::MinExclusive(value)),
+                            "maxExclusive" => own_facets.push(Facet::MaxExclusive(value)),
                             "totalDigits" => {
                                 if let Ok(n) = value.parse() {
-                                    facets.push(Facet::TotalDigits(n));
+                                    own_facets.push(Facet::TotalDigits(n));
                                 }
                             }
                             "fractionDigits" => {
                                 if let Ok(n) = value.parse() {
-                                    facets.push(Facet::FractionDigits(n));
+                                    own_facets.push(Facet::FractionDigits(n));
                                 }
                             }
                             "whiteSpace" => {
-                                facets.push(Facet::WhiteSpace(match value.as_str() {
+                                own_facets.push(Facet::WhiteSpace(match value.as_str() {
                                     "preserve" => WhiteSpaceHandling::Preserve,
                                     "replace" => WhiteSpaceHandling::Replace,
                                     "collapse" => WhiteSpaceHandling::Collapse,
@@ -1476,6 +1480,7 @@ pub(super) fn parse_simple_type(
                         }
                     }
                 }
+                facets.extend(own_facets);
             }
         }
     }
