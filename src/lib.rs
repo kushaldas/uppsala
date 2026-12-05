@@ -101,6 +101,8 @@
 
 use std::borrow::Cow;
 
+/// Streaming Canonical XML 1.0 over compact and mutable DOM arenas.
+pub mod c14n;
 /// Compact flat-arena DOM storage for parsed documents.
 mod compact;
 /// Arena-based DOM representation of XML documents.
@@ -135,6 +137,7 @@ pub mod xsd_regex;
 /// XSLT 1.0 transformation engine.
 pub mod xslt;
 
+pub use c14n::{C14nStreamOptions, C14nStreamResult};
 pub use dom::{
     Attribute, ChildrenIter, Document, Element, NodeId, NodeKind, NodeKindTag,
     ProcessingInstruction, QName, XmlDeclaration, XmlWriteOptions, COMPACT_NS_NONE,

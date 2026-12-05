@@ -388,6 +388,9 @@ pub(crate) struct CompactTree<'a> {
     /// `write_node_to` (parsed intact trees and compact-aggregated trees
     /// without conflicting default-namespace scope).
     pub compact_serializable: bool,
+    /// Bitmask of miscellaneous node kinds present in this tree:
+    /// bit 0 (`1`) = Comment, bit 1 (`2`) = CData, bit 2 (`4`) = ProcessingInstruction.
+    pub present_misc_kinds: u8,
     /// On-demand per-node `NodeKind<'a>` view cache for `Document::node_kind`
     /// and `Document::element`. Never allocated unless those methods are called.
     ///
@@ -414,6 +417,7 @@ impl<'a> Clone for CompactTree<'a> {
             has_source_ranges: self.has_source_ranges,
             preorder_contiguous: self.preorder_contiguous,
             compact_serializable: self.compact_serializable,
+            present_misc_kinds: self.present_misc_kinds,
             view_cache: OnceLock::new(),
         }
     }
@@ -452,6 +456,7 @@ impl<'a> CompactTree<'a> {
             has_source_ranges: true,
             preorder_contiguous: true,
             compact_serializable: true,
+            present_misc_kinds: 0,
             view_cache: OnceLock::new(),
         }
     }
@@ -752,7 +757,10 @@ impl<'a> CompactTree<'a> {
 
     /// Import a contiguous compact subtree `src_id..end` from `src` into `self`,
     /// optionally appending `extra_root_ns` declarations onto the imported root
-    /// and optionally linking the imported root as the last child of `append_to`.
+    /// Import a subtree from another `CompactTree` into `self` without
+    /// promoting either tree to `Mutable`, linking the imported root as the
+    /// last child (`prepend == false`) or first child (`prepend == true`) of
+    /// `link_parent`.
     /// Returns the new root's `NodeId` index in `self`, or `None` if compact
     /// import is not applicable (overflow, non-contiguous, virtual attrs present).
     pub(crate) fn import_subtree_from(
@@ -763,14 +771,35 @@ impl<'a> CompactTree<'a> {
         extra_root_ns: &[(&str, &str)],
         append_to: Option<usize>,
     ) -> Option<usize> {
+        self.import_subtree_from_mode(src, src_input, src_id, extra_root_ns, append_to, false)
+    }
+
+    pub(crate) fn import_subtree_from_mode(
+        &mut self,
+        src: &CompactTree<'_>,
+        src_input: &str,
+        src_id: usize,
+        extra_root_ns: &[(&str, &str)],
+        link_parent: Option<usize>,
+        prepend: bool,
+    ) -> Option<usize> {
         let saved_nodes = self.nodes.len();
         let saved_attrs = self.attrs.len();
         let saved_ns_decls = self.ns_decls.len();
         let saved_ns_ranges = self.ns_decl_ranges.len();
         let saved_owned = self.owned_strings.len();
         let saved_pi = self.pi_data.len();
-        let res = self.import_subtree_from_inner(src, src_input, src_id, extra_root_ns, append_to);
-        if res.is_none() {
+        let res = self.import_subtree_from_inner(
+            src,
+            src_input,
+            src_id,
+            extra_root_ns,
+            link_parent,
+            prepend,
+        );
+        if res.is_some() {
+            self.present_misc_kinds |= src.present_misc_kinds;
+        } else {
             self.nodes.truncate(saved_nodes);
             self.attrs.truncate(saved_attrs);
             self.ns_decls.truncate(saved_ns_decls);
@@ -788,6 +817,7 @@ impl<'a> CompactTree<'a> {
         src_id: usize,
         extra_root_ns: &[(&str, &str)],
         append_to: Option<usize>,
+        prepend: bool,
     ) -> Option<usize> {
         // Virtual XPath attribute nodes sit at the tail of `self.nodes`.
         if self.tree_node_len as usize != self.nodes.len() {
@@ -1590,34 +1620,72 @@ impl<'a> CompactTree<'a> {
             }
         }
 
-        // Link under `append_to` if requested.
+        // Link under `append_to` if requested (as first child if `prepend`, else last child).
         if let Some(pid) = append_to {
-            // Check whether `pid` lies on the rightmost spine (preserves pre-order contiguity).
-            if self.preorder_contiguous {
-                let mut cur = pid as u32;
-                while cur != IDX_NONE {
-                    if self.nodes[cur as usize].next_sibling != IDX_NONE {
-                        self.preorder_contiguous = false;
-                        break;
-                    }
-                    cur = self.nodes[cur as usize].parent;
-                }
-            }
             let new_root = dst_base as u32;
-            let prev = self.nodes[pid].last_child;
-            self.nodes[pid].last_child = new_root;
-            if prev == IDX_NONE {
+            if prepend {
+                let first = self.nodes[pid].first_child;
+                if first != IDX_NONE {
+                    self.preorder_contiguous = false;
+                } else if self.preorder_contiguous {
+                    let mut cur = pid as u32;
+                    while cur != IDX_NONE {
+                        if self.nodes[cur as usize].next_sibling != IDX_NONE {
+                            self.preorder_contiguous = false;
+                            break;
+                        }
+                        cur = self.nodes[cur as usize].parent;
+                    }
+                }
                 self.nodes[pid].first_child = new_root;
+                if first == IDX_NONE {
+                    self.nodes[pid].last_child = new_root;
+                } else {
+                    self.nodes[first as usize].prev_sibling = new_root;
+                    self.nodes[dst_base].next_sibling = first;
+                }
+                self.nodes[dst_base].parent = pid as u32;
+                self.nodes[dst_base].prev_sibling = IDX_NONE;
             } else {
-                self.nodes[prev as usize].next_sibling = new_root;
+                // Check whether `pid` lies on the rightmost spine (preserves pre-order contiguity).
+                if self.preorder_contiguous {
+                    let mut cur = pid as u32;
+                    while cur != IDX_NONE {
+                        if self.nodes[cur as usize].next_sibling != IDX_NONE {
+                            self.preorder_contiguous = false;
+                            break;
+                        }
+                        cur = self.nodes[cur as usize].parent;
+                    }
+                }
+                let prev = self.nodes[pid].last_child;
+                self.nodes[pid].last_child = new_root;
+                if prev == IDX_NONE {
+                    self.nodes[pid].first_child = new_root;
+                } else {
+                    self.nodes[prev as usize].next_sibling = new_root;
+                }
+                self.nodes[dst_base].parent = pid as u32;
+                self.nodes[dst_base].prev_sibling = prev;
             }
             if matches!(src_root.kind, KIND_ELEMENT | KIND_COMMENT | KIND_PI) {
                 self.nodes[pid].flags |= FLAG_HAS_CONTENT_CHILD;
             }
-            self.nodes[dst_base].parent = pid as u32;
-            self.nodes[dst_base].prev_sibling = prev;
         } else {
             self.preorder_contiguous = dst_base == 1;
+        }
+
+        // If the destination parent (or an ancestor) has a default namespace,
+        // and the imported subtree contains any unprefixed element with no
+        // namespace (`ns_id == NS_NONE`), `write_node_to` would emit `xmlns=""`
+        // so we disable `compact_serializable`.
+        if self.compact_serializable {
+            let src_has_unns_elem = self.nodes[dst_base..]
+                .iter()
+                .any(|n| n.kind == KIND_ELEMENT && n.ns_id == NS_NONE);
+            if src_has_unns_elem {
+                self.compact_serializable = false;
+            }
         }
 
         self.tree_node_len = self.nodes.len() as u32;
@@ -2910,6 +2978,7 @@ impl<'a> CompactParser<'a> {
             }
         };
         let parent = self.current_parent();
+        self.tree.present_misc_kinds |= 1;
         self.tree.push_child(
             parent,
             CompactNode {
@@ -2949,6 +3018,7 @@ impl<'a> CompactParser<'a> {
             }
         };
         let parent = self.current_parent();
+        self.tree.present_misc_kinds |= 2;
         self.tree.push_child(
             parent,
             CompactNode {
@@ -2995,6 +3065,7 @@ impl<'a> CompactParser<'a> {
             None => (0u8, 0u32),
         };
         let parent = self.current_parent();
+        self.tree.present_misc_kinds |= 4;
         self.tree.push_child(
             parent,
             CompactNode {

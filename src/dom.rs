@@ -1678,6 +1678,63 @@ impl<'a> Document<'a> {
         }
     }
 
+    /// Zero-materialization visitor over an element's attributes:
+    /// `(ns_uri, prefix, local_name, value)`.
+    #[inline]
+    pub fn for_each_attribute_full<'d>(
+        &'d self,
+        id: NodeId,
+        mut f: impl FnMut(Option<&'d str>, Option<&'d str>, &'d str, &'d str),
+    ) {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let Some(&n) = t.nodes.get(id.0) else { return };
+                if n.kind != KIND_ELEMENT || n.elem_attr_len() == 0 {
+                    return;
+                }
+                for &a in t.elem_attrs(n) {
+                    let ns_id = a.ns_id();
+                    let ns = if ns_id == NS_NONE {
+                        None
+                    } else {
+                        t.namespaces.get(ns_id as usize).map(|c| c.as_ref())
+                    };
+                    let pfx = a.prefix_in(self.input, &t.owned_strings);
+                    let local = a.local_name_in(self.input, &t.owned_strings);
+                    let val = a.value_str(self.input, &t.owned_strings);
+                    f(ns, pfx, local, val);
+                }
+            }
+            DocStorage::Mutable(nodes) => {
+                if let Some(NodeKind::Element(e)) = nodes.get(id.0).map(|n| &n.kind) {
+                    for a in &e.attributes {
+                        f(
+                            a.name.namespace_uri.as_deref(),
+                            a.name.prefix.as_deref(),
+                            a.name.local_name.as_ref(),
+                            a.value.as_ref(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// O(1) check whether an element has any non-namespace attributes.
+    #[inline]
+    pub fn has_attributes(&self, id: NodeId) -> bool {
+        match &self.storage {
+            DocStorage::Compact(t) => t
+                .nodes
+                .get(id.0)
+                .is_some_and(|n| n.kind == KIND_ELEMENT && n.elem_attr_len() > 0),
+            DocStorage::Mutable(nodes) => matches!(
+                nodes.get(id.0).map(|n| &n.kind),
+                Some(NodeKind::Element(e)) if !e.attributes.is_empty()
+            ),
+        }
+    }
+
     /// Zero-materialization visitor over an element's own namespace declarations: `(prefix, uri)`.
     #[inline]
     pub fn for_each_ns_decl<'d>(&'d self, id: NodeId, mut f: impl FnMut(&'d str, &'d str)) {
@@ -1719,6 +1776,29 @@ impl<'a> Document<'a> {
                 nodes.get(id.0).map(|n| &n.kind),
                 Some(NodeKind::Element(e)) if !e.namespace_declarations.is_empty()
             ),
+        }
+    }
+
+    /// Check whether the document contains any Comment, ProcessingInstruction,
+    /// or CData node matching the requested flags. O(1) on compact parsed trees.
+    #[inline]
+    pub fn has_any_misc_kind(&self, comments: bool, pis: bool, cdata: bool) -> bool {
+        if !comments && !pis && !cdata {
+            return false;
+        }
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let mask = (if comments { 1 } else { 0 })
+                    | (if cdata { 2 } else { 0 })
+                    | (if pis { 4 } else { 0 });
+                (t.present_misc_kinds & mask) != 0
+            }
+            DocStorage::Mutable(nodes) => nodes.iter().any(|n| match n.kind {
+                NodeKind::Comment(_) => comments,
+                NodeKind::ProcessingInstruction(_) => pis,
+                NodeKind::CData(_) => cdata,
+                _ => false,
+            }),
         }
     }
 
@@ -2446,6 +2526,38 @@ impl<'a> Document<'a> {
             self.append_child(pid, new_id);
         }
         Some(new_id)
+    }
+
+    /// Deep-copy `src_id` from `src` and prepend it as the first child of
+    /// `parent`, staying in compact arena storage whenever both documents are
+    /// compact (avoids promoting a large parsed tree to `Mutable`).
+    pub fn import_subtree_prepend(
+        &mut self,
+        src: &Document<'_>,
+        src_id: NodeId,
+        parent: NodeId,
+    ) -> Option<NodeId> {
+        if let (DocStorage::Compact(dst_t), DocStorage::Compact(src_t)) =
+            (&mut self.storage, &src.storage)
+        {
+            if let Some(new_idx) = dst_t.import_subtree_from_mode(
+                src_t,
+                src.input,
+                src_id.0,
+                &[],
+                Some(parent.0),
+                true,
+            ) {
+                self.invalidate_xpath_caches();
+                return Some(NodeId(new_idx));
+            }
+        }
+        let imported = self.import_subtree(src, src_id)?;
+        match self.first_child(parent) {
+            Some(first) => self.insert_before(parent, imported, first),
+            None => self.append_child(parent, imported),
+        }
+        Some(imported)
     }
 
     /// Namespace declarations `id` inherits from element ancestors and does not
@@ -3687,6 +3799,14 @@ impl<'a> Document<'a> {
     /// after a mutation costs only those reallocations, never correctness.
     fn serialized_size_hint(&self, id: NodeId) -> usize {
         if !self.source_hint_valid {
+            if id == self.root {
+                if let DocStorage::Compact(t) = &self.storage {
+                    return t
+                        .owned_strings
+                        .len()
+                        .saturating_add(t.nodes.len().saturating_mul(64));
+                }
+            }
             return 0;
         }
         if id == self.root {
