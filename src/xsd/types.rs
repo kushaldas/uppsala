@@ -394,12 +394,18 @@ pub(crate) struct SimpleTypeDef {
     pub(super) is_list: bool,
     /// For list types, the built-in type of each item.
     pub(super) item_type: Option<BuiltInType>,
-    /// For list types, facets inherited from the item type (when item type is a user-defined simple type).
+    /// For list types with an inline `<xs:list><xs:simpleType>` item type,
+    /// facets declared directly on that inline item simple type.
     pub(super) item_facets: Vec<Facet>,
-    /// Non-builtin base type local name, for resolving list inheritance.
-    pub(super) _base_type_local: Option<String>,
-    /// Non-builtin item type local name, for resolving in post-processing.
-    pub(super) _item_type_local: Option<String>,
+    /// Non-builtin base type expanded QName `(namespace, local_name)`.
+    /// Validated acyclic and resolvable during schema build, then retained so
+    /// validation walks inherited facets via base links without duplicating
+    /// ancestor facet vectors into every derived type.
+    pub(super) base_type_ref: Option<(Option<String>, String)>,
+    /// Non-builtin item type expanded QName `(namespace, local_name)`.
+    /// Validated acyclic and resolvable during schema build, then retained so
+    /// validation walks item-type facets without duplicating them.
+    pub(super) item_type_ref: Option<(Option<String>, String)>,
 }
 
 /// Built-in XSD datatypes.
@@ -476,7 +482,7 @@ pub(crate) enum Facet {
     MaxExclusive(String),
     TotalDigits(usize),
     FractionDigits(usize),
-    WhiteSpace(#[allow(dead_code)] WhiteSpaceHandling),
+    WhiteSpace(WhiteSpaceHandling),
 }
 
 /// Whitespace handling mode for the whiteSpace facet.
@@ -485,7 +491,10 @@ pub(crate) enum Facet {
 /// - `Preserve`: no normalization
 /// - `Replace`: all whitespace characters replaced with spaces
 /// - `Collapse`: replace + collapse consecutive spaces + trim
-#[derive(Debug, Clone)]
+///
+/// Variant ordering matches XSD restriction strength:
+/// `Preserve < Replace < Collapse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum WhiteSpaceHandling {
     Preserve,
     Replace,

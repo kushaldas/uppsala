@@ -1157,3 +1157,1317 @@ fn xsd_simple_content_checks_preserve_complex_content_extensions() {
         }
     }
 }
+
+#[test]
+fn xsd_schema_root_must_be_xs_schema() {
+    // W3C XSD Part 1 §3.1.2: a schema document's root element must be
+    // `{http://www.w3.org/2001/XMLSchema}schema`.
+    for invalid_schema in [
+        r#"<xs:schema xmlns:xs="http://example.com"/>"#,
+        r#"<schema/>"#,
+        r#"<xs:notASchema xmlns:xs="http://www.w3.org/2001/XMLSchema"/>"#,
+        r#"<root/>"#,
+    ] {
+        let doc = parse(invalid_schema).unwrap();
+        let err = match uppsala::XsdValidator::from_schema(&doc) {
+            Err(e) => e,
+            Ok(_) => panic!("expected error for invalid schema: {invalid_schema}"),
+        };
+        assert!(
+            err.to_string()
+                .contains("{http://www.w3.org/2001/XMLSchema}schema"),
+            "unexpected error for {invalid_schema}: {err}"
+        );
+    }
+
+    // Default namespace = XSD namespace is accepted.
+    let default_ns = parse(
+        r#"<schema xmlns="http://www.w3.org/2001/XMLSchema">
+             <element name="n" type="integer"/>
+           </schema>"#,
+    )
+    .unwrap();
+    let v_default = uppsala::XsdValidator::from_schema(&default_ns).unwrap();
+    assert!(v_default.validate(&parse("<n>42</n>").unwrap()).is_empty());
+    assert!(!v_default.validate(&parse("<n>abc</n>").unwrap()).is_empty());
+
+    // Arbitrary non-standard prefix bound to XSD namespace is accepted
+    // (including `restriction/@base` using that prefix).
+    let custom_prefix = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:element name="n">
+               <s:simpleType>
+                 <s:restriction base="s:integer">
+                   <s:minInclusive value="1"/>
+                 </s:restriction>
+               </s:simpleType>
+             </s:element>
+           </s:schema>"#,
+    )
+    .unwrap();
+    let v_custom = uppsala::XsdValidator::from_schema(&custom_prefix).unwrap();
+    assert!(v_custom.validate(&parse("<n>5</n>").unwrap()).is_empty());
+    assert!(!v_custom.validate(&parse("<n>0</n>").unwrap()).is_empty());
+    assert!(!v_custom.validate(&parse("<n>abc</n>").unwrap()).is_empty());
+}
+
+#[test]
+fn xsd_ignores_non_xs_children_with_xs_or_xsd_prefix() {
+    // `xs:` / `xsd:` prefixes bound to a foreign namespace must not be treated
+    // as XSD schema elements, facets, or built-in type references.
+    let schema = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema"
+                     xmlns:xs="http://example.com"
+                     xmlns:xsd="http://example.com">
+             <xs:element name="fake" type="s:string"/>
+             <xsd:element name="fake2" type="s:string"/>
+             <s:element name="item">
+               <s:simpleType>
+                 <s:restriction base="s:string">
+                   <xs:maxLength value="1"/>
+                 </s:restriction>
+               </s:simpleType>
+             </s:element>
+             <s:element name="foreignTyped" type="xs:string"/>
+           </s:schema>"#,
+    )
+    .unwrap();
+    let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
+
+    // Foreign `<xs:element>` / `<xsd:element>` were ignored, not registered.
+    assert!(!validator
+        .validate(&parse("<fake>a</fake>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<fake2>a</fake2>").unwrap())
+        .is_empty());
+
+    // Foreign `<xs:maxLength value="1"/>` was ignored, so longer strings pass.
+    assert!(validator
+        .validate(&parse("<item>longer</item>").unwrap())
+        .is_empty());
+
+    // `type="xs:string"` resolves to `{http://example.com}string`, not built-in string.
+    let errors = validator.validate(&parse("<foreignTyped>hello</foreignTyped>").unwrap());
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("{http://example.com}string")),
+        "expected unresolved foreign type error, got {errors:?}"
+    );
+}
+
+#[test]
+fn xsi_attributes_require_xsi_namespace() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="num" type="xs:integer" nillable="true"/>
+             <xs:element name="val" type="xs:anySimpleType" nillable="true"/>
+             <xs:element name="box" nillable="true">
+               <xs:complexType>
+                 <xs:sequence>
+                   <xs:element name="child" type="xs:string" minOccurs="0"/>
+                 </xs:sequence>
+               </xs:complexType>
+             </xs:element>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
+
+    // Foreign `xsi:*` attributes must NOT be treated as XSI:
+    // - On a complex type, foreign `xsi:*` attributes are rejected as undeclared.
+    // - On a nillable integer, foreign `xsi:nil="true"` does NOT nil the element,
+    //   so empty content fails integer validation.
+    for instance in [
+        r#"<box xmlns:xsi="http://example.com" xsi:bogus="1"/>"#,
+        r#"<box xmlns:xsi="http://example.com" xsi:type="xs:string" xmlns:xs="http://www.w3.org/2001/XMLSchema"/>"#,
+        r#"<box xmlns:xsi="http://example.com" xsi:nil="true"/>"#,
+        r#"<num xmlns:xsi="http://example.com" xsi:nil="true"/>"#,
+    ] {
+        let errors = validator.validate(&parse(instance).unwrap());
+        assert!(
+            !errors.is_empty(),
+            "expected validation error for foreign xsi attribute: {instance}"
+        );
+    }
+
+    // Valid XSI namespace with a non-standard prefix must work for `nil` and `type`.
+    let valid_nil_num =
+        parse(r#"<num xmlns:inst="http://www.w3.org/2001/XMLSchema-instance" inst:nil="true"/>"#)
+            .unwrap();
+    assert!(validator.validate(&valid_nil_num).is_empty());
+
+    let invalid_nil_with_content = parse(
+        r#"<num xmlns:inst="http://www.w3.org/2001/XMLSchema-instance" inst:nil="true">123</num>"#,
+    )
+    .unwrap();
+    assert!(!validator.validate(&invalid_nil_with_content).is_empty());
+
+    let valid_nil_box =
+        parse(r#"<box xmlns:inst="http://www.w3.org/2001/XMLSchema-instance" inst:nil="true"/>"#)
+            .unwrap();
+    assert!(validator.validate(&valid_nil_box).is_empty());
+
+    let valid_type = parse(
+        r#"<val xmlns:inst="http://www.w3.org/2001/XMLSchema-instance"
+                xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                inst:type="xs:integer">123</val>"#,
+    )
+    .unwrap();
+    assert!(validator.validate(&valid_type).is_empty());
+
+    let invalid_type_val = parse(
+        r#"<val xmlns:inst="http://www.w3.org/2001/XMLSchema-instance"
+                xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                inst:type="xs:integer">not-an-int</val>"#,
+    )
+    .unwrap();
+    assert!(!validator.validate(&invalid_type_val).is_empty());
+}
+
+#[test]
+fn xsd_include_and_import_reject_invalid_schema_root() {
+    let dir = import_test_dir("invalid_root");
+    let bad_path = dir.join("bad.xsd");
+    std::fs::write(&bad_path, r#"<xs:schema xmlns:xs="http://example.com"/>"#).unwrap();
+
+    for directive in [
+        r#"<xs:include schemaLocation="bad.xsd"/>"#,
+        r#"<xs:import namespace="urn:other" schemaLocation="bad.xsd"/>"#,
+    ] {
+        let main_path = dir.join("main.xsd");
+        let main_xml = format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">{directive}</xs:schema>"#
+        );
+        std::fs::write(&main_path, &main_xml).unwrap();
+        let doc = parse(&main_xml).unwrap();
+        let err = match uppsala::XsdValidator::from_schema_with_base_path(&doc, Some(&main_path)) {
+            Err(e) => e,
+            Ok(_) => panic!("expected error for {directive}"),
+        };
+        assert!(
+            err.to_string()
+                .contains("{http://www.w3.org/2001/XMLSchema}schema"),
+            "unexpected error for {directive}: {err}"
+        );
+    }
+}
+
+#[test]
+fn xsd_simple_type_base_and_list_item_preserve_qnames_and_inherit_facets() {
+    // 1. No-target-namespace schema defining `integer` as a restriction of
+    //    `s:integer` (with `s` bound to XSD), then restricting `base="integer"`
+    //    in both named and inline simpleTypes (PR #79 review comment 2).
+    let no_tns_schema = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:simpleType name="integer">
+               <s:restriction base="s:integer">
+                 <s:minInclusive value="10"/>
+               </s:restriction>
+             </s:simpleType>
+             <s:simpleType name="DerivedInt">
+               <s:restriction base="integer">
+                 <s:maxInclusive value="20"/>
+               </s:restriction>
+             </s:simpleType>
+             <s:element name="named" type="DerivedInt"/>
+             <s:element name="inline">
+               <s:simpleType>
+                 <s:restriction base="integer">
+                   <s:maxInclusive value="20"/>
+                 </s:restriction>
+               </s:simpleType>
+             </s:element>
+           </s:schema>"#,
+    )
+    .unwrap();
+    let v = uppsala::XsdValidator::from_schema(&no_tns_schema).unwrap();
+    for tag in ["named", "inline"] {
+        assert!(v
+            .validate(&parse(&format!("<{tag}>15</{tag}>")).unwrap())
+            .is_empty());
+        assert!(!v
+            .validate(&parse(&format!("<{tag}>abc</{tag}>")).unwrap())
+            .is_empty());
+        assert!(!v
+            .validate(&parse(&format!("<{tag}>5</{tag}>")).unwrap())
+            .is_empty());
+        assert!(!v
+            .validate(&parse(&format!("<{tag}>25</{tag}>")).unwrap())
+            .is_empty());
+    }
+
+    // 2. Imported namespace bound to `xs` defining an integer-derived `integer`
+    //    type, while the main schema defines a same-named string-derived `integer`
+    //    type in its own targetNamespace. Both `list/@itemType="xs:integer"` and
+    //    `restriction/@base="xs:integer"` (named and inline, element and attribute)
+    //    must resolve to the imported `{urn:num}integer` rather than falling back
+    //    to String or selecting `{urn:main}integer` (PR #79 review comments 1 & 2).
+    let dir = import_test_dir("simple_type_qnames");
+    let imported_path = dir.join("num.xsd");
+    std::fs::write(
+        &imported_path,
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:num">
+             <s:simpleType name="integer">
+               <s:restriction base="s:integer">
+                 <s:minInclusive value="10"/>
+               </s:restriction>
+             </s:simpleType>
+           </s:schema>"#,
+    )
+    .unwrap();
+
+    let main_path = dir.join("main.xsd");
+    let main_xml = r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema"
+                                xmlns:xs="urn:num"
+                                xmlns:tns="urn:main"
+                                targetNamespace="urn:main"
+                                elementFormDefault="qualified">
+             <s:import namespace="urn:num" schemaLocation="num.xsd"/>
+             <s:simpleType name="integer">
+               <s:restriction base="s:string"/>
+             </s:simpleType>
+             <s:simpleType name="NamedList">
+               <s:list itemType="xs:integer"/>
+             </s:simpleType>
+             <s:simpleType name="NamedDerived">
+               <s:restriction base="xs:integer">
+                 <s:maxInclusive value="20"/>
+               </s:restriction>
+             </s:simpleType>
+             <s:element name="namedList" type="tns:NamedList"/>
+             <s:element name="inlineList">
+               <s:simpleType>
+                 <s:list itemType="xs:integer"/>
+               </s:simpleType>
+             </s:element>
+             <s:element name="namedDerived" type="tns:NamedDerived"/>
+             <s:element name="inlineDerived">
+               <s:simpleType>
+                 <s:restriction base="xs:integer">
+                   <s:maxInclusive value="20"/>
+                 </s:restriction>
+               </s:simpleType>
+             </s:element>
+             <s:element name="withAttr">
+               <s:complexType>
+                 <s:attribute name="nums">
+                   <s:simpleType>
+                     <s:list itemType="xs:integer"/>
+                   </s:simpleType>
+                 </s:attribute>
+               </s:complexType>
+             </s:element>
+           </s:schema>"#;
+    std::fs::write(&main_path, main_xml).unwrap();
+    let main_doc = parse(main_xml).unwrap();
+    let v_imp =
+        uppsala::XsdValidator::from_schema_with_base_path(&main_doc, Some(&main_path)).unwrap();
+
+    for tag in ["namedList", "inlineList"] {
+        assert!(v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">10 20</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">10 abc</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">5 20</{tag}>"#)).unwrap())
+            .is_empty());
+    }
+    for tag in ["namedDerived", "inlineDerived"] {
+        assert!(v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">15</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">abc</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">5</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">25</{tag}>"#)).unwrap())
+            .is_empty());
+    }
+    assert!(v_imp
+        .validate(&parse(r#"<withAttr xmlns="urn:main" nums="10 25"/>"#).unwrap())
+        .is_empty());
+    assert!(!v_imp
+        .validate(&parse(r#"<withAttr xmlns="urn:main" nums="10 nope"/>"#).unwrap())
+        .is_empty());
+    assert!(!v_imp
+        .validate(&parse(r#"<withAttr xmlns="urn:main" nums="5 25"/>"#).unwrap())
+        .is_empty());
+}
+
+#[test]
+fn xsd_simple_type_rejects_unbound_unresolved_and_cyclic_references() {
+    for bad_schema in [
+        // Unbound prefix in list itemType (named & inline)
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:simpleType name="L"><s:list itemType="unbound:Int"/></s:simpleType>
+           </s:schema>"#,
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:element name="e"><s:simpleType><s:list itemType="unbound:Int"/></s:simpleType></s:element>
+           </s:schema>"#,
+        // Unresolved itemType (bound foreign prefix and XSD prefix)
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema" xmlns:f="urn:missing">
+             <s:simpleType name="L"><s:list itemType="f:Int"/></s:simpleType>
+           </s:schema>"#,
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:element name="e"><s:simpleType><s:list itemType="s:NotABuiltin"/></s:simpleType></s:element>
+           </s:schema>"#,
+        // Unbound prefix in restriction base (named & inline)
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:simpleType name="R"><s:restriction base="unbound:Int"/></s:simpleType>
+           </s:schema>"#,
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:element name="e"><s:simpleType><s:restriction base="unbound:Int"/></s:simpleType></s:element>
+           </s:schema>"#,
+        // Unresolved restriction base (named & inline)
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema" xmlns:f="urn:missing">
+             <s:simpleType name="R"><s:restriction base="f:Int"/></s:simpleType>
+           </s:schema>"#,
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:element name="e"><s:simpleType><s:restriction base="NoSuchLocalType"/></s:simpleType></s:element>
+           </s:schema>"#,
+        // Circular simpleType restriction
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:simpleType name="A"><s:restriction base="B"/></s:simpleType>
+             <s:simpleType name="B"><s:restriction base="A"/></s:simpleType>
+           </s:schema>"#,
+    ] {
+        let doc = parse(bad_schema).unwrap();
+        assert!(
+            uppsala::XsdValidator::from_schema(&doc).is_err(),
+            "expected error for invalid simpleType reference: {bad_schema}"
+        );
+    }
+}
+
+#[test]
+fn xsd_nested_redefine_simple_type_preserves_chain() {
+    // Regression (PR #79 review): nested redefines of the same simpleType must
+    // allocate distinct saved-base keys rather than overwriting `__redefine_base_T`
+    // and creating a false cycle.
+    let dir = import_test_dir("nested_redefine_simple");
+    std::fs::write(
+        dir.join("base.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:simpleType name="T">
+               <xs:restriction base="xs:integer">
+                 <xs:minInclusive value="1"/>
+               </xs:restriction>
+             </xs:simpleType>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("mid.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:redefine schemaLocation="base.xsd">
+               <xs:simpleType name="T">
+                 <xs:restriction base="T">
+                   <xs:maxInclusive value="100"/>
+                 </xs:restriction>
+               </xs:simpleType>
+             </xs:redefine>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    let top_path = dir.join("top.xsd");
+    let top_xml = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:redefine schemaLocation="mid.xsd">
+               <xs:simpleType name="T">
+                 <xs:restriction base="T">
+                   <xs:minInclusive value="10"/>
+                 </xs:restriction>
+               </xs:simpleType>
+             </xs:redefine>
+             <xs:element name="n" type="T"/>
+           </xs:schema>"#;
+    std::fs::write(&top_path, top_xml).unwrap();
+
+    let doc = parse(top_xml).unwrap();
+    let validator =
+        uppsala::XsdValidator::from_schema_with_base_path(&doc, Some(&top_path)).unwrap();
+
+    assert!(validator.validate(&parse("<n>10</n>").unwrap()).is_empty());
+    assert!(validator.validate(&parse("<n>100</n>").unwrap()).is_empty());
+    assert!(!validator.validate(&parse("<n>5</n>").unwrap()).is_empty());
+    assert!(!validator.validate(&parse("<n>101</n>").unwrap()).is_empty());
+    assert!(!validator.validate(&parse("<n>abc</n>").unwrap()).is_empty());
+}
+
+#[test]
+fn xsd_inline_base_restriction_enforces_both_enumerations() {
+    // Regression (PR #79 review): an outer restriction's `<enumeration>` must
+    // not merge into the inner anonymous base's `Facet::Enumeration`; both
+    // constraints must be enforced (intersection, not union).
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="color">
+               <xs:simpleType>
+                 <xs:restriction>
+                   <xs:simpleType>
+                     <xs:restriction base="xs:string">
+                       <xs:enumeration value="red"/>
+                       <xs:enumeration value="blue"/>
+                     </xs:restriction>
+                   </xs:simpleType>
+                   <xs:enumeration value="red"/>
+                 </xs:restriction>
+               </xs:simpleType>
+             </xs:element>
+             <xs:element name="narrow">
+               <xs:simpleType>
+                 <xs:restriction>
+                   <xs:simpleType>
+                     <xs:restriction base="xs:string">
+                       <xs:enumeration value="red"/>
+                       <xs:enumeration value="blue"/>
+                     </xs:restriction>
+                   </xs:simpleType>
+                   <xs:enumeration value="red"/>
+                   <xs:enumeration value="green"/>
+                 </xs:restriction>
+               </xs:simpleType>
+             </xs:element>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
+
+    assert!(validator
+        .validate(&parse("<color>red</color>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<color>blue</color>").unwrap())
+        .is_empty());
+
+    assert!(validator
+        .validate(&parse("<narrow>red</narrow>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<narrow>blue</narrow>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<narrow>green</narrow>").unwrap())
+        .is_empty());
+}
+
+#[test]
+fn xsd_long_simple_type_chain_resolves_iteratively_without_stack_overflow() {
+    // Regression (PR #79 review): a flat schema with a long, acyclic
+    // simple-type dependency chain (through both `base` and `itemType`) must
+    // not exhaust the thread stack or quadratically clone inherited facets.
+    const CHAIN_LEN: usize = 2_000;
+    let mut xml = String::from(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">"#);
+    xml.push_str(
+        r#"<xs:simpleType name="T0"><xs:restriction base="xs:integer"><xs:minInclusive value="10"/></xs:restriction></xs:simpleType>"#,
+    );
+    for i in 1..CHAIN_LEN {
+        let prev = i - 1;
+        // Include a substantial pattern on every 20th link to ensure large
+        // facet strings are shared rather than quadratically cloned.
+        if i % 20 == 0 {
+            let digits = "[0-9]".repeat(16);
+            xml.push_str(&format!(
+                r#"<xs:simpleType name="T{i}"><xs:restriction base="T{prev}"><xs:pattern value="{digits}|[0-9]{{1,5}}"/></xs:restriction></xs:simpleType>"#
+            ));
+        } else {
+            xml.push_str(&format!(
+                r#"<xs:simpleType name="T{i}"><xs:restriction base="T{prev}"/></xs:simpleType>"#
+            ));
+        }
+    }
+    let last = CHAIN_LEN - 1;
+    xml.push_str(&format!(
+        r#"<xs:simpleType name="Leaf"><xs:restriction base="T{last}"><xs:maxInclusive value="100"/></xs:restriction></xs:simpleType>"#
+    ));
+    xml.push_str(r#"<xs:simpleType name="L0"><xs:list itemType="Leaf"/></xs:simpleType>"#);
+    for i in 1..200 {
+        let prev = i - 1;
+        xml.push_str(&format!(
+            r#"<xs:simpleType name="L{i}"><xs:restriction base="L{prev}"/></xs:simpleType>"#
+        ));
+    }
+    xml.push_str(r#"<xs:simpleType name="ListLeaf"><xs:restriction base="L199"><xs:maxLength value="2"/></xs:restriction></xs:simpleType>"#);
+    xml.push_str(r#"<xs:element name="n" type="Leaf"/>"#);
+    xml.push_str(r#"<xs:element name="ls" type="ListLeaf"/>"#);
+    xml.push_str("</xs:schema>");
+
+    // Run on a compact 512 KiB stack so recursive resolution would overflow.
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let schema = parse(&xml).unwrap();
+            let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
+
+            assert!(validator.validate(&parse("<n>50</n>").unwrap()).is_empty());
+            assert!(!validator.validate(&parse("<n>5</n>").unwrap()).is_empty());
+            assert!(!validator.validate(&parse("<n>150</n>").unwrap()).is_empty());
+            assert!(!validator.validate(&parse("<n>abc</n>").unwrap()).is_empty());
+
+            assert!(validator
+                .validate(&parse("<ls>10 100</ls>").unwrap())
+                .is_empty());
+            assert!(!validator
+                .validate(&parse("<ls>5 100</ls>").unwrap())
+                .is_empty());
+            assert!(!validator
+                .validate(&parse("<ls>10 20 30</ls>").unwrap())
+                .is_empty());
+        })
+        .unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn xsd_redefine_saved_base_cannot_collide_with_user_type_names() {
+    // Regression (PR #79 review): ordinary user types named `__redefine_base_T`
+    // (or `_1`, etc.) in the including schema must never overwrite the saved
+    // pre-redefinition base definition of a redefined simpleType or complexType.
+    let dir = import_test_dir("redefine_no_user_collision");
+    std::fs::write(
+        dir.join("base.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                      targetNamespace="urn:redef"
+                      xmlns:tns="urn:redef">
+             <xs:simpleType name="T">
+               <xs:restriction base="xs:integer">
+                 <xs:minInclusive value="10"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <xs:complexType name="C">
+               <xs:simpleContent>
+                 <xs:extension base="xs:integer">
+                   <xs:attribute name="a" type="xs:string"/>
+                 </xs:extension>
+               </xs:simpleContent>
+             </xs:complexType>
+           </xs:schema>"#,
+    )
+    .unwrap();
+
+    let main_path = dir.join("main.xsd");
+    let main_xml = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                                 targetNamespace="urn:redef"
+                                 xmlns:tns="urn:redef"
+                                 elementFormDefault="qualified">
+             <xs:redefine schemaLocation="base.xsd">
+               <xs:simpleType name="T">
+                 <xs:restriction base="tns:T">
+                   <xs:maxInclusive value="20"/>
+                 </xs:restriction>
+               </xs:simpleType>
+               <xs:complexType name="C">
+                 <xs:simpleContent>
+                   <xs:extension base="tns:C">
+                     <xs:attribute name="b" type="xs:string"/>
+                   </xs:extension>
+                 </xs:simpleContent>
+               </xs:complexType>
+             </xs:redefine>
+             <!-- Ordinary user types using the old synthetic prefix must not collide -->
+             <xs:simpleType name="__redefine_base_T">
+               <xs:restriction base="xs:string"/>
+             </xs:simpleType>
+             <xs:simpleType name="__redefine_base_T_1">
+               <xs:restriction base="xs:string"/>
+             </xs:simpleType>
+             <xs:complexType name="__redefine_base_C">
+               <xs:simpleContent>
+                 <xs:extension base="xs:string"/>
+               </xs:simpleContent>
+             </xs:complexType>
+             <xs:element name="t" type="tns:T"/>
+             <xs:element name="u" type="tns:__redefine_base_T"/>
+             <xs:element name="c" type="tns:C"/>
+           </xs:schema>"#;
+    std::fs::write(&main_path, main_xml).unwrap();
+
+    let doc = parse(main_xml).unwrap();
+    let validator =
+        uppsala::XsdValidator::from_schema_with_base_path(&doc, Some(&main_path)).unwrap();
+
+    // Redefined T must still inherit xs:integer + minInclusive=10 from base.xsd
+    assert!(validator
+        .validate(&parse(r#"<t xmlns="urn:redef">15</t>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<t xmlns="urn:redef">5</t>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<t xmlns="urn:redef">25</t>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<t xmlns="urn:redef">not-a-number</t>"#).unwrap())
+        .is_empty());
+
+    // User type __redefine_base_T still works independently as xs:string
+    assert!(validator
+        .validate(&parse(r#"<u xmlns="urn:redef">anything</u>"#).unwrap())
+        .is_empty());
+
+    // Redefined C must still inherit xs:integer content + attribute `a` from base.xsd
+    assert!(validator
+        .validate(&parse(r#"<c xmlns="urn:redef" a="ok" b="ok">42</c>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<c xmlns="urn:redef" a="ok" b="ok">nope</c>"#).unwrap())
+        .is_empty());
+}
+
+#[test]
+fn xsd_simple_type_qnames_trim_xml_whitespace() {
+    // Regression (PR #79 review): QName attributes (`base`, `itemType`, `type`)
+    // have whitespace-collapse semantics and must strip surrounding XML
+    // whitespace before prefix/local splitting and lookup.
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                      xmlns:tns="urn:ws"
+                      targetNamespace="urn:ws"
+                      elementFormDefault="qualified">
+             <xs:simpleType name="BaseInt">
+               <xs:restriction base=" xs:integer ">
+                 <xs:minInclusive value="5"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <xs:simpleType name="DerivedInt">
+               <xs:restriction base="&#x9; tns:BaseInt &#xA;">
+                 <xs:maxInclusive value="10"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <xs:simpleType name="BuiltinList">
+               <xs:list itemType="  xs:integer  "/>
+             </xs:simpleType>
+             <xs:simpleType name="NamedList">
+               <xs:list itemType="&#xA; tns:BaseInt &#x9;"/>
+             </xs:simpleType>
+             <xs:element name="d" type=" tns:DerivedInt "/>
+             <xs:element name="bl" type="tns:BuiltinList"/>
+             <xs:element name="nl" type="tns:NamedList"/>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
+
+    assert!(validator
+        .validate(&parse(r#"<d xmlns="urn:ws">7</d>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<d xmlns="urn:ws">3</d>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<d xmlns="urn:ws">abc</d>"#).unwrap())
+        .is_empty());
+
+    assert!(validator
+        .validate(&parse(r#"<bl xmlns="urn:ws">1 2 3</bl>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<bl xmlns="urn:ws">1 nope</bl>"#).unwrap())
+        .is_empty());
+
+    assert!(validator
+        .validate(&parse(r#"<nl xmlns="urn:ws">5 9</nl>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<nl xmlns="urn:ws">4 9</nl>"#).unwrap())
+        .is_empty());
+
+    // Malformed QNames after trimming still fail closed
+    for bad in [
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:simpleType name="T"><xs:restriction base="   "/></xs:simpleType>
+           </xs:schema>"#,
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:simpleType name="T"><xs:restriction base=":integer"/></xs:simpleType>
+           </xs:schema>"#,
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:simpleType name="T"><xs:list itemType="xs:"/></xs:simpleType>
+           </xs:schema>"#,
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:simpleType name="T"><xs:restriction base="xs:a:b"/></xs:simpleType>
+           </xs:schema>"#,
+    ] {
+        let doc = parse(bad).unwrap();
+        assert!(
+            uppsala::XsdValidator::from_schema(&doc).is_err(),
+            "expected invalid QName error for {bad}"
+        );
+    }
+}
+
+#[test]
+fn xsd_unprefixed_simple_type_qnames_use_no_namespace_and_chameleon_requalifies() {
+    // Regression (PR #79 review): with no default namespace, unprefixed `base`
+    // and `itemType` QNames resolve in the no-namespace namespace (`None`), not
+    // the schema's `targetNamespace`.
+    let dir = import_test_dir("unprefixed_no_ns_qname");
+    std::fs::write(
+        dir.join("nns.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:simpleType name="Base">
+               <xs:restriction base="xs:integer">
+                 <xs:minInclusive value="10"/>
+               </xs:restriction>
+             </xs:simpleType>
+           </xs:schema>"#,
+    )
+    .unwrap();
+
+    // 1. Target-namespace schema (no default xmlns) imports no-namespace `Base`
+    //    AND defines its own `{urn:main}Base` as xs:string. Unprefixed
+    //    `base="Base"` and `itemType="Base"` must resolve to the imported
+    //    no-namespace `{""}Base`, NOT `{urn:main}Base`.
+    let main_path = dir.join("main.xsd");
+    let main_xml = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                                 xmlns:tns="urn:main"
+                                 targetNamespace="urn:main"
+                                 elementFormDefault="qualified">
+             <xs:import schemaLocation="nns.xsd"/>
+             <xs:simpleType name="Base">
+               <xs:restriction base="xs:string"/>
+             </xs:simpleType>
+             <xs:simpleType name="Derived">
+               <xs:restriction base="Base">
+                 <xs:maxInclusive value="20"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <xs:simpleType name="ListOfNoNs">
+               <xs:list itemType="Base"/>
+             </xs:simpleType>
+             <xs:element name="d" type="tns:Derived"/>
+             <xs:element name="l" type="tns:ListOfNoNs"/>
+             <xs:element name="inlineD">
+               <xs:simpleType>
+                 <xs:restriction base="Base">
+                   <xs:maxInclusive value="20"/>
+                 </xs:restriction>
+               </xs:simpleType>
+             </xs:element>
+             <xs:element name="inlineL">
+               <xs:simpleType>
+                 <xs:list itemType="Base"/>
+               </xs:simpleType>
+             </xs:element>
+           </xs:schema>"#;
+    std::fs::write(&main_path, main_xml).unwrap();
+
+    let main_doc = parse(main_xml).unwrap();
+    let v_imp =
+        uppsala::XsdValidator::from_schema_with_base_path(&main_doc, Some(&main_path)).unwrap();
+
+    for tag in ["d", "inlineD"] {
+        assert!(v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">15</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">5</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">abc</{tag}>"#)).unwrap())
+            .is_empty());
+    }
+    for tag in ["l", "inlineL"] {
+        assert!(v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">10 25</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">5 25</{tag}>"#)).unwrap())
+            .is_empty());
+        assert!(!v_imp
+            .validate(&parse(&format!(r#"<{tag} xmlns="urn:main">10 abc</{tag}>"#)).unwrap())
+            .is_empty());
+    }
+
+    // 2. Without an imported no-namespace `Base` and without default `xmlns`,
+    //    unprefixed `base="Base"` / `itemType="Base"` must NOT silently pick
+    //    `{urn:main}Base`; it must be rejected as unresolved.
+    for unresolved in [
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:main">
+             <xs:simpleType name="Base"><xs:restriction base="xs:integer"/></xs:simpleType>
+             <xs:simpleType name="Derived"><xs:restriction base="Base"/></xs:simpleType>
+           </xs:schema>"#,
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:main">
+             <xs:simpleType name="Base"><xs:restriction base="xs:integer"/></xs:simpleType>
+             <xs:simpleType name="L"><xs:list itemType="Base"/></xs:simpleType>
+           </xs:schema>"#,
+    ] {
+        let doc = parse(unresolved).unwrap();
+        assert!(
+            uppsala::XsdValidator::from_schema(&doc).is_err(),
+            "expected unresolved no-namespace error for {unresolved}"
+        );
+    }
+
+    // 3. When default `xmlns="urn:main"` IS bound, unprefixed `base="Base"`
+    //    resolves to `{urn:main}Base`.
+    let default_ns_schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                      xmlns="urn:main"
+                      targetNamespace="urn:main"
+                      elementFormDefault="qualified">
+             <xs:simpleType name="Base">
+               <xs:restriction base="xs:integer"><xs:minInclusive value="10"/></xs:restriction>
+             </xs:simpleType>
+             <xs:simpleType name="Derived">
+               <xs:restriction base="Base"><xs:maxInclusive value="20"/></xs:restriction>
+             </xs:simpleType>
+             <xs:element name="d" type="Derived"/>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    let v_def = uppsala::XsdValidator::from_schema(&default_ns_schema).unwrap();
+    assert!(v_def
+        .validate(&parse(r#"<d xmlns="urn:main">15</d>"#).unwrap())
+        .is_empty());
+    assert!(!v_def
+        .validate(&parse(r#"<d xmlns="urn:main">5</d>"#).unwrap())
+        .is_empty());
+
+    // 4. Chameleon `xs:include`: a no-namespace included module's unprefixed
+    //    `base="Base"` and `itemType="Base"` are requalified to the including
+    //    schema's `targetNamespace` during composition.
+    std::fs::write(
+        dir.join("chameleon.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:simpleType name="Base">
+               <xs:restriction base="xs:integer">
+                 <xs:minInclusive value="10"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <xs:simpleType name="Derived">
+               <xs:restriction base="Base">
+                 <xs:maxInclusive value="20"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <xs:simpleType name="ListOfBase">
+               <xs:list itemType="Base"/>
+             </xs:simpleType>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    let cham_main_path = dir.join("cham_main.xsd");
+    let cham_main_xml = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                                      xmlns:tns="urn:cham"
+                                      targetNamespace="urn:cham"
+                                      elementFormDefault="qualified">
+             <xs:include schemaLocation="chameleon.xsd"/>
+             <xs:element name="d" type="tns:Derived"/>
+             <xs:element name="l" type="tns:ListOfBase"/>
+           </xs:schema>"#;
+    std::fs::write(&cham_main_path, cham_main_xml).unwrap();
+    let cham_doc = parse(cham_main_xml).unwrap();
+    let v_cham =
+        uppsala::XsdValidator::from_schema_with_base_path(&cham_doc, Some(&cham_main_path))
+            .unwrap();
+    assert!(v_cham
+        .validate(&parse(r#"<d xmlns="urn:cham">15</d>"#).unwrap())
+        .is_empty());
+    assert!(!v_cham
+        .validate(&parse(r#"<d xmlns="urn:cham">5</d>"#).unwrap())
+        .is_empty());
+    assert!(!v_cham
+        .validate(&parse(r#"<d xmlns="urn:cham">25</d>"#).unwrap())
+        .is_empty());
+    assert!(v_cham
+        .validate(&parse(r#"<l xmlns="urn:cham">10 30</l>"#).unwrap())
+        .is_empty());
+    assert!(!v_cham
+        .validate(&parse(r#"<l xmlns="urn:cham">5 30</l>"#).unwrap())
+        .is_empty());
+}
+
+#[test]
+fn xsd_unprefixed_type_qnames_resolve_namespace_before_builtins() {
+    // Regression (PR #79 review): unprefixed `type` (and complex/simpleContent
+    // `base`) QNames must use expanded-QName resolution before recognizing XSD
+    // built-ins.
+    //
+    // 1. No-namespace user type named `integer` must NOT be shadowed by built-in
+    //    xs:integer on element/@type, attribute/@type, or simpleContent/@base.
+    let no_ns_schema = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:simpleType name="integer">
+               <s:restriction base="s:integer">
+                 <s:minInclusive value="10"/>
+               </s:restriction>
+             </s:simpleType>
+             <s:attribute name="gnum" type="integer"/>
+             <s:element name="n" type="integer"/>
+             <s:element name="box">
+               <s:complexType>
+                 <s:simpleContent>
+                   <s:extension base="integer">
+                     <s:attribute name="a" type="integer"/>
+                     <s:anyAttribute processContents="strict"/>
+                   </s:extension>
+                 </s:simpleContent>
+               </s:complexType>
+             </s:element>
+           </s:schema>"#,
+    )
+    .unwrap();
+    let v_no_ns = uppsala::XsdValidator::from_schema(&no_ns_schema).unwrap();
+
+    assert!(v_no_ns.validate(&parse("<n>10</n>").unwrap()).is_empty());
+    assert!(!v_no_ns.validate(&parse("<n>5</n>").unwrap()).is_empty());
+    assert!(!v_no_ns.validate(&parse("<n>abc</n>").unwrap()).is_empty());
+
+    assert!(v_no_ns
+        .validate(&parse(r#"<box a="12" gnum="15">20</box>"#).unwrap())
+        .is_empty());
+    assert!(!v_no_ns
+        .validate(&parse(r#"<box a="5" gnum="15">20</box>"#).unwrap())
+        .is_empty());
+    assert!(!v_no_ns
+        .validate(&parse(r#"<box a="12" gnum="5">20</box>"#).unwrap())
+        .is_empty());
+    assert!(!v_no_ns
+        .validate(&parse(r#"<box a="12" gnum="15">5</box>"#).unwrap())
+        .is_empty());
+
+    // 2. Non-XSD default namespace (`xmlns="urn:imported"`) on a schema targeting
+    //    `urn:main` must resolve unprefixed `type="Num"` to `{urn:imported}Num`
+    //    rather than ignoring the default namespace and falling back to `targetNamespace`.
+    let dir = import_test_dir("unprefixed_type_default_ns");
+    std::fs::write(
+        dir.join("imported.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                      targetNamespace="urn:imported">
+             <xs:simpleType name="Num">
+               <xs:restriction base="xs:integer">
+                 <xs:minInclusive value="100"/>
+               </xs:restriction>
+             </xs:simpleType>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    let main_path = dir.join("main.xsd");
+    let main_xml = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                                 xmlns="urn:imported"
+                                 targetNamespace="urn:main"
+                                 elementFormDefault="qualified">
+             <xs:import namespace="urn:imported" schemaLocation="imported.xsd"/>
+             <xs:simpleType name="Num">
+               <xs:restriction base="xs:string"/>
+             </xs:simpleType>
+             <xs:element name="val" type="Num"/>
+             <xs:element name="holder">
+               <xs:complexType>
+                 <xs:attribute name="v" type="Num"/>
+               </xs:complexType>
+             </xs:element>
+           </xs:schema>"#;
+    std::fs::write(&main_path, main_xml).unwrap();
+    let main_doc = parse(main_xml).unwrap();
+    let v_imp =
+        uppsala::XsdValidator::from_schema_with_base_path(&main_doc, Some(&main_path)).unwrap();
+
+    assert!(v_imp
+        .validate(&parse(r#"<val xmlns="urn:main">150</val>"#).unwrap())
+        .is_empty());
+    assert!(!v_imp
+        .validate(&parse(r#"<val xmlns="urn:main">50</val>"#).unwrap())
+        .is_empty());
+    assert!(!v_imp
+        .validate(&parse(r#"<val xmlns="urn:main">abc</val>"#).unwrap())
+        .is_empty());
+    assert!(v_imp
+        .validate(&parse(r#"<holder xmlns="urn:main" v="150"/>"#).unwrap())
+        .is_empty());
+    assert!(!v_imp
+        .validate(&parse(r#"<holder xmlns="urn:main" v="50"/>"#).unwrap())
+        .is_empty());
+    assert!(!v_imp
+        .validate(&parse(r#"<holder xmlns="urn:main" v="abc"/>"#).unwrap())
+        .is_empty());
+
+    // 3. Unprefixed `type="integer"` with no default namespace and no local
+    //    `integer` definition must NOT silently fall back to built-in xs:integer.
+    let no_default_ns_builtin = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:element name="n" type="integer"/>
+           </s:schema>"#,
+    )
+    .unwrap();
+    let v_unresolved = uppsala::XsdValidator::from_schema(&no_default_ns_builtin).unwrap();
+    let errs = v_unresolved.validate(&parse("<n>42</n>").unwrap());
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("Type 'integer' not found")),
+        "expected unresolved type error, got {errs:?}"
+    );
+}
+
+#[test]
+fn xsd_simple_type_effective_whitespace_applies_to_inherited_facets_and_attributes() {
+    // Regression (PR #79 review): `validate_simple_type_value` must apply the
+    // effective whiteSpace mode (built-in / list mode tightened by any
+    // `xs:whiteSpace` facets in the derivation chain) for both elements and
+    // attributes before validating built-in and facet constraints.
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <!-- Base string with maxLength=3, derived adds whiteSpace=collapse -->
+             <xs:simpleType name="ShortString">
+               <xs:restriction base="xs:string">
+                 <xs:maxLength value="3"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <xs:simpleType name="CollapsedShort">
+               <xs:restriction base="ShortString">
+                 <xs:whiteSpace value="collapse"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <!-- Base adds whiteSpace=replace, derived adds pattern -->
+             <xs:simpleType name="ReplacedBase">
+               <xs:restriction base="xs:string">
+                 <xs:whiteSpace value="replace"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <xs:simpleType name="ReplacedPattern">
+               <xs:restriction base="ReplacedBase">
+                 <xs:pattern value="a b"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <!-- Built-in collapse type (xs:token) with length & pattern facets -->
+             <xs:simpleType name="ShortToken">
+               <xs:restriction base="xs:token">
+                 <xs:maxLength value="3"/>
+                 <xs:pattern value="a b"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <!-- List of xs:string with list-level pattern (lists always collapse) -->
+             <xs:simpleType name="StringList">
+               <xs:list itemType="xs:string"/>
+             </xs:simpleType>
+             <xs:simpleType name="TwoWordList">
+               <xs:restriction base="StringList">
+                 <xs:pattern value="a b"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <!-- Attempt to weaken whiteSpace on xs:token must stay collapse -->
+             <xs:simpleType name="TokenPreserveAttempt">
+               <xs:restriction base="ShortToken">
+                 <xs:whiteSpace value="preserve"/>
+               </xs:restriction>
+             </xs:simpleType>
+
+             <xs:element name="rawShort" type="ShortString"/>
+             <xs:element name="collapsedShort" type="CollapsedShort"/>
+             <xs:element name="replaced" type="ReplacedPattern"/>
+             <xs:element name="listVal" type="TwoWordList"/>
+             <xs:element name="tokenAttempt" type="TokenPreserveAttempt"/>
+             <xs:element name="attrs">
+               <xs:complexType>
+                 <xs:attribute name="collapsed" type="CollapsedShort"/>
+                 <xs:attribute name="tok" type="ShortToken"/>
+                 <xs:attribute name="inlineTok">
+                   <xs:simpleType>
+                     <xs:restriction base="xs:token">
+                       <xs:maxLength value="3"/>
+                       <xs:pattern value="a b"/>
+                     </xs:restriction>
+                   </xs:simpleType>
+                 </xs:attribute>
+                 <xs:attribute name="list" type="TwoWordList"/>
+               </xs:complexType>
+             </xs:element>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
+
+    // Base `ShortString` preserves whitespace, so " a  b " (len 6) fails maxLength=3.
+    assert!(!validator
+        .validate(&parse("<rawShort> a  b </rawShort>").unwrap())
+        .is_empty());
+
+    // Derived `CollapsedShort` collapses " a  b " -> "a b" (len 3), satisfying base maxLength=3.
+    assert!(validator
+        .validate(&parse("<collapsedShort> a  b </collapsedShort>").unwrap())
+        .is_empty());
+    assert!(validator
+        .validate(&parse("<collapsedShort>\t a \n b \r</collapsedShort>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<collapsedShort> a  bc </collapsedShort>").unwrap())
+        .is_empty());
+
+    // `ReplacedPattern`: tab becomes single space -> "a b" passes; double space stays "a  b" -> fails.
+    assert!(validator
+        .validate(&parse("<replaced>a\tb</replaced>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<replaced>a  b</replaced>").unwrap())
+        .is_empty());
+
+    // List of xs:string always collapses whitespace before list-level pattern matching.
+    assert!(validator
+        .validate(&parse("<listVal>  a \n\t b  </listVal>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<listVal>  a  c  </listVal>").unwrap())
+        .is_empty());
+
+    // Derived type cannot weaken collapse back to preserve.
+    assert!(validator
+        .validate(&parse("<tokenAttempt>  a   b  </tokenAttempt>").unwrap())
+        .is_empty());
+
+    // Attribute callers (named, inline, derived whiteSpace, list) all normalize before facet checks.
+    assert!(validator
+        .validate(
+            &parse(r#"<attrs collapsed="  a   b  " tok="  a   b  " inlineTok="  a   b  " list="  a   b  "/>"#)
+                .unwrap()
+        )
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<attrs collapsed="  a   bc  "/>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<attrs tok="  a   bc  "/>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<attrs inlineTok="  a   bc  "/>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<attrs list="  a   c  "/>"#).unwrap())
+        .is_empty());
+}
+
+#[test]
+fn xsd_unresolved_named_attribute_types_report_validation_error() {
+    // Regression (PR #79 review): unresolved named attribute types must not
+    // silently pass validation, for both local and global attributes (including
+    // `type="integer"` with no default namespace and `type="xs:integer"` with
+    // `xs` bound to a foreign namespace).
+    let schema = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema"
+                      xmlns:xs="urn:foreign">
+             <s:simpleType name="Min10">
+               <s:restriction base="s:integer">
+                 <s:minInclusive value="10"/>
+               </s:restriction>
+             </s:simpleType>
+             <s:complexType name="NotSimple">
+               <s:sequence/>
+             </s:complexType>
+
+             <s:attribute name="gUnprefixed" type="integer"/>
+             <s:attribute name="gForeign" type="xs:integer"/>
+             <s:attribute name="gUnknownXs" type="s:NotABuiltin"/>
+             <s:attribute name="gValid" type="Min10"/>
+
+             <s:attributeGroup name="GGroup">
+               <s:attribute ref="gUnprefixed"/>
+               <s:attribute ref="gForeign"/>
+             </s:attributeGroup>
+
+             <s:element name="local">
+               <s:complexType>
+                 <s:attribute name="n" type="integer"/>
+                 <s:attribute name="f" type="xs:integer"/>
+                 <s:attribute name="u" type="s:NotABuiltin"/>
+                 <s:attribute name="c" type="NotSimple"/>
+               </s:complexType>
+             </s:element>
+             <s:element name="directRef">
+               <s:complexType>
+                 <s:attribute ref="gUnprefixed"/>
+                 <s:attribute ref="gForeign"/>
+                 <s:attribute ref="gUnknownXs"/>
+                 <s:attribute ref="gValid"/>
+               </s:complexType>
+             </s:element>
+             <s:element name="groupRef">
+               <s:complexType>
+                 <s:attributeGroup ref="GGroup"/>
+               </s:complexType>
+             </s:element>
+             <s:element name="wildcard">
+               <s:complexType>
+                 <s:anyAttribute processContents="strict"/>
+               </s:complexType>
+             </s:element>
+           </s:schema>"#,
+    )
+    .unwrap();
+    let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
+
+    // Local attributes with unresolved or non-simple named types must fail.
+    for (xml, expected) in [
+        (r#"<local n="abc"/>"#, "Type 'integer' not found"),
+        (
+            r#"<local f="abc"/>"#,
+            "Type '{urn:foreign}integer' not found",
+        ),
+        (
+            r#"<local u="abc"/>"#,
+            "Type '{http://www.w3.org/2001/XMLSchema}NotABuiltin' not found",
+        ),
+        (
+            r#"<local c="abc"/>"#,
+            "Attribute type 'NotSimple' must be a simple type",
+        ),
+    ] {
+        let errs = validator.validate(&parse(xml).unwrap());
+        assert!(
+            errs.iter().any(|e| e.message.contains(expected)),
+            "expected '{expected}' for {xml}, got {errs:?}"
+        );
+    }
+
+    // Global attributes referenced directly, via attributeGroup, or via anyAttribute.
+    for (xml, expected) in [
+        (
+            r#"<directRef gUnprefixed="abc"/>"#,
+            "Type 'integer' not found",
+        ),
+        (
+            r#"<directRef gForeign="abc"/>"#,
+            "Type '{urn:foreign}integer' not found",
+        ),
+        (
+            r#"<directRef gUnknownXs="abc"/>"#,
+            "Type '{http://www.w3.org/2001/XMLSchema}NotABuiltin' not found",
+        ),
+        (
+            r#"<groupRef gUnprefixed="abc"/>"#,
+            "Type 'integer' not found",
+        ),
+        (
+            r#"<groupRef gForeign="abc"/>"#,
+            "Type '{urn:foreign}integer' not found",
+        ),
+        (
+            r#"<wildcard gUnprefixed="abc"/>"#,
+            "Type 'integer' not found",
+        ),
+        (
+            r#"<wildcard gForeign="abc"/>"#,
+            "Type '{urn:foreign}integer' not found",
+        ),
+    ] {
+        let errs = validator.validate(&parse(xml).unwrap());
+        assert!(
+            errs.iter().any(|e| e.message.contains(expected)),
+            "expected '{expected}' for {xml}, got {errs:?}"
+        );
+    }
+
+    // Direct `<s:attribute ref="gValid"/>` enforces the global attribute's type.
+    assert!(validator
+        .validate(&parse(r#"<directRef gValid="15"/>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<directRef gValid="5"/>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<directRef gValid="abc"/>"#).unwrap())
+        .is_empty());
+}

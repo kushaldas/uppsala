@@ -20,7 +20,7 @@
 //! 5. **`reresolve_types_after_redefine`** updates complex types whose
 //!    group or attributeGroup references may have changed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,7 @@ use std::os::unix::fs::MetadataExt;
 use crate::dom::{Document, NodeId, NodeKind};
 use crate::error::{XmlError, XmlResult};
 
+use super::is_xs_element;
 use super::parser::{
     parse_attribute_group_def, parse_complex_type, parse_model_group_def, parse_simple_type,
 };
@@ -38,7 +39,6 @@ use super::types::{
     AttributeDecl, ContentModel, ElementDecl, Particle, ParticleKind, TypeDef, TypeRef,
     XsdValidator,
 };
-use super::XS_NAMESPACE;
 
 /// Maximum depth of `xs:include` / `xs:redefine` / `xs:import` nesting.
 ///
@@ -48,6 +48,15 @@ use super::XS_NAMESPACE;
 /// in combination with a per-build visited-paths set so self-referential
 /// cycles short-circuit even earlier.
 pub(super) const MAX_INCLUDE_DEPTH: u8 = 16;
+
+/// Internal synthetic namespace for storing pre-redefinition type definitions
+/// saved during `xs:redefine` processing.
+///
+/// Contains NUL (`\0`), which is illegal in XML 1.0 documents (both in
+/// namespace URIs and in type names), keeping saved definitions strictly
+/// outside the user QName space so no user-declared type (e.g.,
+/// `__redefine_base_T`) can ever collide with or overwrite them.
+const REDEFINE_BASE_NAMESPACE: &str = "\0uppsala:redefine-base";
 
 /// State carried through recursive schema composition to detect cycles
 /// and enforce depth limits.
@@ -59,6 +68,9 @@ pub(super) struct CompositionState {
     /// Current recursion depth. Incremented on each external schema
     /// build; errors out when it reaches [`MAX_INCLUDE_DEPTH`].
     pub(super) depth: u8,
+    /// Monotonic counter used to mint distinct internal keys for saved
+    /// pre-redefinition type definitions across nested and sibling redefines.
+    pub(super) next_redefine_id: usize,
 }
 
 struct ResolvedSchemaPath {
@@ -99,7 +111,11 @@ impl CompositionState {
                 visited.insert(c);
             }
         }
-        CompositionState { visited, depth: 0 }
+        CompositionState {
+            visited,
+            depth: 0,
+            next_redefine_id: 0,
+        }
     }
 }
 
@@ -277,10 +293,7 @@ pub(super) fn process_schema_composition(
 
     for child in schema_doc.children(schema_elem) {
         if let Some(NodeKind::Element(elem)) = schema_doc.node_kind(child) {
-            let is_xs = elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || elem.name.prefix.as_deref() == Some("xs")
-                || elem.name.prefix.as_deref() == Some("xsd");
-            if !is_xs {
+            if !is_xs_element(elem) {
                 continue;
             }
 
@@ -352,7 +365,7 @@ pub(super) fn process_schema_composition(
 
                     // For xs:redefine, process inline redefinition children
                     if is_redefine {
-                        process_redefine_children(schema_doc, child, validator)?;
+                        process_redefine_children(schema_doc, child, validator, state)?;
                     }
                 }
                 // xs:import — load an external schema with a different targetNamespace.
@@ -485,8 +498,11 @@ fn merge_external_declarations(validator: &mut XsdValidator, ext: &XsdValidator,
         let mut new_attr = attr.clone();
         // Chameleon: global attributes take on the including schema's target
         // namespace, matching their re-keyed lookup entry.
-        if chameleon && new_attr.namespace.is_none() {
-            new_attr.namespace = target_ns.clone();
+        if chameleon {
+            if new_attr.namespace.is_none() {
+                new_attr.namespace = target_ns.clone();
+            }
+            chameleon_fixup_type_ref(&mut new_attr.type_ref, &target_ns);
         }
         validator
             .global_attributes
@@ -553,8 +569,17 @@ fn chameleon_fixup_type_def(td: &mut TypeDef, target_ns: &Option<String>) {
             chameleon_fixup_attribute_decls(&mut ct.attributes, target_ns);
             chameleon_fixup_content_model(&mut ct.content, target_ns);
         }
-        TypeDef::Simple(_) => {
-            // Simple types don't reference namespaced components that need fixing
+        TypeDef::Simple(ref mut st) => {
+            if let Some((ref mut ns, _)) = st.base_type_ref {
+                if ns.is_none() {
+                    *ns = target_ns.clone();
+                }
+            }
+            if let Some((ref mut ns, _)) = st.item_type_ref {
+                if ns.is_none() {
+                    *ns = target_ns.clone();
+                }
+            }
         }
     }
 }
@@ -570,6 +595,7 @@ fn chameleon_fixup_attribute_decls(attributes: &mut [AttributeDecl], target_ns: 
         if (attr.is_ref || attr.qualified) && attr.namespace.is_none() {
             attr.namespace = target_ns.clone();
         }
+        chameleon_fixup_type_ref(&mut attr.type_ref, target_ns);
     }
 }
 
@@ -607,34 +633,71 @@ fn chameleon_fixup_particles(particles: &mut [Particle], target_ns: &Option<Stri
     }
 }
 
+/// Allocate an unused internal key outside the user QName space for saving the
+/// pre-redefinition version of a self-referencing `simpleType` or `complexType`
+/// in `xs:redefine`.
+///
+/// Using [`REDEFINE_BASE_NAMESPACE`] (which contains NUL, forbidden in XML 1.0)
+/// and a monotonic counter on [`CompositionState`] guarantees that neither
+/// nested/sibling redefines nor ordinary user-declared types in the including
+/// schema can ever collide with or overwrite a saved base definition.
+fn alloc_redefine_base_key(
+    types: &HashMap<(Option<String>, String), TypeDef>,
+    state: &mut CompositionState,
+    name: &str,
+) -> (Option<String>, String) {
+    loop {
+        let id = state.next_redefine_id;
+        state.next_redefine_id += 1;
+        let candidate = (
+            Some(REDEFINE_BASE_NAMESPACE.to_string()),
+            format!("{name}\0{id}"),
+        );
+        if !types.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+}
+
 /// Process inline redefinition children within an `xs:redefine` element.
 ///
 /// Handles `simpleType`, `complexType`, `group`, and `attributeGroup` redefinitions.
-/// For complex types with self-referencing base types (the common redefine pattern),
-/// the old definition is saved under a `__redefine_base_` prefixed key and the new
-/// definition's `base_type` is updated to point to it.
+/// For types with self-referencing base types (the common redefine pattern),
+/// the old definition is saved under an internal synthetic key outside the user
+/// QName space and the new definition's base link is updated to point to it.
 fn process_redefine_children(
     doc: &Document,
     redefine_node: NodeId,
     validator: &mut XsdValidator,
+    state: &mut CompositionState,
 ) -> XmlResult<()> {
     let target_ns = validator.target_namespace.clone();
 
     for child in doc.children(redefine_node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-            let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || child_elem.name.prefix.as_deref() == Some("xs")
-                || child_elem.name.prefix.as_deref() == Some("xsd");
-            if !is_xs {
+            if !is_xs_element(child_elem) {
                 continue;
             }
 
             match child_elem.name.local_name.as_ref() {
                 "simpleType" => {
-                    let type_def = parse_simple_type(doc, child)?;
-                    if let TypeDef::Simple(ref st) = type_def {
-                        if let Some(name) = &st.name {
+                    let mut type_def = parse_simple_type(doc, child)?;
+                    if let TypeDef::Simple(ref mut st) = type_def {
+                        if let Some(name) = st.name.clone() {
                             let key = (target_ns.clone(), name.clone());
+                            // Self-referencing simpleType redefine: save the original
+                            // definition under an internal key outside the user QName
+                            // space and point the redefined type's `base_type_ref` at it.
+                            if let Some(ref base) = st.base_type_ref {
+                                if base.1 == name && base.0 == target_ns {
+                                    if let Some(old_td) = validator.types.get(&key).cloned() {
+                                        let old_key =
+                                            alloc_redefine_base_key(&validator.types, state, &name);
+                                        validator.types.insert(old_key.clone(), old_td);
+                                        st.base_type_ref = Some(old_key);
+                                    }
+                                }
+                            }
                             validator.types.insert(key, type_def);
                         }
                     }
@@ -642,8 +705,8 @@ fn process_redefine_children(
                 "complexType" => {
                     // For redefine, self-references (base="X" where X is the name
                     // being redefined) should resolve to the OLD definition.
-                    // We rename the old definition to a unique key and update the
-                    // new definition's base_type to reference the renamed key.
+                    // We save the old definition under an internal key outside the
+                    // user QName space and update the new definition's base_type.
                     let local_elem_ns = target_ns.clone(); // qualified by default in redefined types
                     let type_def = parse_complex_type(
                         doc,
@@ -660,11 +723,11 @@ fn process_redefine_children(
                         if let Some(name) = &ct.name {
                             let key = (target_ns.clone(), name.clone());
                             // If the base_type references itself (same name), it's a
-                            // self-referencing redefine: save old def under a unique key.
+                            // self-referencing redefine: save old def under an internal key.
                             if let Some(ref base) = ct.base_type {
                                 if base.1 == *name && base.0 == target_ns {
                                     let old_key =
-                                        (target_ns.clone(), format!("__redefine_base_{}", name));
+                                        alloc_redefine_base_key(&validator.types, state, name);
                                     if let Some(old_td) = validator.types.get(&key).cloned() {
                                         validator.types.insert(old_key.clone(), old_td);
                                     }

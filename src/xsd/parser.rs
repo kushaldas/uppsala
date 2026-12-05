@@ -31,7 +31,7 @@ use super::types::{
     NamespaceConstraint, Particle, ParticleKind, ProcessContents, SimpleTypeDef, TypeDef, TypeRef,
     WhiteSpaceHandling,
 };
-use super::XS_NAMESPACE;
+use super::{is_xs_element, XS_NAMESPACE};
 
 /// Parse a top-level or local `<xs:element>` declaration into an `ElementDecl`.
 ///
@@ -103,16 +103,16 @@ pub(super) fn parse_element_decl(
     };
 
     let type_ref = if let Some(type_name) = elem.get_attribute("type") {
-        resolve_type_name(doc, node, type_name, schema_target_ns)?
+        resolve_type_name(doc, node, type_name, "type")?
     } else {
         // Check for inline type definition
         let mut inline_type = TypeRef::BuiltIn(BuiltInType::AnyType);
         for child in doc.children(node) {
             if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-                let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                    || child_elem.name.prefix.as_deref() == Some("xs")
-                    || child_elem.name.prefix.as_deref() == Some("xsd");
-                if is_xs && child_elem.name.local_name == "complexType" {
+                if !is_xs_element(child_elem) {
+                    continue;
+                }
+                if child_elem.name.local_name == "complexType" {
                     inline_type = TypeRef::Inline(Box::new(parse_complex_type(
                         doc,
                         child,
@@ -124,7 +124,7 @@ pub(super) fn parse_element_decl(
                         block_default_ext,
                         block_default_rst,
                     )?));
-                } else if is_xs && child_elem.name.local_name == "simpleType" {
+                } else if child_elem.name.local_name == "simpleType" {
                     inline_type = TypeRef::Inline(Box::new(parse_simple_type(doc, child)?));
                 }
             }
@@ -157,10 +157,7 @@ fn parse_identity_constraints(doc: &Document, elem_node: NodeId) -> Vec<Identity
     let mut constraints = Vec::new();
     for child in doc.children(elem_node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-            let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || child_elem.name.prefix.as_deref() == Some("xs")
-                || child_elem.name.prefix.as_deref() == Some("xsd");
-            if !is_xs {
+            if !is_xs_element(child_elem) {
                 continue;
             }
             let kind = match child_elem.name.local_name.as_ref() {
@@ -187,10 +184,7 @@ fn parse_identity_constraints(doc: &Document, elem_node: NodeId) -> Vec<Identity
 
                 for gc in doc.children(child) {
                     if let Some(NodeKind::Element(gc_elem)) = doc.node_kind(gc) {
-                        let gc_is_xs = gc_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                            || gc_elem.name.prefix.as_deref() == Some("xs")
-                            || gc_elem.name.prefix.as_deref() == Some("xsd");
-                        if !gc_is_xs {
+                        if !is_xs_element(gc_elem) {
                             continue;
                         }
                         if let Some(gce) = doc.element(gc) {
@@ -275,63 +269,73 @@ fn parse_substitution_group(
     }
 }
 
-/// Resolve a type name string (possibly with `xs:`/`xsd:` prefix) to a `TypeRef`.
+/// Resolve a QName attribute (`type`, `base`, or `itemType`) on an XSD
+/// declaration or derivation element to an expanded `(namespace_uri, local_name)`
+/// pair.
 ///
-/// If the name matches a built-in XSD type, returns `TypeRef::BuiltIn`.
-/// Otherwise returns `TypeRef::Named` with the appropriate namespace.
+/// Strips surrounding XML whitespace (`#x20`, `#x9`, `#xD`, `#xA`) per QName
+/// whitespace-collapse semantics. Prefixed QNames must resolve against
+/// in-scope namespace declarations; undeclared prefixes fail closed with a
+/// validation error. Unprefixed QNames resolve to the in-scope default
+/// namespace, or `None` (no namespace) when no default namespace is bound
+/// (chameleon includes requalify `None` references during composition).
+fn resolve_qname(
+    doc: &Document,
+    node: NodeId,
+    qname: &str,
+    attr_name: &str,
+) -> XmlResult<(Option<String>, String)> {
+    let trimmed = qname.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    if trimmed.is_empty() {
+        return Err(XmlError::validation(format!(
+            "Empty {} QName '{}'",
+            attr_name, qname
+        )));
+    }
+    let resolver = build_resolver_for_node(doc, node);
+    if let Some(colon) = trimmed.find(':') {
+        let prefix = &trimmed[..colon];
+        let local = &trimmed[colon + 1..];
+        if prefix.is_empty() || local.is_empty() || local.contains(':') {
+            return Err(XmlError::validation(format!(
+                "Invalid {} QName '{}'",
+                attr_name, qname
+            )));
+        }
+        let ns_uri = resolver.resolve(prefix).ok_or_else(|| {
+            XmlError::validation(format!(
+                "Undeclared namespace prefix '{}' in {} QName '{}'",
+                prefix, attr_name, qname
+            ))
+        })?;
+        Ok((Some(ns_uri.to_string()), local.to_string()))
+    } else {
+        let ns_uri = resolver
+            .resolve_default()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        Ok((ns_uri, trimmed.to_string()))
+    }
+}
+
+/// Resolve a type QName attribute (`type` or `base`) to a `TypeRef`.
+///
+/// Resolves the expanded QName against in-scope namespace declarations first
+/// and recognizes built-in XSD types only when the resolved namespace is
+/// `XS_NAMESPACE`. Otherwise returns `TypeRef::Named(ns_uri, local)`.
 pub(super) fn resolve_type_name(
     doc: &Document,
     node: NodeId,
     type_name: &str,
-    target_ns: &Option<String>,
+    attr_name: &str,
 ) -> XmlResult<TypeRef> {
-    // Check for xs: prefix
-    let (prefix, local) = if let Some(colon) = type_name.find(':') {
-        (&type_name[..colon], &type_name[colon + 1..])
-    } else {
-        ("", type_name)
-    };
-
-    let is_builtin = prefix == "xs" || prefix == "xsd";
-
-    if is_builtin {
-        if let Some(bt) = parse_builtin_type(local) {
+    let (ns_uri, local) = resolve_qname(doc, node, type_name, attr_name)?;
+    if ns_uri.as_deref() == Some(XS_NAMESPACE) {
+        if let Some(bt) = parse_builtin_type(&local) {
             return Ok(TypeRef::BuiltIn(bt));
         }
     }
-
-    // Even without an xs:/xsd: prefix, check if the local name matches a built-in type.
-    // This handles schemas where the XSD namespace is the default namespace
-    // (e.g., xmlns="http://www.w3.org/2001/XMLSchema").
-    if prefix.is_empty() {
-        if let Some(bt) = parse_builtin_type(local) {
-            return Ok(TypeRef::BuiltIn(bt));
-        }
-    }
-
-    // Named type reference
-    if is_builtin {
-        Ok(TypeRef::Named(
-            Some(XS_NAMESPACE.to_string()),
-            local.to_string(),
-        ))
-    } else if prefix.is_empty() {
-        Ok(TypeRef::Named(target_ns.clone(), local.to_string()))
-    } else {
-        let resolver = build_resolver_for_node(doc, node);
-        let ns_uri = resolver.resolve(prefix).ok_or_else(|| {
-            XmlError::validation(format!(
-                "Undeclared namespace prefix '{}' in type QName '{}'",
-                prefix, type_name
-            ))
-        })?;
-        if ns_uri.as_ref() == XS_NAMESPACE {
-            if let Some(bt) = parse_builtin_type(local) {
-                return Ok(TypeRef::BuiltIn(bt));
-            }
-        }
-        Ok(TypeRef::Named(Some(ns_uri.to_string()), local.to_string()))
-    }
+    Ok(TypeRef::Named(ns_uri, local))
 }
 
 /// Map a local type name to the corresponding `BuiltInType` variant.
@@ -443,11 +447,7 @@ pub(super) fn parse_complex_type(
 
     for child in doc.children(node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-            let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || child_elem.name.prefix.as_deref() == Some("xs")
-                || child_elem.name.prefix.as_deref() == Some("xsd");
-
-            if !is_xs {
+            if !is_xs_element(child_elem) {
                 continue;
             }
 
@@ -562,11 +562,7 @@ pub(super) fn parse_complex_type(
                     // Handle extension/restriction
                     for grandchild in doc.children(child) {
                         if let Some(NodeKind::Element(gc_elem)) = doc.node_kind(grandchild) {
-                            let gc_is_xs = gc_elem.name.namespace_uri.as_deref()
-                                == Some(XS_NAMESPACE)
-                                || gc_elem.name.prefix.as_deref() == Some("xs")
-                                || gc_elem.name.prefix.as_deref() == Some("xsd");
-                            if !gc_is_xs {
+                            if !is_xs_element(gc_elem) {
                                 continue;
                             }
                             match gc_elem.name.local_name.as_ref() {
@@ -575,13 +571,8 @@ pub(super) fn parse_complex_type(
                                     derived_by_extension = Some(is_extension);
                                     if let Some(base) = gc_elem.get_attribute("base") {
                                         // Track base type for block checking
-                                        // Type references always resolve against the schema target namespace
-                                        let base_ref = resolve_type_name(
-                                            doc,
-                                            grandchild,
-                                            base,
-                                            schema_target_ns,
-                                        )?;
+                                        let base_ref =
+                                            resolve_type_name(doc, grandchild, base, "base")?;
                                         if let TypeRef::Named(ns, ln) = &base_ref {
                                             base_type = Some((ns.clone(), ln.clone()));
                                         }
@@ -593,14 +584,7 @@ pub(super) fn parse_complex_type(
                                         if let Some(NodeKind::Element(gc_child_elem)) =
                                             doc.node_kind(gc_child)
                                         {
-                                            let gcce_is_xs =
-                                                gc_child_elem.name.namespace_uri.as_deref()
-                                                    == Some(XS_NAMESPACE)
-                                                    || gc_child_elem.name.prefix.as_deref()
-                                                        == Some("xs")
-                                                    || gc_child_elem.name.prefix.as_deref()
-                                                        == Some("xsd");
-                                            if !gcce_is_xs {
+                                            if !is_xs_element(gc_child_elem) {
                                                 continue;
                                             }
                                             match gc_child_elem.name.local_name.as_ref() {
@@ -803,10 +787,7 @@ pub(super) fn parse_attribute_group_def(
 
     for child in doc.children(node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-            let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || child_elem.name.prefix.as_deref() == Some("xs")
-                || child_elem.name.prefix.as_deref() == Some("xsd");
-            if !is_xs {
+            if !is_xs_element(child_elem) {
                 continue;
             }
             match child_elem.name.local_name.as_ref() {
@@ -896,10 +877,7 @@ pub(super) fn parse_model_group_def(
 
     for child in doc.children(node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-            let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || child_elem.name.prefix.as_deref() == Some("xs")
-                || child_elem.name.prefix.as_deref() == Some("xsd");
-            if !is_xs {
+            if !is_xs_element(child_elem) {
                 continue;
             }
             match child_elem.name.local_name.as_ref() {
@@ -1028,11 +1006,7 @@ fn parse_particles(
 
     for child in doc.children(node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-            let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                || child_elem.name.prefix.as_deref() == Some("xs")
-                || child_elem.name.prefix.as_deref() == Some("xsd");
-
-            if !is_xs {
+            if !is_xs_element(child_elem) {
                 continue;
             }
 
@@ -1206,7 +1180,7 @@ fn local_attribute_is_qualified(doc: &Document, node: NodeId) -> bool {
     let mut current = doc.parent(node);
     while let Some(ancestor) = current {
         if let Some(NodeKind::Element(e)) = doc.node_kind(ancestor) {
-            if e.name.local_name == "schema" {
+            if is_xs_element(e) && e.name.local_name == "schema" {
                 return e.get_attribute("attributeFormDefault") == Some("qualified");
             }
         }
@@ -1251,16 +1225,13 @@ fn parse_attribute_decl(
     };
 
     let type_ref = if let Some(type_name) = elem.get_attribute("type") {
-        resolve_type_name(doc, node, type_name, &None)?
+        resolve_type_name(doc, node, type_name, "type")?
     } else {
         // Check for inline simpleType child
         let mut found_inline = None;
         for child in doc.children(node) {
             if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-                let is_xs = child_elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
-                    || child_elem.name.prefix.as_deref() == Some("xs")
-                    || child_elem.name.prefix.as_deref() == Some("xsd");
-                if is_xs && child_elem.name.local_name == "simpleType" {
+                if is_xs_element(child_elem) && child_elem.name.local_name == "simpleType" {
                     found_inline = Some(TypeRef::Inline(Box::new(parse_simple_type(doc, child)?)));
                     break;
                 }
@@ -1288,7 +1259,7 @@ fn parse_attribute_decl(
 /// Parse an `<xs:simpleType>` declaration into a `TypeDef::Simple`.
 ///
 /// Handles:
-/// - `<xs:list itemType="...">` — sets `is_list` and `item_type`
+/// - `<xs:list itemType="...">` or inline `<xs:list><xs:simpleType>`
 /// - `<xs:restriction base="...">` — resolves built-in or user-defined base types
 /// - Inline `<xs:simpleType>` base within restriction (no `base` attribute)
 /// - All facets: length, minLength, maxLength, pattern, enumeration, min/maxInclusive,
@@ -1304,84 +1275,97 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
     let mut facets = Vec::new();
     let mut is_list = false;
     let mut item_type = None;
-    let mut item_type_local: Option<String> = None;
-    // Store the non-builtin base type local name for later resolution
-    let mut base_type_local: Option<String> = None;
+    let mut item_facets = Vec::new();
+    let mut item_type_ref: Option<(Option<String>, String)> = None;
+    // Store non-builtin base type expanded QName for post-build resolution.
+    let mut base_type_ref: Option<(Option<String>, String)> = None;
 
     for child in doc.children(node) {
         if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
+            if !is_xs_element(child_elem) {
+                continue;
+            }
             if child_elem.name.local_name == "list" {
                 // This is a list type
                 is_list = true;
                 if let Some(item_type_name) = child_elem.get_attribute("itemType") {
-                    let (_prefix, local) = if let Some(colon) = item_type_name.find(':') {
-                        (&item_type_name[..colon], &item_type_name[colon + 1..])
+                    let (item_ns, local) = resolve_qname(doc, child, item_type_name, "itemType")?;
+                    if item_ns.as_deref() == Some(XS_NAMESPACE) {
+                        if let Some(bt) = parse_builtin_type(&local) {
+                            item_type = Some(bt);
+                        } else {
+                            item_type = None;
+                            item_type_ref = Some((item_ns, local));
+                        }
                     } else {
-                        ("", item_type_name)
-                    };
-                    item_type = parse_builtin_type(local);
-                    if item_type.is_none() {
-                        // User-defined item type — store name for later resolution
-                        item_type = Some(BuiltInType::String);
-                        item_type_local = Some(local.to_string());
+                        // User-defined item type — preserve expanded QName and
+                        // do not install a String fallback.
+                        item_type = None;
+                        item_type_ref = Some((item_ns, local));
+                    }
+                } else {
+                    // Check for inline <simpleType> child as list item type
+                    for inner_child in doc.children(child) {
+                        if let Some(NodeKind::Element(inner_elem)) = doc.node_kind(inner_child) {
+                            if is_xs_element(inner_elem)
+                                && inner_elem.name.local_name == "simpleType"
+                            {
+                                if let TypeDef::Simple(inner_st) =
+                                    parse_simple_type(doc, inner_child)?
+                                {
+                                    if let Some(bref) = inner_st.base_type_ref {
+                                        item_type = None;
+                                        item_type_ref = Some(bref);
+                                        item_facets = inner_st.facets;
+                                    } else {
+                                        item_type = Some(inner_st.base);
+                                        item_facets = inner_st.facets;
+                                    }
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
             } else if child_elem.name.local_name == "restriction" {
                 if let Some(base_name) = child_elem.get_attribute("base") {
-                    let (prefix, local) = if let Some(colon) = base_name.find(':') {
-                        (&base_name[..colon], &base_name[colon + 1..])
-                    } else {
-                        ("", base_name)
-                    };
-                    if prefix == "xs" || prefix == "xsd" {
-                        // Explicitly XSD-prefixed: always a built-in type
-                        if matches!(local, "NMTOKENS" | "IDREFS" | "ENTITIES") {
-                            is_list = true;
-                            item_type = match local {
-                                "NMTOKENS" => Some(BuiltInType::NMTOKEN),
-                                "IDREFS" => Some(BuiltInType::IDREF),
-                                "ENTITIES" => Some(BuiltInType::ENTITY),
-                                _ => None,
-                            };
-                        }
-                        base = parse_builtin_type(local).unwrap_or(BuiltInType::String);
-                    } else if prefix.is_empty() {
-                        // Unprefixed: try built-in first, fall back to user-defined
-                        if matches!(local, "NMTOKENS" | "IDREFS" | "ENTITIES") {
-                            is_list = true;
-                            item_type = match local {
-                                "NMTOKENS" => Some(BuiltInType::NMTOKEN),
-                                "IDREFS" => Some(BuiltInType::IDREF),
-                                "ENTITIES" => Some(BuiltInType::ENTITY),
-                                _ => None,
-                            };
-                            base = parse_builtin_type(local).unwrap_or(BuiltInType::String);
-                        } else if let Some(bt) = parse_builtin_type(local) {
+                    let (base_ns, local) = resolve_qname(doc, child, base_name, "base")?;
+                    if base_ns.as_deref() == Some(XS_NAMESPACE) {
+                        if let Some(bt) = parse_builtin_type(&local) {
+                            if matches!(local.as_str(), "NMTOKENS" | "IDREFS" | "ENTITIES") {
+                                is_list = true;
+                                item_type = match local.as_str() {
+                                    "NMTOKENS" => Some(BuiltInType::NMTOKEN),
+                                    "IDREFS" => Some(BuiltInType::IDREF),
+                                    "ENTITIES" => Some(BuiltInType::ENTITY),
+                                    _ => None,
+                                };
+                            }
                             base = bt;
                         } else {
-                            // Not a built-in type — user-defined type
-                            base_type_local = Some(local.to_string());
+                            base_type_ref = Some((base_ns, local));
                         }
                     } else {
-                        // Non-builtin base type — store for later resolution
-                        base_type_local = Some(local.to_string());
+                        // User-defined base type — preserve expanded QName for resolution.
+                        base_type_ref = Some((base_ns, local));
                     }
                 } else {
                     // No base attribute — check for inline <simpleType> child as base type
                     for inner_child in doc.children(child) {
                         if let Some(NodeKind::Element(inner_elem)) = doc.node_kind(inner_child) {
-                            let inner_is_xs = inner_elem.name.namespace_uri.as_deref()
-                                == Some(XS_NAMESPACE)
-                                || inner_elem.name.prefix.as_deref() == Some("xs")
-                                || inner_elem.name.prefix.as_deref() == Some("xsd");
-                            if inner_is_xs && inner_elem.name.local_name == "simpleType" {
-                                if let Ok(TypeDef::Simple(inner_st)) =
-                                    parse_simple_type(doc, inner_child)
+                            if is_xs_element(inner_elem)
+                                && inner_elem.name.local_name == "simpleType"
+                            {
+                                if let TypeDef::Simple(inner_st) =
+                                    parse_simple_type(doc, inner_child)?
                                 {
                                     base = inner_st.base;
                                     is_list = inner_st.is_list;
                                     item_type = inner_st.item_type;
-                                    item_type_local = inner_st._item_type_local.clone();
+                                    item_facets = inner_st.item_facets;
+                                    base_type_ref = inner_st.base_type_ref;
+                                    item_type_ref = inner_st.item_type_ref;
+                                    facets.extend(inner_st.facets);
                                 }
                                 break;
                             }
@@ -1389,57 +1373,64 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                     }
                 }
 
-                // Parse facets
+                // Parse this restriction's own facets separately before
+                // combining with any inherited inline-base facets so sibling
+                // `<enumeration>` elements merge with each other without
+                // merging into an inherited `Facet::Enumeration`.
+                let mut own_facets = Vec::new();
                 for facet_child in doc.children(child) {
                     if let Some(NodeKind::Element(facet_elem)) = doc.node_kind(facet_child) {
+                        if !is_xs_element(facet_elem) {
+                            continue;
+                        }
                         let value = facet_elem.get_attribute("value").unwrap_or("").to_string();
 
                         match facet_elem.name.local_name.as_ref() {
                             "minLength" => {
                                 if let Ok(n) = value.parse() {
-                                    facets.push(Facet::MinLength(n));
+                                    own_facets.push(Facet::MinLength(n));
                                 }
                             }
                             "maxLength" => {
                                 if let Ok(n) = value.parse() {
-                                    facets.push(Facet::MaxLength(n));
+                                    own_facets.push(Facet::MaxLength(n));
                                 }
                             }
                             "length" => {
                                 if let Ok(n) = value.parse() {
-                                    facets.push(Facet::Length(n));
+                                    own_facets.push(Facet::Length(n));
                                 }
                             }
                             "pattern" => {
-                                facets.push(Facet::Pattern(value));
+                                own_facets.push(Facet::Pattern(value));
                             }
                             "enumeration" => {
-                                // Collect all enumerations
-                                if let Some(Facet::Enumeration(ref mut vals)) = facets
+                                // Collect all sibling enumerations in this restriction step
+                                if let Some(Facet::Enumeration(ref mut vals)) = own_facets
                                     .iter_mut()
                                     .find(|f| matches!(f, Facet::Enumeration(_)))
                                 {
                                     vals.push(value);
                                 } else {
-                                    facets.push(Facet::Enumeration(vec![value]));
+                                    own_facets.push(Facet::Enumeration(vec![value]));
                                 }
                             }
-                            "minInclusive" => facets.push(Facet::MinInclusive(value)),
-                            "maxInclusive" => facets.push(Facet::MaxInclusive(value)),
-                            "minExclusive" => facets.push(Facet::MinExclusive(value)),
-                            "maxExclusive" => facets.push(Facet::MaxExclusive(value)),
+                            "minInclusive" => own_facets.push(Facet::MinInclusive(value)),
+                            "maxInclusive" => own_facets.push(Facet::MaxInclusive(value)),
+                            "minExclusive" => own_facets.push(Facet::MinExclusive(value)),
+                            "maxExclusive" => own_facets.push(Facet::MaxExclusive(value)),
                             "totalDigits" => {
                                 if let Ok(n) = value.parse() {
-                                    facets.push(Facet::TotalDigits(n));
+                                    own_facets.push(Facet::TotalDigits(n));
                                 }
                             }
                             "fractionDigits" => {
                                 if let Ok(n) = value.parse() {
-                                    facets.push(Facet::FractionDigits(n));
+                                    own_facets.push(Facet::FractionDigits(n));
                                 }
                             }
                             "whiteSpace" => {
-                                facets.push(Facet::WhiteSpace(match value.as_str() {
+                                own_facets.push(Facet::WhiteSpace(match value.as_str() {
                                     "preserve" => WhiteSpaceHandling::Preserve,
                                     "replace" => WhiteSpaceHandling::Replace,
                                     "collapse" => WhiteSpaceHandling::Collapse,
@@ -1450,6 +1441,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                         }
                     }
                 }
+                facets.extend(own_facets);
             }
         }
     }
@@ -1460,8 +1452,8 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
         facets,
         is_list,
         item_type,
-        item_facets: Vec::new(),
-        _base_type_local: base_type_local,
-        _item_type_local: item_type_local,
+        item_facets,
+        base_type_ref,
+        item_type_ref,
     }))
 }

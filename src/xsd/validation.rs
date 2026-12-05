@@ -23,7 +23,7 @@ use super::builtins::{
 use super::parser::parse_builtin_type;
 use super::types::*;
 use super::wildcard::wildcard_allows_namespace;
-use super::{XSI_NAMESPACE, XS_NAMESPACE};
+use super::{is_xsi_attribute, XSI_NAMESPACE, XS_NAMESPACE};
 
 fn attr_decl_matches(attr: &crate::dom::Attribute<'_>, decl: &AttributeDecl) -> bool {
     attr.name.local_name == decl.name
@@ -177,15 +177,8 @@ impl XsdValidator {
     fn resolve_xsi_type(&self, doc: &Document, node: NodeId) -> Option<XsiTypeResult> {
         let elem = doc.element(node)?;
 
-        // Look for xsi:type attribute
-        let xsi_type_value = elem.get_attribute_ns(XSI_NAMESPACE, "type").or_else(|| {
-            // Also try by prefix match for elements where namespace resolution
-            // hasn't been applied to attributes
-            elem.attributes
-                .iter()
-                .find(|a| a.name.local_name == "type" && a.name.prefix.as_deref() == Some("xsi"))
-                .map(|a| &*a.value)
-        })?;
+        // Look for {http://www.w3.org/2001/XMLSchema-instance}type attribute
+        let xsi_type_value = elem.get_attribute_ns(XSI_NAMESPACE, "type")?;
 
         // Parse the QName value (may be prefixed like "xs:int")
         let (prefix, local_name) = if let Some(colon_pos) = xsi_type_value.find(':') {
@@ -688,14 +681,9 @@ impl XsdValidator {
             return;
         }
 
-        // Check for xsi:nil="true"
+        // Check for {http://www.w3.org/2001/XMLSchema-instance}nil="true"
         if let Some(elem) = doc.element(node) {
-            let xsi_nil_value = elem.get_attribute_ns(XSI_NAMESPACE, "nil").or_else(|| {
-                elem.attributes
-                    .iter()
-                    .find(|a| a.name.local_name == "nil" && a.name.prefix.as_deref() == Some("xsi"))
-                    .map(|a| &*a.value)
-            });
+            let xsi_nil_value = elem.get_attribute_ns(XSI_NAMESPACE, "nil");
             if xsi_nil_value == Some("true") || xsi_nil_value == Some("1") {
                 if !decl.nillable {
                     errors.push(ValidationError {
@@ -1047,13 +1035,25 @@ impl XsdValidator {
                     .find(|a| attr_decl_matches(a, attr_decl))
                 {
                     let value = &attr.value;
+                    // For attribute references (`<xs:attribute ref="..."/>`) parsed
+                    // outside an attributeGroup, resolve the referenced global
+                    // attribute declaration's type_ref if available.
+                    let resolved_type_ref = if attr_decl.is_ref {
+                        let key = (attr_decl.namespace.clone(), attr_decl.name.clone());
+                        self.global_attributes
+                            .get(&key)
+                            .map(|g| &g.type_ref)
+                            .unwrap_or(&attr_decl.type_ref)
+                    } else {
+                        &attr_decl.type_ref
+                    };
                     debug_log!(
                         "validating attr {}={} against {:?}",
                         attr_decl.name,
                         value,
-                        attr_decl.type_ref
+                        resolved_type_ref
                     );
-                    self.validate_attribute_value(value, &attr_decl.type_ref, doc, node, errors);
+                    self.validate_attribute_value(value, resolved_type_ref, doc, node, errors);
                 }
             }
 
@@ -1070,11 +1070,8 @@ impl XsdValidator {
                     {
                         continue;
                     }
-                    // Skip xsi:* attributes
-                    if attr.name.prefix.as_deref() == Some("xsi")
-                        || attr.name.namespace_uri.as_deref()
-                            == Some("http://www.w3.org/2001/XMLSchema-instance")
-                    {
+                    // Skip {http://www.w3.org/2001/XMLSchema-instance}* attributes
+                    if is_xsi_attribute(attr) {
                         continue;
                     }
                     // Skip if already matched by an explicit attribute declaration
@@ -1148,11 +1145,8 @@ impl XsdValidator {
                     {
                         continue;
                     }
-                    // Skip xsi:* attributes
-                    if attr.name.prefix.as_deref() == Some("xsi")
-                        || attr.name.namespace_uri.as_deref()
-                            == Some("http://www.w3.org/2001/XMLSchema-instance")
-                    {
+                    // Skip {http://www.w3.org/2001/XMLSchema-instance}* attributes
+                    if is_xsi_attribute(attr) {
                         continue;
                     }
                     // Check if declared
@@ -2098,6 +2092,152 @@ impl XsdValidator {
         }
     }
 
+    /// Validate a value string against a simple type definition, walking
+    /// `base_type_ref` and `item_type_ref` links iteratively so inherited
+    /// facets are enforced in base-to-derived order without copying ancestor
+    /// facet vectors into every derived type.
+    fn validate_simple_type_value(
+        &self,
+        text: &str,
+        st: &SimpleTypeDef,
+        doc: &Document,
+        node: NodeId,
+        errors: &mut Vec<ValidationError>,
+    ) {
+        let mut chain: Vec<&SimpleTypeDef> = Vec::new();
+        let mut cur = st;
+        let mut steps = 0usize;
+        loop {
+            chain.push(cur);
+            let Some(ref base_key) = cur.base_type_ref else {
+                break;
+            };
+            steps += 1;
+            if steps > self.types.len() {
+                break;
+            }
+            match self.types.get(base_key) {
+                Some(TypeDef::Simple(base_st)) => cur = base_st,
+                _ => break,
+            }
+        }
+
+        // Compute the effective XSD whiteSpace normalization mode for this
+        // simple type: list types always collapse (XSD Part 2 §4.3.6); atomic
+        // types start from their built-in base type's whiteSpace mode and
+        // tighten with any stricter whiteSpace facets along the derivation
+        // chain before validating built-in or facet constraints.
+        let mut ws_mode = if st.is_list {
+            WhiteSpaceHandling::Collapse
+        } else {
+            whitespace_for_type(&st.base)
+        };
+        for layer in chain.iter().rev() {
+            for facet in &layer.facets {
+                if let Facet::WhiteSpace(ws) = facet {
+                    if *ws > ws_mode {
+                        ws_mode = *ws;
+                    }
+                }
+            }
+        }
+        let normalized = apply_whitespace_normalization(text, &ws_mode);
+        let text = normalized.as_str();
+
+        if st.is_list {
+            // List type: value is whitespace-separated items
+            let items: Vec<&str> = text.split_whitespace().collect();
+
+            // Validate each item against the item type
+            if let Some(ref item_bt) = st.item_type {
+                // Collect item-type derivation chain(s) once per value rather
+                // than re-walking for every list item.
+                let mut item_ref_chain: Vec<&SimpleTypeDef> = Vec::new();
+                for layer in chain.iter().rev() {
+                    if let Some(ref item_key) = layer.item_type_ref {
+                        let Some(TypeDef::Simple(item_st)) = self.types.get(item_key) else {
+                            continue;
+                        };
+                        let mut item_cur = item_st;
+                        let mut item_chain: Vec<&SimpleTypeDef> = Vec::new();
+                        let mut item_steps = 0usize;
+                        loop {
+                            item_chain.push(item_cur);
+                            let Some(ref bk) = item_cur.base_type_ref else {
+                                break;
+                            };
+                            item_steps += 1;
+                            if item_steps > self.types.len() {
+                                break;
+                            }
+                            match self.types.get(bk) {
+                                Some(TypeDef::Simple(base_st)) => item_cur = base_st,
+                                _ => break,
+                            }
+                        }
+                        item_ref_chain.extend(item_chain.into_iter().rev());
+                    }
+                }
+
+                for item in &items {
+                    validate_builtin_value(item, item_bt, doc, node, errors, self.lenient);
+                    // Validate facets inherited from named itemType chains
+                    for item_layer in &item_ref_chain {
+                        for facet in &item_layer.facets {
+                            validate_facet(
+                                item,
+                                facet,
+                                item_bt,
+                                doc,
+                                node,
+                                errors,
+                                self.enforce_qname_length_facets,
+                            );
+                        }
+                    }
+                    // Validate inline item facets declared directly on `<xs:list><xs:simpleType>`
+                    for layer in chain.iter().rev() {
+                        for facet in &layer.item_facets {
+                            validate_facet(
+                                item,
+                                facet,
+                                item_bt,
+                                doc,
+                                node,
+                                errors,
+                                self.enforce_qname_length_facets,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Validate list-level facets (length counts items, not chars)
+            for layer in chain.iter().rev() {
+                for facet in &layer.facets {
+                    validate_list_facet(&items, facet, text, doc, node, errors);
+                }
+            }
+        } else {
+            validate_builtin_value(text, &st.base, doc, node, errors, self.lenient);
+
+            // Validate facets in base-to-derived order
+            for layer in chain.iter().rev() {
+                for facet in &layer.facets {
+                    validate_facet(
+                        text,
+                        facet,
+                        &st.base,
+                        doc,
+                        node,
+                        errors,
+                        self.enforce_qname_length_facets,
+                    );
+                }
+            }
+        }
+    }
+
     /// Validate simple (text) content of an element against a simple type definition.
     ///
     /// Handles both list types (whitespace-separated items validated individually)
@@ -2110,53 +2250,7 @@ impl XsdValidator {
         errors: &mut Vec<ValidationError>,
     ) {
         let raw_text = doc.text_content_deep(node);
-        // Apply XSD whiteSpace normalization before any validation.
-        let ws_mode = whitespace_for_type(&st.base);
-        let text = apply_whitespace_normalization(&raw_text, &ws_mode);
-
-        if st.is_list {
-            // List type: value is whitespace-separated items
-            let items: Vec<&str> = text.split_whitespace().collect();
-
-            // Validate each item against the item type
-            if let Some(ref item_bt) = st.item_type {
-                for item in &items {
-                    validate_builtin_value(item, item_bt, doc, node, errors, self.lenient);
-                    // Also validate item-level facets (from user-defined item types)
-                    for facet in &st.item_facets {
-                        validate_facet(
-                            item,
-                            facet,
-                            item_bt,
-                            doc,
-                            node,
-                            errors,
-                            self.enforce_qname_length_facets,
-                        );
-                    }
-                }
-            }
-
-            // Validate list-level facets (length counts items, not chars)
-            for facet in &st.facets {
-                validate_list_facet(&items, facet, &text, doc, node, errors);
-            }
-        } else {
-            validate_builtin_value(&text, &st.base, doc, node, errors, self.lenient);
-
-            // Validate facets
-            for facet in &st.facets {
-                validate_facet(
-                    &text,
-                    facet,
-                    &st.base,
-                    doc,
-                    node,
-                    errors,
-                    self.enforce_qname_length_facets,
-                );
-            }
-        }
+        self.validate_simple_type_value(&raw_text, st, doc, node, errors);
     }
 
     /// Validate an attribute value against its declared type reference.
@@ -2180,55 +2274,7 @@ impl XsdValidator {
             TypeRef::Inline(td) => {
                 match td.as_ref() {
                     TypeDef::Simple(st) => {
-                        if st.is_list {
-                            let items: Vec<&str> = value.split_whitespace().collect();
-                            if let Some(ref item_bt) = st.item_type {
-                                for item in &items {
-                                    validate_builtin_value(
-                                        item,
-                                        item_bt,
-                                        doc,
-                                        node,
-                                        errors,
-                                        self.lenient,
-                                    );
-                                    for facet in &st.item_facets {
-                                        validate_facet(
-                                            item,
-                                            facet,
-                                            item_bt,
-                                            doc,
-                                            node,
-                                            errors,
-                                            self.enforce_qname_length_facets,
-                                        );
-                                    }
-                                }
-                            }
-                            for facet in &st.facets {
-                                validate_list_facet(&items, facet, value, doc, node, errors);
-                            }
-                        } else {
-                            validate_builtin_value(
-                                value,
-                                &st.base,
-                                doc,
-                                node,
-                                errors,
-                                self.lenient,
-                            );
-                            for facet in &st.facets {
-                                validate_facet(
-                                    value,
-                                    facet,
-                                    &st.base,
-                                    doc,
-                                    node,
-                                    errors,
-                                    self.enforce_qname_length_facets,
-                                );
-                            }
-                        }
+                        self.validate_simple_type_value(value, st, doc, node, errors);
                     }
                     TypeDef::Complex(_) => {
                         // Attributes shouldn't have complex types
@@ -2243,54 +2289,39 @@ impl XsdValidator {
                     key,
                     self.types.contains_key(&key)
                 );
-                if let Some(TypeDef::Simple(st)) = self.types.get(&key) {
-                    debug_log!("SimpleTypeDef base={:?} facets={:?}", st.base, st.facets);
-                    if st.is_list {
-                        let items: Vec<&str> = value.split_whitespace().collect();
-                        if let Some(ref item_bt) = st.item_type {
-                            for item in &items {
-                                validate_builtin_value(
-                                    item,
-                                    item_bt,
-                                    doc,
-                                    node,
-                                    errors,
-                                    self.lenient,
-                                );
-                                for facet in &st.item_facets {
-                                    validate_facet(
-                                        item,
-                                        facet,
-                                        item_bt,
-                                        doc,
-                                        node,
-                                        errors,
-                                        self.enforce_qname_length_facets,
-                                    );
-                                }
+                match self.types.get(&key) {
+                    Some(TypeDef::Simple(st)) => {
+                        debug_log!("SimpleTypeDef base={:?} facets={:?}", st.base, st.facets);
+                        self.validate_simple_type_value(value, st, doc, node, errors);
+                    }
+                    Some(TypeDef::Complex(_)) => {
+                        let display = ns
+                            .as_ref()
+                            .map(|uri| format!("{{{}}}{}", uri, name))
+                            .unwrap_or_else(|| name.clone());
+                        errors.push(ValidationError {
+                            message: format!("Attribute type '{}' must be a simple type", display),
+                            line: Some(doc.node_line(node)),
+                            column: Some(doc.node_column(node)),
+                        });
+                    }
+                    None => {
+                        if ns.as_deref() == Some(XS_NAMESPACE) {
+                            // It's a built-in XSD type
+                            if let Some(bt) = parse_builtin_type(name) {
+                                validate_builtin_value(value, &bt, doc, node, errors, self.lenient);
+                                return;
                             }
                         }
-                        for facet in &st.facets {
-                            validate_list_facet(&items, facet, value, doc, node, errors);
-                        }
-                    } else {
-                        validate_builtin_value(value, &st.base, doc, node, errors, self.lenient);
-                        for facet in &st.facets {
-                            validate_facet(
-                                value,
-                                facet,
-                                &st.base,
-                                doc,
-                                node,
-                                errors,
-                                self.enforce_qname_length_facets,
-                            );
-                        }
-                    }
-                } else if ns.as_deref() == Some(XS_NAMESPACE) {
-                    // It's a built-in XSD type
-                    if let Some(bt) = parse_builtin_type(name) {
-                        validate_builtin_value(value, &bt, doc, node, errors, self.lenient);
+                        let display = ns
+                            .as_ref()
+                            .map(|uri| format!("{{{}}}{}", uri, name))
+                            .unwrap_or_else(|| name.clone());
+                        errors.push(ValidationError {
+                            message: format!("Type '{}' not found", display),
+                            line: Some(doc.node_line(node)),
+                            column: Some(doc.node_column(node)),
+                        });
                     }
                 }
             }

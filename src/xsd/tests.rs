@@ -213,3 +213,64 @@ fn test_simple_content_value_cycle_guard_handles_independent_and_inline_links() 
         );
     }
 }
+
+#[test]
+fn test_simple_type_chain_shares_inherited_facets_without_quadratic_copying() {
+    use super::types::TypeDef;
+
+    // Regression (PR #79 review): a chain of N restrictions adding one facet
+    // each must retain O(N) total facets (via base_type_ref links) rather than
+    // flattening O(N^2) copies of ancestor facets into every derived type.
+    const N: usize = 200;
+    let mut xml = String::from(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">"#);
+    xml.push_str(
+        r#"<xs:simpleType name="T0"><xs:restriction base="xs:integer"><xs:minInclusive value="1"/></xs:restriction></xs:simpleType>"#,
+    );
+    for i in 1..N {
+        xml.push_str(&format!(
+            r#"<xs:simpleType name="T{i}"><xs:restriction base="T{prev}"><xs:minInclusive value="{min}"/></xs:restriction></xs:simpleType>"#,
+            prev = i - 1,
+            min = i + 1
+        ));
+    }
+    xml.push_str(&format!(
+        r#"<xs:simpleType name="L"><xs:list itemType="T{last}"/></xs:simpleType>"#,
+        last = N - 1
+    ));
+    xml.push_str(&format!(
+        r#"<xs:element name="val" type="T{last}"/>"#,
+        last = N - 1
+    ));
+    xml.push_str(r#"<xs:element name="list" type="L"/>"#);
+    xml.push_str("</xs:schema>");
+
+    let schema = parse(&xml).unwrap();
+    let validator = XsdValidator::from_schema(&schema).unwrap();
+
+    let total_facets: usize = validator
+        .types
+        .values()
+        .map(|td| match td {
+            TypeDef::Simple(st) => st.facets.len() + st.item_facets.len(),
+            TypeDef::Complex(_) => 0,
+        })
+        .sum();
+    // Each T0..T_{N-1} holds only its own single facet; L holds 0 copied item facets.
+    assert_eq!(
+        total_facets, N,
+        "expected linear O(N) facet storage ({N}), got {total_facets}"
+    );
+
+    assert!(validator
+        .validate(&parse(&format!("<val>{N}</val>")).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(&format!("<val>{}</val>", N - 1)).unwrap())
+        .is_empty());
+    assert!(validator
+        .validate(&parse(&format!("<list>{N} {}</list>", N + 5)).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(&format!("<list>{N} {}</list>", N - 1)).unwrap())
+        .is_empty());
+}
