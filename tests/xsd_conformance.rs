@@ -2081,3 +2081,261 @@ fn xsd_unprefixed_simple_type_qnames_use_no_namespace_and_chameleon_requalifies(
         .validate(&parse(r#"<l xmlns="urn:cham">5 30</l>"#).unwrap())
         .is_empty());
 }
+
+#[test]
+fn xsd_unprefixed_type_qnames_resolve_namespace_before_builtins() {
+    // Regression (PR #79 review): unprefixed `type` (and complex/simpleContent
+    // `base`) QNames must use expanded-QName resolution before recognizing XSD
+    // built-ins.
+    //
+    // 1. No-namespace user type named `integer` must NOT be shadowed by built-in
+    //    xs:integer on element/@type, attribute/@type, or simpleContent/@base.
+    let no_ns_schema = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:simpleType name="integer">
+               <s:restriction base="s:integer">
+                 <s:minInclusive value="10"/>
+               </s:restriction>
+             </s:simpleType>
+             <s:attribute name="gnum" type="integer"/>
+             <s:element name="n" type="integer"/>
+             <s:element name="box">
+               <s:complexType>
+                 <s:simpleContent>
+                   <s:extension base="integer">
+                     <s:attribute name="a" type="integer"/>
+                     <s:anyAttribute processContents="strict"/>
+                   </s:extension>
+                 </s:simpleContent>
+               </s:complexType>
+             </s:element>
+           </s:schema>"#,
+    )
+    .unwrap();
+    let v_no_ns = uppsala::XsdValidator::from_schema(&no_ns_schema).unwrap();
+
+    assert!(v_no_ns.validate(&parse("<n>10</n>").unwrap()).is_empty());
+    assert!(!v_no_ns.validate(&parse("<n>5</n>").unwrap()).is_empty());
+    assert!(!v_no_ns.validate(&parse("<n>abc</n>").unwrap()).is_empty());
+
+    assert!(v_no_ns
+        .validate(&parse(r#"<box a="12" gnum="15">20</box>"#).unwrap())
+        .is_empty());
+    assert!(!v_no_ns
+        .validate(&parse(r#"<box a="5" gnum="15">20</box>"#).unwrap())
+        .is_empty());
+    assert!(!v_no_ns
+        .validate(&parse(r#"<box a="12" gnum="5">20</box>"#).unwrap())
+        .is_empty());
+    assert!(!v_no_ns
+        .validate(&parse(r#"<box a="12" gnum="15">5</box>"#).unwrap())
+        .is_empty());
+
+    // 2. Non-XSD default namespace (`xmlns="urn:imported"`) on a schema targeting
+    //    `urn:main` must resolve unprefixed `type="Num"` to `{urn:imported}Num`
+    //    rather than ignoring the default namespace and falling back to `targetNamespace`.
+    let dir = import_test_dir("unprefixed_type_default_ns");
+    std::fs::write(
+        dir.join("imported.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                      targetNamespace="urn:imported">
+             <xs:simpleType name="Num">
+               <xs:restriction base="xs:integer">
+                 <xs:minInclusive value="100"/>
+               </xs:restriction>
+             </xs:simpleType>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    let main_path = dir.join("main.xsd");
+    let main_xml = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                                 xmlns="urn:imported"
+                                 targetNamespace="urn:main"
+                                 elementFormDefault="qualified">
+             <xs:import namespace="urn:imported" schemaLocation="imported.xsd"/>
+             <xs:simpleType name="Num">
+               <xs:restriction base="xs:string"/>
+             </xs:simpleType>
+             <xs:element name="val" type="Num"/>
+             <xs:element name="holder">
+               <xs:complexType>
+                 <xs:attribute name="v" type="Num"/>
+               </xs:complexType>
+             </xs:element>
+           </xs:schema>"#;
+    std::fs::write(&main_path, main_xml).unwrap();
+    let main_doc = parse(main_xml).unwrap();
+    let v_imp =
+        uppsala::XsdValidator::from_schema_with_base_path(&main_doc, Some(&main_path)).unwrap();
+
+    assert!(v_imp
+        .validate(&parse(r#"<val xmlns="urn:main">150</val>"#).unwrap())
+        .is_empty());
+    assert!(!v_imp
+        .validate(&parse(r#"<val xmlns="urn:main">50</val>"#).unwrap())
+        .is_empty());
+    assert!(!v_imp
+        .validate(&parse(r#"<val xmlns="urn:main">abc</val>"#).unwrap())
+        .is_empty());
+    assert!(v_imp
+        .validate(&parse(r#"<holder xmlns="urn:main" v="150"/>"#).unwrap())
+        .is_empty());
+    assert!(!v_imp
+        .validate(&parse(r#"<holder xmlns="urn:main" v="50"/>"#).unwrap())
+        .is_empty());
+    assert!(!v_imp
+        .validate(&parse(r#"<holder xmlns="urn:main" v="abc"/>"#).unwrap())
+        .is_empty());
+
+    // 3. Unprefixed `type="integer"` with no default namespace and no local
+    //    `integer` definition must NOT silently fall back to built-in xs:integer.
+    let no_default_ns_builtin = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+             <s:element name="n" type="integer"/>
+           </s:schema>"#,
+    )
+    .unwrap();
+    let v_unresolved = uppsala::XsdValidator::from_schema(&no_default_ns_builtin).unwrap();
+    let errs = v_unresolved.validate(&parse("<n>42</n>").unwrap());
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("Type 'integer' not found")),
+        "expected unresolved type error, got {errs:?}"
+    );
+}
+
+#[test]
+fn xsd_simple_type_effective_whitespace_applies_to_inherited_facets_and_attributes() {
+    // Regression (PR #79 review): `validate_simple_type_value` must apply the
+    // effective whiteSpace mode (built-in / list mode tightened by any
+    // `xs:whiteSpace` facets in the derivation chain) for both elements and
+    // attributes before validating built-in and facet constraints.
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <!-- Base string with maxLength=3, derived adds whiteSpace=collapse -->
+             <xs:simpleType name="ShortString">
+               <xs:restriction base="xs:string">
+                 <xs:maxLength value="3"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <xs:simpleType name="CollapsedShort">
+               <xs:restriction base="ShortString">
+                 <xs:whiteSpace value="collapse"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <!-- Base adds whiteSpace=replace, derived adds pattern -->
+             <xs:simpleType name="ReplacedBase">
+               <xs:restriction base="xs:string">
+                 <xs:whiteSpace value="replace"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <xs:simpleType name="ReplacedPattern">
+               <xs:restriction base="ReplacedBase">
+                 <xs:pattern value="a b"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <!-- Built-in collapse type (xs:token) with length & pattern facets -->
+             <xs:simpleType name="ShortToken">
+               <xs:restriction base="xs:token">
+                 <xs:maxLength value="3"/>
+                 <xs:pattern value="a b"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <!-- List of xs:string with list-level pattern (lists always collapse) -->
+             <xs:simpleType name="StringList">
+               <xs:list itemType="xs:string"/>
+             </xs:simpleType>
+             <xs:simpleType name="TwoWordList">
+               <xs:restriction base="StringList">
+                 <xs:pattern value="a b"/>
+               </xs:restriction>
+             </xs:simpleType>
+             <!-- Attempt to weaken whiteSpace on xs:token must stay collapse -->
+             <xs:simpleType name="TokenPreserveAttempt">
+               <xs:restriction base="ShortToken">
+                 <xs:whiteSpace value="preserve"/>
+               </xs:restriction>
+             </xs:simpleType>
+
+             <xs:element name="rawShort" type="ShortString"/>
+             <xs:element name="collapsedShort" type="CollapsedShort"/>
+             <xs:element name="replaced" type="ReplacedPattern"/>
+             <xs:element name="listVal" type="TwoWordList"/>
+             <xs:element name="tokenAttempt" type="TokenPreserveAttempt"/>
+             <xs:element name="attrs">
+               <xs:complexType>
+                 <xs:attribute name="collapsed" type="CollapsedShort"/>
+                 <xs:attribute name="tok" type="ShortToken"/>
+                 <xs:attribute name="inlineTok">
+                   <xs:simpleType>
+                     <xs:restriction base="xs:token">
+                       <xs:maxLength value="3"/>
+                       <xs:pattern value="a b"/>
+                     </xs:restriction>
+                   </xs:simpleType>
+                 </xs:attribute>
+                 <xs:attribute name="list" type="TwoWordList"/>
+               </xs:complexType>
+             </xs:element>
+           </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
+
+    // Base `ShortString` preserves whitespace, so " a  b " (len 6) fails maxLength=3.
+    assert!(!validator
+        .validate(&parse("<rawShort> a  b </rawShort>").unwrap())
+        .is_empty());
+
+    // Derived `CollapsedShort` collapses " a  b " -> "a b" (len 3), satisfying base maxLength=3.
+    assert!(validator
+        .validate(&parse("<collapsedShort> a  b </collapsedShort>").unwrap())
+        .is_empty());
+    assert!(validator
+        .validate(&parse("<collapsedShort>\t a \n b \r</collapsedShort>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<collapsedShort> a  bc </collapsedShort>").unwrap())
+        .is_empty());
+
+    // `ReplacedPattern`: tab becomes single space -> "a b" passes; double space stays "a  b" -> fails.
+    assert!(validator
+        .validate(&parse("<replaced>a\tb</replaced>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<replaced>a  b</replaced>").unwrap())
+        .is_empty());
+
+    // List of xs:string always collapses whitespace before list-level pattern matching.
+    assert!(validator
+        .validate(&parse("<listVal>  a \n\t b  </listVal>").unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse("<listVal>  a  c  </listVal>").unwrap())
+        .is_empty());
+
+    // Derived type cannot weaken collapse back to preserve.
+    assert!(validator
+        .validate(&parse("<tokenAttempt>  a   b  </tokenAttempt>").unwrap())
+        .is_empty());
+
+    // Attribute callers (named, inline, derived whiteSpace, list) all normalize before facet checks.
+    assert!(validator
+        .validate(
+            &parse(r#"<attrs collapsed="  a   b  " tok="  a   b  " inlineTok="  a   b  " list="  a   b  "/>"#)
+                .unwrap()
+        )
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<attrs collapsed="  a   bc  "/>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<attrs tok="  a   bc  "/>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<attrs inlineTok="  a   bc  "/>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<attrs list="  a   c  "/>"#).unwrap())
+        .is_empty());
+}

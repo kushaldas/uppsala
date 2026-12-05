@@ -2110,6 +2110,28 @@ impl XsdValidator {
             }
         }
 
+        // Compute the effective XSD whiteSpace normalization mode for this
+        // simple type: list types always collapse (XSD Part 2 §4.3.6); atomic
+        // types start from their built-in base type's whiteSpace mode and
+        // tighten with any stricter whiteSpace facets along the derivation
+        // chain before validating built-in or facet constraints.
+        let mut ws_mode = if st.is_list {
+            WhiteSpaceHandling::Collapse
+        } else {
+            whitespace_for_type(&st.base)
+        };
+        for layer in chain.iter().rev() {
+            for facet in &layer.facets {
+                if let Facet::WhiteSpace(ws) = facet {
+                    if *ws > ws_mode {
+                        ws_mode = *ws;
+                    }
+                }
+            }
+        }
+        let normalized = apply_whitespace_normalization(text, &ws_mode);
+        let text = normalized.as_str();
+
         if st.is_list {
             // List type: value is whitespace-separated items
             let items: Vec<&str> = text.split_whitespace().collect();
@@ -2216,10 +2238,7 @@ impl XsdValidator {
         errors: &mut Vec<ValidationError>,
     ) {
         let raw_text = doc.text_content_deep(node);
-        // Apply XSD whiteSpace normalization before any validation.
-        let ws_mode = whitespace_for_type(&st.base);
-        let text = apply_whitespace_normalization(&raw_text, &ws_mode);
-        self.validate_simple_type_value(&text, st, doc, node, errors);
+        self.validate_simple_type_value(&raw_text, st, doc, node, errors);
     }
 
     /// Validate an attribute value against its declared type reference.

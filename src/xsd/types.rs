@@ -482,7 +482,7 @@ pub(crate) enum Facet {
     MaxExclusive(String),
     TotalDigits(usize),
     FractionDigits(usize),
-    WhiteSpace(#[allow(dead_code)] WhiteSpaceHandling),
+    WhiteSpace(WhiteSpaceHandling),
 }
 
 /// Whitespace handling mode for the whiteSpace facet.
@@ -491,7 +491,10 @@ pub(crate) enum Facet {
 /// - `Preserve`: no normalization
 /// - `Replace`: all whitespace characters replaced with spaces
 /// - `Collapse`: replace + collapse consecutive spaces + trim
-#[derive(Debug, Clone)]
+///
+/// Variant ordering matches XSD restriction strength:
+/// `Preserve < Replace < Collapse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum WhiteSpaceHandling {
     Preserve,
     Replace,
