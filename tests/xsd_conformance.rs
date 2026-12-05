@@ -2339,3 +2339,135 @@ fn xsd_simple_type_effective_whitespace_applies_to_inherited_facets_and_attribut
         .validate(&parse(r#"<attrs list="  a   c  "/>"#).unwrap())
         .is_empty());
 }
+
+#[test]
+fn xsd_unresolved_named_attribute_types_report_validation_error() {
+    // Regression (PR #79 review): unresolved named attribute types must not
+    // silently pass validation, for both local and global attributes (including
+    // `type="integer"` with no default namespace and `type="xs:integer"` with
+    // `xs` bound to a foreign namespace).
+    let schema = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema"
+                      xmlns:xs="urn:foreign">
+             <s:simpleType name="Min10">
+               <s:restriction base="s:integer">
+                 <s:minInclusive value="10"/>
+               </s:restriction>
+             </s:simpleType>
+             <s:complexType name="NotSimple">
+               <s:sequence/>
+             </s:complexType>
+
+             <s:attribute name="gUnprefixed" type="integer"/>
+             <s:attribute name="gForeign" type="xs:integer"/>
+             <s:attribute name="gUnknownXs" type="s:NotABuiltin"/>
+             <s:attribute name="gValid" type="Min10"/>
+
+             <s:attributeGroup name="GGroup">
+               <s:attribute ref="gUnprefixed"/>
+               <s:attribute ref="gForeign"/>
+             </s:attributeGroup>
+
+             <s:element name="local">
+               <s:complexType>
+                 <s:attribute name="n" type="integer"/>
+                 <s:attribute name="f" type="xs:integer"/>
+                 <s:attribute name="u" type="s:NotABuiltin"/>
+                 <s:attribute name="c" type="NotSimple"/>
+               </s:complexType>
+             </s:element>
+             <s:element name="directRef">
+               <s:complexType>
+                 <s:attribute ref="gUnprefixed"/>
+                 <s:attribute ref="gForeign"/>
+                 <s:attribute ref="gUnknownXs"/>
+                 <s:attribute ref="gValid"/>
+               </s:complexType>
+             </s:element>
+             <s:element name="groupRef">
+               <s:complexType>
+                 <s:attributeGroup ref="GGroup"/>
+               </s:complexType>
+             </s:element>
+             <s:element name="wildcard">
+               <s:complexType>
+                 <s:anyAttribute processContents="strict"/>
+               </s:complexType>
+             </s:element>
+           </s:schema>"#,
+    )
+    .unwrap();
+    let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
+
+    // Local attributes with unresolved or non-simple named types must fail.
+    for (xml, expected) in [
+        (r#"<local n="abc"/>"#, "Type 'integer' not found"),
+        (
+            r#"<local f="abc"/>"#,
+            "Type '{urn:foreign}integer' not found",
+        ),
+        (
+            r#"<local u="abc"/>"#,
+            "Type '{http://www.w3.org/2001/XMLSchema}NotABuiltin' not found",
+        ),
+        (
+            r#"<local c="abc"/>"#,
+            "Attribute type 'NotSimple' must be a simple type",
+        ),
+    ] {
+        let errs = validator.validate(&parse(xml).unwrap());
+        assert!(
+            errs.iter().any(|e| e.message.contains(expected)),
+            "expected '{expected}' for {xml}, got {errs:?}"
+        );
+    }
+
+    // Global attributes referenced directly, via attributeGroup, or via anyAttribute.
+    for (xml, expected) in [
+        (
+            r#"<directRef gUnprefixed="abc"/>"#,
+            "Type 'integer' not found",
+        ),
+        (
+            r#"<directRef gForeign="abc"/>"#,
+            "Type '{urn:foreign}integer' not found",
+        ),
+        (
+            r#"<directRef gUnknownXs="abc"/>"#,
+            "Type '{http://www.w3.org/2001/XMLSchema}NotABuiltin' not found",
+        ),
+        (
+            r#"<groupRef gUnprefixed="abc"/>"#,
+            "Type 'integer' not found",
+        ),
+        (
+            r#"<groupRef gForeign="abc"/>"#,
+            "Type '{urn:foreign}integer' not found",
+        ),
+        (
+            r#"<wildcard gUnprefixed="abc"/>"#,
+            "Type 'integer' not found",
+        ),
+        (
+            r#"<wildcard gForeign="abc"/>"#,
+            "Type '{urn:foreign}integer' not found",
+        ),
+    ] {
+        let errs = validator.validate(&parse(xml).unwrap());
+        assert!(
+            errs.iter().any(|e| e.message.contains(expected)),
+            "expected '{expected}' for {xml}, got {errs:?}"
+        );
+    }
+
+    // Direct `<s:attribute ref="gValid"/>` enforces the global attribute's type.
+    assert!(validator
+        .validate(&parse(r#"<directRef gValid="15"/>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<directRef gValid="5"/>"#).unwrap())
+        .is_empty());
+    assert!(!validator
+        .validate(&parse(r#"<directRef gValid="abc"/>"#).unwrap())
+        .is_empty());
+}

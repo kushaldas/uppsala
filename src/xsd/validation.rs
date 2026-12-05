@@ -1035,13 +1035,25 @@ impl XsdValidator {
                     .find(|a| attr_decl_matches(a, attr_decl))
                 {
                     let value = &attr.value;
+                    // For attribute references (`<xs:attribute ref="..."/>`) parsed
+                    // outside an attributeGroup, resolve the referenced global
+                    // attribute declaration's type_ref if available.
+                    let resolved_type_ref = if attr_decl.is_ref {
+                        let key = (attr_decl.namespace.clone(), attr_decl.name.clone());
+                        self.global_attributes
+                            .get(&key)
+                            .map(|g| &g.type_ref)
+                            .unwrap_or(&attr_decl.type_ref)
+                    } else {
+                        &attr_decl.type_ref
+                    };
                     debug_log!(
                         "validating attr {}={} against {:?}",
                         attr_decl.name,
                         value,
-                        attr_decl.type_ref
+                        resolved_type_ref
                     );
-                    self.validate_attribute_value(value, &attr_decl.type_ref, doc, node, errors);
+                    self.validate_attribute_value(value, resolved_type_ref, doc, node, errors);
                 }
             }
 
@@ -2277,13 +2289,39 @@ impl XsdValidator {
                     key,
                     self.types.contains_key(&key)
                 );
-                if let Some(TypeDef::Simple(st)) = self.types.get(&key) {
-                    debug_log!("SimpleTypeDef base={:?} facets={:?}", st.base, st.facets);
-                    self.validate_simple_type_value(value, st, doc, node, errors);
-                } else if ns.as_deref() == Some(XS_NAMESPACE) {
-                    // It's a built-in XSD type
-                    if let Some(bt) = parse_builtin_type(name) {
-                        validate_builtin_value(value, &bt, doc, node, errors, self.lenient);
+                match self.types.get(&key) {
+                    Some(TypeDef::Simple(st)) => {
+                        debug_log!("SimpleTypeDef base={:?} facets={:?}", st.base, st.facets);
+                        self.validate_simple_type_value(value, st, doc, node, errors);
+                    }
+                    Some(TypeDef::Complex(_)) => {
+                        let display = ns
+                            .as_ref()
+                            .map(|uri| format!("{{{}}}{}", uri, name))
+                            .unwrap_or_else(|| name.clone());
+                        errors.push(ValidationError {
+                            message: format!("Attribute type '{}' must be a simple type", display),
+                            line: Some(doc.node_line(node)),
+                            column: Some(doc.node_column(node)),
+                        });
+                    }
+                    None => {
+                        if ns.as_deref() == Some(XS_NAMESPACE) {
+                            // It's a built-in XSD type
+                            if let Some(bt) = parse_builtin_type(name) {
+                                validate_builtin_value(value, &bt, doc, node, errors, self.lenient);
+                                return;
+                            }
+                        }
+                        let display = ns
+                            .as_ref()
+                            .map(|uri| format!("{{{}}}{}", uri, name))
+                            .unwrap_or_else(|| name.clone());
+                        errors.push(ValidationError {
+                            message: format!("Type '{}' not found", display),
+                            line: Some(doc.node_line(node)),
+                            column: Some(doc.node_column(node)),
+                        });
                     }
                 }
             }
