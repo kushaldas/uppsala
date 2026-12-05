@@ -797,9 +797,7 @@ impl<'a> CompactTree<'a> {
             link_parent,
             prepend,
         );
-        if res.is_some() {
-            self.present_misc_kinds |= src.present_misc_kinds;
-        } else {
+        if res.is_none() {
             self.nodes.truncate(saved_nodes);
             self.attrs.truncate(saved_attrs);
             self.ns_decls.truncate(saved_ns_decls);
@@ -836,17 +834,16 @@ impl<'a> CompactTree<'a> {
         if dst_base.checked_add(count)? >= IDX_NONE as usize {
             return None;
         }
+        let mut active_default = false;
+        let mut src_overrides_default = false;
         if let Some(pid) = append_to {
             if pid >= dst_base {
                 return None;
             }
-            // If `append_to` has an active non-empty default namespace on its
-            // ancestor chain and the imported root does not establish its own
-            // default namespace declaration, fall back to mutable import so
-            // bare-named elements inside the imported subtree serialize with
-            // exact XML/lxml default-namespace semantics.
+            // Check whether `append_to` has an active non-empty default
+            // namespace on its ancestor chain and whether the imported root
+            // establishes its own default namespace declaration.
             let mut cur = pid;
-            let mut active_default = false;
             while cur < self.nodes.len() && self.nodes[cur].kind == KIND_ELEMENT {
                 let mut found: Option<bool> = None;
                 for d in self.elem_ns_decls(cur as u32, self.nodes[cur]) {
@@ -865,14 +862,11 @@ impl<'a> CompactTree<'a> {
                 cur = p as usize;
             }
             if active_default {
-                let src_overrides_default = src
+                src_overrides_default = src
                     .elem_ns_decls(src_id as u32, src_root)
                     .iter()
                     .any(|d| d.prefix_len == 0)
                     || extra_root_ns.iter().any(|(p, _)| p.is_empty());
-                if !src_overrides_default {
-                    return None;
-                }
             }
         }
 
@@ -946,11 +940,24 @@ impl<'a> CompactTree<'a> {
             BulkMode::PerString
         };
 
-        // Count attributes in this subtree to check compact index limits & pre-reserve.
+        // Count attributes, accumulate misc-kind bitmask from copied nodes
+        // only, and detect unprefixed no-namespace elements in the copied
+        // subtree for default-namespace conflict checking.
         let mut total_attrs = 0usize;
+        let mut copied_misc_kinds: u8 = 0;
+        let mut src_has_unns_elem = false;
         for sn in &src.nodes[src_id..end] {
-            if sn.kind == KIND_ELEMENT {
-                total_attrs += sn.elem_attr_len();
+            match sn.kind {
+                KIND_ELEMENT => {
+                    total_attrs += sn.elem_attr_len();
+                    if sn.ns_id == NS_NONE && sn.elem_colon_off() == COLON_NONE {
+                        src_has_unns_elem = true;
+                    }
+                }
+                KIND_COMMENT => copied_misc_kinds |= 1,
+                KIND_CDATA => copied_misc_kinds |= 2,
+                KIND_PI => copied_misc_kinds |= 4,
+                _ => {}
             }
         }
         if self.attrs.len().checked_add(total_attrs)? > ELEM_ATTR_START_MAX {
@@ -1675,19 +1682,21 @@ impl<'a> CompactTree<'a> {
             self.preorder_contiguous = dst_base == 1;
         }
 
-        // If the destination parent (or an ancestor) has a default namespace,
-        // and the imported subtree contains any unprefixed element with no
-        // namespace (`ns_id == NS_NONE`), `write_node_to` would emit `xmlns=""`
-        // so we disable `compact_serializable`.
-        if self.compact_serializable {
-            let src_has_unns_elem = self.nodes[dst_base..]
-                .iter()
-                .any(|n| n.kind == KIND_ELEMENT && n.ns_id == NS_NONE);
-            if src_has_unns_elem {
-                self.compact_serializable = false;
-            }
+        // Only invalidate `compact_serializable` on an actual default-namespace
+        // conflict: the destination parent (or an ancestor) has a non-empty
+        // default namespace, the imported root does not establish its own
+        // default namespace declaration, and the copied subtree contains an
+        // unprefixed no-namespace element (`ns_id == NS_NONE`) that requires
+        // `write_node_to` to synthesize `xmlns=""`.
+        if self.compact_serializable
+            && active_default
+            && !src_overrides_default
+            && src_has_unns_elem
+        {
+            self.compact_serializable = false;
         }
 
+        self.present_misc_kinds |= copied_misc_kinds;
         self.tree_node_len = self.nodes.len() as u32;
         if !src.compact_serializable {
             self.compact_serializable = false;
