@@ -13,6 +13,7 @@ use crate::compact::{
 };
 use crate::dom::{DocStorage, Document, NodeId, NodeKindTag};
 use crate::simd::{find_byte, scan_c14n_attr_clean, scan_c14n_text_clean};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 pub use crate::simd::{
@@ -22,6 +23,7 @@ pub use crate::simd::{
 };
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
 const CHUNK_CAPACITY: usize = 256 * 1024;
 const CHUNK_FLUSH_THRESHOLD: usize = 240 * 1024;
 const ATTR_COLON_NONE: u8 = 0xFF;
@@ -124,6 +126,56 @@ fn sort_attrs(attrs: &mut [C14nAttr<'_>]) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ResolvedPrefix<'a> {
+    None,
+    Xml,
+    Borrowed(&'a str),
+    Slot(usize),
+}
+
+#[derive(Clone, Copy)]
+struct MutableC14nAttr<'a> {
+    ns_uri: &'a str,
+    prefix: ResolvedPrefix<'a>,
+    local_name: &'a str,
+    value: &'a str,
+}
+
+impl MutableC14nAttr<'_> {
+    #[inline(always)]
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.ns_uri.is_empty(), other.ns_uri.is_empty()) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, true) => self.local_name.cmp(other.local_name),
+            (false, false) => self
+                .ns_uri
+                .cmp(other.ns_uri)
+                .then_with(|| self.local_name.cmp(other.local_name)),
+        }
+    }
+}
+
+#[inline]
+fn sort_mutable_attrs(attrs: &mut [MutableC14nAttr<'_>]) {
+    let len = attrs.len();
+    if len <= 1 {
+        return;
+    }
+    if len <= 8 {
+        for i in 1..len {
+            let mut j = i;
+            while j > 0 && attrs[j].cmp_key(&attrs[j - 1]) == std::cmp::Ordering::Less {
+                attrs.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+    } else {
+        attrs.sort_unstable_by(|a, b| a.cmp_key(b));
+    }
+}
+
 #[inline(always)]
 fn prefix_hash(pb: &[u8]) -> usize {
     let len = pb.len();
@@ -172,7 +224,7 @@ fn push_escaped_attr_vec(out: &mut Vec<u8>, s: &str) {
 type InscopeUndo<'a> = (usize, Option<&'a str>, Option<Vec<u8>>);
 
 struct PrefixTable<'a> {
-    prefixes: Vec<&'a str>,
+    prefixes: Vec<Cow<'a, str>>,
     inscope: Vec<Option<&'a str>>,
     /// Pre-formatted ` xmlns:pfx="escaped_uri"` bytes for the current inscope URI.
     inscope_decl: Vec<Option<Vec<u8>>>,
@@ -187,7 +239,7 @@ struct PrefixTable<'a> {
 impl<'a> PrefixTable<'a> {
     fn new() -> Self {
         let mut prefixes = Vec::with_capacity(32);
-        prefixes.push("");
+        prefixes.push(Cow::Borrowed(""));
         let mut inscope = Vec::with_capacity(32);
         inscope.push(None);
         let mut inscope_decl = Vec::with_capacity(32);
@@ -219,7 +271,7 @@ impl<'a> PrefixTable<'a> {
         }
         let plen = pb.len();
         let p0 = pb[0];
-        for (idx, &p) in self.prefixes.iter().enumerate().skip(1) {
+        for (idx, p) in self.prefixes.iter().enumerate().skip(1) {
             let b = p.as_bytes();
             if b.len() == plen && b[0] == p0 && b == pb {
                 return Some(idx);
@@ -229,23 +281,39 @@ impl<'a> PrefixTable<'a> {
     }
 
     #[inline]
-    fn intern(&mut self, prefix: &'a str) -> usize {
-        if let Some(slot) = self.lookup(prefix) {
-            return slot;
-        }
+    fn intern_cow(&mut self, prefix: Cow<'a, str>) -> usize {
         let slot = self.prefixes.len();
+        let update_cache = slot < 255 && !prefix.is_empty();
+        let h = if update_cache {
+            prefix_hash(prefix.as_bytes())
+        } else {
+            0
+        };
         self.prefixes.push(prefix);
         self.inscope.push(None);
         self.inscope_decl.push(None);
         self.rendered.push(None);
-        if slot < 255 && !prefix.is_empty() {
-            let h = prefix_hash(prefix.as_bytes());
-            if self.lookup_cache[h] == 0xFF {
-                self.lookup_cache[h] = slot as u8;
-            }
+        if update_cache && self.lookup_cache[h] == 0xFF {
+            self.lookup_cache[h] = slot as u8;
         }
         self.update_mask_bit(slot);
         slot
+    }
+
+    #[inline]
+    fn intern(&mut self, prefix: &'a str) -> usize {
+        if let Some(slot) = self.lookup(prefix) {
+            return slot;
+        }
+        self.intern_cow(Cow::Borrowed(prefix))
+    }
+
+    #[inline]
+    fn intern_owned(&mut self, prefix: String) -> usize {
+        if let Some(slot) = self.lookup(&prefix) {
+            return slot;
+        }
+        self.intern_cow(Cow::Owned(prefix))
     }
 
     #[inline(always)]
@@ -253,7 +321,7 @@ impl<'a> PrefixTable<'a> {
         if slot >= 64 {
             return;
         }
-        let no_decl = if self.prefixes[slot] == "xml" {
+        let no_decl = if self.prefixes[slot].as_ref() == "xml" {
             true
         } else {
             match self.inscope[slot] {
@@ -275,18 +343,132 @@ impl<'a> PrefixTable<'a> {
     }
 
     #[inline]
-    fn push_inscope(&mut self, prefix: &'a str, uri: &'a str) {
-        if prefix == "xml" {
+    fn push_inscope_slot(&mut self, slot: usize, uri: &'a str) {
+        if self.prefixes[slot].as_ref() == "xml" {
             return;
         }
-        let slot = self.intern(prefix);
         let new_val = if uri.is_empty() { None } else { Some(uri) };
-        let new_decl = new_val.map(|u| format_ns_decl_bytes(prefix, u));
+        let new_decl = new_val.map(|u| format_ns_decl_bytes(self.prefixes[slot].as_ref(), u));
         let prev = self.inscope[slot];
         let prev_decl = std::mem::replace(&mut self.inscope_decl[slot], new_decl);
         self.inscope_undo.push((slot, prev, prev_decl));
         self.inscope[slot] = new_val;
         self.update_mask_bit(slot);
+    }
+
+    #[inline]
+    fn push_inscope(&mut self, prefix: &'a str, uri: &'a str) {
+        if prefix == "xml" {
+            return;
+        }
+        let slot = self.intern(prefix);
+        self.push_inscope_slot(slot, uri);
+    }
+
+    /// Find an existing non-empty valid NCName prefix currently bound to `uri`
+    /// in scope, preferring one that is already rendered.
+    fn prefix_for_uri(&self, uri: &str) -> Option<usize> {
+        let mut fallback = None;
+        for slot in 1..self.prefixes.len() {
+            if self.inscope[slot] != Some(uri) {
+                continue;
+            }
+            let pfx = self.prefixes[slot].as_ref();
+            if pfx == "xml" || pfx == "xmlns" || !crate::writer::is_valid_xml_ncname(pfx) {
+                continue;
+            }
+            if self.rendered[slot] == Some(uri) {
+                return Some(slot);
+            }
+            if fallback.is_none() {
+                fallback = Some(slot);
+            }
+        }
+        fallback
+    }
+
+    /// Allocate a fresh `nsN` prefix slot that is neither currently bound in
+    /// scope nor already declared/pinned on the current element.
+    fn alloc_ns_prefix(&mut self, inscope_mark: usize, pinned_slots: &[usize]) -> usize {
+        let mut n = 0usize;
+        loop {
+            let cand = format!("ns{}", n);
+            let taken = self.lookup(&cand).is_some_and(|slot| {
+                self.inscope[slot].is_some()
+                    || self.inscope_undo[inscope_mark..]
+                        .iter()
+                        .any(|&(s, _, _)| s == slot)
+                    || pinned_slots.contains(&slot)
+            });
+            if !taken {
+                return self.intern_owned(cand);
+            }
+            n += 1;
+        }
+    }
+
+    /// Reuse an existing in-scope prefix bound to `uri`, or allocate a fresh
+    /// non-conflicting `nsN` prefix and bind it on the current element.
+    fn prefix_for_or_alloc(
+        &mut self,
+        inscope_mark: usize,
+        pinned_slots: &[usize],
+        uri: &'a str,
+        is_root: bool,
+        root_ns_decls: &mut Vec<(String, String)>,
+    ) -> usize {
+        if let Some(slot) = self.prefix_for_uri(uri) {
+            return slot;
+        }
+        let slot = self.alloc_ns_prefix(inscope_mark, pinned_slots);
+        self.push_inscope_slot(slot, uri);
+        if is_root {
+            root_ns_decls.push((self.prefixes[slot].as_ref().to_owned(), uri.to_owned()));
+        }
+        slot
+    }
+
+    /// Ensure `desired_prefix` (empty string = default namespace) resolves to
+    /// `uri` on the current element. Returns the slot to use (`0` for default
+    /// namespace, or a non-zero slot if prefixed / reassigned on conflict).
+    fn ensure_binding(
+        &mut self,
+        inscope_mark: usize,
+        pinned_slots: &[usize],
+        desired_prefix: &'a str,
+        uri: &'a str,
+        is_root: bool,
+        root_ns_decls: &mut Vec<(String, String)>,
+    ) -> usize {
+        if let Some(slot) = self.lookup(desired_prefix) {
+            if self.inscope[slot] == Some(uri) {
+                return slot;
+            }
+            let conflict = self.inscope_undo[inscope_mark..]
+                .iter()
+                .any(|&(s, _, _)| s == slot)
+                || pinned_slots.contains(&slot);
+            if conflict {
+                return self.prefix_for_or_alloc(
+                    inscope_mark,
+                    pinned_slots,
+                    uri,
+                    is_root,
+                    root_ns_decls,
+                );
+            }
+            self.push_inscope_slot(slot, uri);
+            if is_root {
+                root_ns_decls.push((desired_prefix.to_owned(), uri.to_owned()));
+            }
+            return slot;
+        }
+        let slot = self.intern(desired_prefix);
+        self.push_inscope_slot(slot, uri);
+        if is_root {
+            root_ns_decls.push((desired_prefix.to_owned(), uri.to_owned()));
+        }
+        slot
     }
 
     #[inline]
@@ -319,18 +501,18 @@ impl<'a> PrefixTable<'a> {
     }
 
     #[inline(always)]
-    fn needed_decl(&self, slot: usize) -> Option<(&'a str, &'a str)> {
+    fn needed_decl(&self, slot: usize) -> Option<&'a str> {
         if slot < 64 && (self.no_decl_mask & (1u64 << slot)) != 0 {
             return None;
         }
-        if self.prefixes[slot] == "xml" {
+        if self.prefixes[slot].as_ref() == "xml" {
             return None;
         }
         match self.inscope[slot] {
-            Some(uri) => (self.rendered[slot] != Some(uri)).then_some((self.prefixes[slot], uri)),
+            Some(uri) => (self.rendered[slot] != Some(uri)).then_some(uri),
             None if slot == 0 => self.rendered[0]
                 .is_some_and(|u| !u.is_empty())
-                .then_some(("", "")),
+                .then_some(""),
             None => None,
         }
     }
@@ -440,6 +622,7 @@ impl<S: ChunkSink> ChunkBuf<S> {
                 self.push_bytes_streaming(&bytes[pos..gt])?;
             }
             self.buf.extend_from_slice(b"&gt;");
+            self.maybe_flush()?;
             pos = gt + 1;
             if pos >= bytes.len() {
                 break;
@@ -477,32 +660,64 @@ impl<S: ChunkSink> ChunkBuf<S> {
             } else {
                 self.buf.push(b);
             }
+            self.maybe_flush()?;
             pos += 1;
         }
         Ok(())
     }
 
-    #[inline(always)]
-    fn push_escaped_attr(&mut self, s: &str) {
-        push_escaped_attr_vec(&mut self.buf, s);
+    #[inline]
+    fn push_escaped_attr(&mut self, s: &str) -> Result<(), S::Error> {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let run = scan_c14n_attr_clean(&bytes[pos..], b'"');
+            if run > 0 {
+                self.push_bytes_streaming(&bytes[pos..pos + run])?;
+                pos += run;
+                if pos >= bytes.len() {
+                    break;
+                }
+            }
+            let b = bytes[pos];
+            if ATTR_ESC_LUT[b as usize] != 0 {
+                self.buf.extend_from_slice(attr_entity(b));
+            } else {
+                self.buf.push(b);
+            }
+            self.maybe_flush()?;
+            pos += 1;
+        }
+        Ok(())
     }
 
+    /// Stream bytes while escaping only `\r` as `&#xD;` (used by C14N comments
+    /// and processing instruction data).
     #[inline]
-    fn push_escaped_pi(&mut self, s: &str) {
+    fn push_escaped_cr_only(&mut self, s: &str) -> Result<(), S::Error> {
         let bytes = s.as_bytes();
-        let mut last = 0;
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'\r' {
-                if i > last {
-                    self.buf.extend_from_slice(&bytes[last..i]);
-                }
-                self.buf.extend_from_slice(b"&#xD;");
-                last = i + 1;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut pos = 0;
+        while let Some(rel) = find_byte(&bytes[pos..], b'\r') {
+            if rel > 0 {
+                self.push_bytes_streaming(&bytes[pos..pos + rel])?;
+            }
+            self.buf.extend_from_slice(b"&#xD;");
+            self.maybe_flush()?;
+            pos += rel + 1;
+            if pos >= bytes.len() {
+                return Ok(());
             }
         }
-        if last < bytes.len() {
-            self.buf.extend_from_slice(&bytes[last..]);
+        if pos < bytes.len() {
+            self.push_bytes_streaming(&bytes[pos..])?;
         }
+        Ok(())
     }
 }
 
@@ -557,11 +772,14 @@ impl<'doc> Document<'doc> {
             }
         }
 
+        let track_ids = !opts.id_attrs.is_empty();
         let mut seen_ids: HashSet<&str> = HashSet::new();
         let mut duplicate_id: Option<String> = None;
-        for &id_val in opts.initial_ids {
-            if !seen_ids.insert(id_val) && duplicate_id.is_none() {
-                duplicate_id = Some(id_val.to_owned());
+        if track_ids {
+            for &id_val in opts.initial_ids {
+                if !seen_ids.insert(id_val) && duplicate_id.is_none() {
+                    duplicate_id = Some(id_val.to_owned());
+                }
             }
         }
 
@@ -574,7 +792,7 @@ impl<'doc> Document<'doc> {
             skip_node: opts.skip_node,
             skip_idx: opts.skip_node.map_or(IDX_NONE, |n| n.0 as u32),
             id_attrs: opts.id_attrs,
-            track_ids: !opts.id_attrs.is_empty(),
+            track_ids,
             id_first_bytes,
             expected_root_id: opts.expected_root_id,
             seen_ids,
@@ -586,6 +804,8 @@ impl<'doc> Document<'doc> {
             ns: PrefixTable::new(),
             ns_decls_buf: Vec::with_capacity(16),
             attrs_buf: Vec::with_capacity(16),
+            mutable_attrs_buf: Vec::new(),
+            pinned_slots_buf: Vec::new(),
             out: ChunkBuf::new(FnChunkSink(on_chunk, std::marker::PhantomData)),
         };
 
@@ -623,8 +843,10 @@ struct C14nWalker<'a, 'doc, 'p, F> {
     root_has_xml_attrs: bool,
     duplicate_id: Option<String>,
     ns: PrefixTable<'a>,
-    ns_decls_buf: Vec<(usize, &'a str, &'a str)>,
+    ns_decls_buf: Vec<(usize, &'a str)>,
     attrs_buf: Vec<C14nAttr<'a>>,
+    mutable_attrs_buf: Vec<MutableC14nAttr<'a>>,
+    pinned_slots_buf: Vec<usize>,
     out: ChunkBuf<F>,
 }
 
@@ -633,6 +855,15 @@ where
     'a: 'p,
 {
     #[inline(always)]
+    fn maybe_add_decl_slot(&mut self, slot: usize) {
+        if let Some(uri) = self.ns.needed_decl(slot) {
+            if !self.ns_decls_buf.iter().any(|&(s, _)| s == slot) {
+                self.ns_decls_buf.push((slot, uri));
+            }
+        }
+    }
+
+    #[inline(always)]
     fn maybe_add_decl(&mut self, prefix: &str) {
         if prefix == "xml" {
             return;
@@ -640,11 +871,7 @@ where
         let Some(slot) = self.ns.lookup(prefix) else {
             return;
         };
-        if let Some((pfx, uri)) = self.ns.needed_decl(slot) {
-            if !self.ns_decls_buf.iter().any(|&(s, _, _)| s == slot) {
-                self.ns_decls_buf.push((slot, pfx, uri));
-            }
-        }
+        self.maybe_add_decl_slot(slot);
     }
 
     #[inline(always)]
@@ -661,7 +888,7 @@ where
             if is_root && self.expected_root_id == Some(value) {
                 self.root_id_matched = true;
             }
-            if !self.seen_ids.insert(value) && self.duplicate_id.is_none() {
+            if self.track_ids && !self.seen_ids.insert(value) && self.duplicate_id.is_none() {
                 self.duplicate_id = Some(value.to_owned());
             }
         }
@@ -676,32 +903,56 @@ where
                 let slot = pending.trailing_zeros() as usize;
                 pending &= pending - 1;
                 if slot < count {
-                    if let Some((pfx, uri)) = self.ns.needed_decl(slot) {
-                        self.ns_decls_buf.push((slot, pfx, uri));
+                    if let Some(uri) = self.ns.needed_decl(slot) {
+                        self.ns_decls_buf.push((slot, uri));
                     }
                 }
             }
             for slot in 64..count {
-                if let Some((pfx, uri)) = self.ns.needed_decl(slot) {
-                    self.ns_decls_buf.push((slot, pfx, uri));
+                if let Some(uri) = self.ns.needed_decl(slot) {
+                    self.ns_decls_buf.push((slot, uri));
                 }
             }
         }
     }
 
     #[inline(always)]
-    fn emit_ns_decls(&mut self) {
+    fn emit_ns_decls(&mut self) -> Result<(), F::Error> {
         if self.ns_decls_buf.is_empty() {
-            return;
+            return Ok(());
         }
         if self.ns_decls_buf.len() > 1 {
-            self.ns_decls_buf.sort_unstable_by(|a, b| a.1.cmp(b.1));
+            let prefixes = &self.ns.prefixes;
+            self.ns_decls_buf
+                .sort_unstable_by(|a, b| prefixes[a.0].as_ref().cmp(prefixes[b.0].as_ref()));
         }
         for i in 0..self.ns_decls_buf.len() {
-            let (slot, _pfx, uri) = self.ns_decls_buf[i];
+            let (slot, uri) = self.ns_decls_buf[i];
             let decl = self.ns.decl_bytes(slot, uri);
-            self.out.push_bytes(decl);
+            self.out.push_bytes_streaming(decl)?;
             self.ns.push_rendered(slot, uri);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn write_resolved_prefix(&mut self, prefix: ResolvedPrefix<'a>) {
+        match prefix {
+            ResolvedPrefix::None => {}
+            ResolvedPrefix::Xml => {
+                self.out.push_bytes(b"xml:");
+            }
+            ResolvedPrefix::Borrowed(p) => {
+                self.out.push_bytes(p.as_bytes());
+                self.out.push_byte(b':');
+            }
+            ResolvedPrefix::Slot(slot) => {
+                let p = self.ns.prefixes[slot].as_ref();
+                if !p.is_empty() {
+                    self.out.push_bytes(p.as_bytes());
+                    self.out.push_byte(b':');
+                }
+            }
         }
     }
 
@@ -736,11 +987,12 @@ where
                         self.out.push_byte(b'\n');
                     }
                     self.out.push_bytes(b"<!--");
-                    self.out.push_bytes(text.as_bytes());
+                    self.out.push_escaped_cr_only(text)?;
                     self.out.push_bytes(b"-->");
                     if !seen_root_elem && root_elem_idx != IDX_NONE {
                         self.out.push_byte(b'\n');
                     }
+                    self.out.maybe_flush()?;
                 }
                 KIND_PI if self.include_top_level_misc => {
                     let target = t.pi_target_str(n, input);
@@ -749,17 +1001,18 @@ where
                         self.out.push_byte(b'\n');
                     }
                     self.out.push_bytes(b"<?");
-                    self.out.push_bytes(target.as_bytes());
+                    self.out.push_bytes_streaming(target.as_bytes())?;
                     if let Some(v) = data {
                         if !v.is_empty() {
                             self.out.push_byte(b' ');
-                            self.out.push_escaped_pi(v);
+                            self.out.push_escaped_cr_only(v)?;
                         }
                     }
                     self.out.push_bytes(b"?>");
                     if !seen_root_elem && root_elem_idx != IDX_NONE {
                         self.out.push_byte(b'\n');
                     }
+                    self.out.maybe_flush()?;
                 }
                 _ => {}
             }
@@ -797,6 +1050,20 @@ where
         let raw_name = t.elem_raw_name(n, input);
         let colon = n.elem_colon_off();
         let elem_prefix = if colon == COLON_NONE {
+            // Reconcile unprefixed elements against any inherited default
+            // namespace (e.g. a no-namespace element prepended into a tree
+            // with an active default namespace must clear slot 0 so `xmlns=""`
+            // is emitted).
+            if n.ns_id == NS_NONE {
+                if self.ns.inscope[0].is_some() {
+                    self.ns.push_inscope("", "");
+                }
+            } else {
+                let elem_ns = t.namespaces[n.ns_id as usize].as_ref();
+                if self.ns.inscope[0] != Some(elem_ns) {
+                    self.ns.push_inscope("", elem_ns);
+                }
+            }
             ""
         } else {
             &raw_name[..colon as usize]
@@ -804,6 +1071,7 @@ where
 
         let attr_len = n.elem_attr_len();
         let rendered_mark = self.ns.rendered_undo.len();
+        let check_ids = self.track_ids || (is_root && self.expected_root_id.is_some());
 
         if attr_len == 0 {
             // Ultra-fast path: 0 attributes (50%+ of SAML elements)
@@ -819,7 +1087,7 @@ where
 
             self.out.push_byte(b'<');
             self.out.push_bytes(raw_name.as_bytes());
-            self.emit_ns_decls();
+            self.emit_ns_decls()?;
             self.out.push_byte(b'>');
         } else if attr_len == 1 {
             // Fast path: 1 attribute (no sorting or Vec push needed!)
@@ -854,7 +1122,7 @@ where
                 None
             };
 
-            if self.track_ids {
+            if check_ids {
                 self.record_id_attr(ns_uri, a_local, a_val, is_root);
             }
 
@@ -875,7 +1143,7 @@ where
 
             self.out.push_byte(b'<');
             self.out.push_bytes(raw_name.as_bytes());
-            self.emit_ns_decls();
+            self.emit_ns_decls()?;
             self.out.push_byte(b' ');
             if let Some(p) = a_pfx {
                 self.out.push_bytes(p.as_bytes());
@@ -883,7 +1151,7 @@ where
             }
             self.out.push_bytes(a_local.as_bytes());
             self.out.push_bytes(b"=\"");
-            self.out.push_escaped_attr(a_val);
+            self.out.push_escaped_attr(a_val)?;
             self.out.push_bytes(b"\">");
         } else {
             // General path: >= 2 attributes
@@ -921,7 +1189,7 @@ where
                     None
                 };
 
-                if self.track_ids {
+                if check_ids {
                     self.record_id_attr(ns_uri, a_local, a_val, is_root);
                 }
 
@@ -953,7 +1221,7 @@ where
 
             self.out.push_byte(b'<');
             self.out.push_bytes(raw_name.as_bytes());
-            self.emit_ns_decls();
+            self.emit_ns_decls()?;
 
             for i in 0..self.attrs_buf.len() {
                 let attr = self.attrs_buf[i];
@@ -964,8 +1232,9 @@ where
                 }
                 self.out.push_bytes(attr.local_name.as_bytes());
                 self.out.push_bytes(b"=\"");
-                self.out.push_escaped_attr(attr.value);
+                self.out.push_escaped_attr(attr.value)?;
                 self.out.push_byte(b'"');
+                self.out.maybe_flush()?;
             }
             self.out.push_byte(b'>');
         }
@@ -1026,22 +1295,24 @@ where
             KIND_COMMENT if self.with_comments => {
                 let text = t.text_str(cn, input);
                 self.out.push_bytes(b"<!--");
-                self.out.push_bytes_streaming(text.as_bytes())?;
+                self.out.push_escaped_cr_only(text)?;
                 self.out.push_bytes(b"-->");
+                self.out.maybe_flush()?;
                 Ok(())
             }
             KIND_PI => {
                 let target = t.pi_target_str(cn, input);
                 let data = t.pi_data_str(cn, input);
                 self.out.push_bytes(b"<?");
-                self.out.push_bytes(target.as_bytes());
+                self.out.push_bytes_streaming(target.as_bytes())?;
                 if let Some(v) = data {
                     if !v.is_empty() {
                         self.out.push_byte(b' ');
-                        self.out.push_escaped_pi(v);
+                        self.out.push_escaped_cr_only(v)?;
                     }
                 }
                 self.out.push_bytes(b"?>");
+                self.out.maybe_flush()?;
                 Ok(())
             }
             _ => Ok(()),
@@ -1073,11 +1344,12 @@ where
                             self.out.push_byte(b'\n');
                         }
                         self.out.push_bytes(b"<!--");
-                        self.out.push_bytes(text.as_bytes());
+                        self.out.push_escaped_cr_only(text)?;
                         self.out.push_bytes(b"-->");
                         if !seen_root_elem && self.root_elem.is_some() {
                             self.out.push_byte(b'\n');
                         }
+                        self.out.maybe_flush()?;
                     }
                 }
                 Some(NodeKindTag::ProcessingInstruction) if self.include_top_level_misc => {
@@ -1086,17 +1358,18 @@ where
                             self.out.push_byte(b'\n');
                         }
                         self.out.push_bytes(b"<?");
-                        self.out.push_bytes(target.as_bytes());
+                        self.out.push_bytes_streaming(target.as_bytes())?;
                         if let Some(v) = data {
                             if !v.is_empty() {
                                 self.out.push_byte(b' ');
-                                self.out.push_escaped_pi(v);
+                                self.out.push_escaped_cr_only(v)?;
                             }
                         }
                         self.out.push_bytes(b"?>");
                         if !seen_root_elem && self.root_elem.is_some() {
                             self.out.push_byte(b'\n');
                         }
+                        self.out.maybe_flush()?;
                     }
                 }
                 _ => {}
@@ -1110,6 +1383,13 @@ where
         let inscope_mark = self.ns.inscope_undo.len();
         if self.doc.has_own_ns_decls(id) {
             self.doc.for_each_ns_decl(id, |pfx, uri| {
+                if pfx == "xmlns"
+                    || (pfx == "xml" && uri != XML_NS)
+                    || (uri == XML_NS && pfx != "xml")
+                    || uri == XMLNS_NS
+                {
+                    return;
+                }
                 if is_root {
                     self.root_ns_decls.push((pfx.to_owned(), uri.to_owned()));
                 }
@@ -1117,55 +1397,170 @@ where
             });
         }
 
-        let Some((_, elem_prefix, local_name)) = self.doc.element_qname_parts(id) else {
+        let Some((raw_elem_ns, raw_elem_prefix, local_name)) = self.doc.element_qname_parts(id)
+        else {
             self.ns.pop_inscope(inscope_mark);
             return Ok(());
         };
 
+        let elem_ns = raw_elem_ns.filter(|u| !u.is_empty());
+        let elem_prefix = raw_elem_prefix.filter(|p| !p.is_empty());
+
         self.ns_decls_buf.clear();
-        self.attrs_buf.clear();
+        self.mutable_attrs_buf.clear();
+        self.pinned_slots_buf.clear();
+
+        // Reconcile the element's QName with the in-scope namespace bindings
+        // (matching `plan_element_namespaces` in `src/dom.rs`).
+        let effective_elem_prefix = match (elem_prefix, elem_ns) {
+            (None, None) => {
+                if self.ns.inscope[0].is_some() {
+                    self.ns.push_inscope("", "");
+                }
+                ResolvedPrefix::None
+            }
+            (Some("xml"), None) | (Some("xmlns"), None) => {
+                if self.ns.inscope[0].is_some() {
+                    self.ns.push_inscope("", "");
+                }
+                ResolvedPrefix::None
+            }
+            (Some(p), None) => ResolvedPrefix::Borrowed(p),
+            (_, Some(u)) if u == XML_NS => ResolvedPrefix::Xml,
+            (_, Some(u)) if u == XMLNS_NS => {
+                if self.ns.inscope[0].is_some() {
+                    self.ns.push_inscope("", "");
+                }
+                ResolvedPrefix::None
+            }
+            (Some("xml"), Some(u)) | (Some("xmlns"), Some(u)) => {
+                let slot = self.ns.prefix_for_or_alloc(
+                    inscope_mark,
+                    &self.pinned_slots_buf,
+                    u,
+                    is_root,
+                    &mut self.root_ns_decls,
+                );
+                self.pinned_slots_buf.push(slot);
+                ResolvedPrefix::Slot(slot)
+            }
+            (Some(p), Some(u)) => {
+                let slot = self.ns.ensure_binding(
+                    inscope_mark,
+                    &self.pinned_slots_buf,
+                    p,
+                    u,
+                    is_root,
+                    &mut self.root_ns_decls,
+                );
+                self.pinned_slots_buf.push(slot);
+                ResolvedPrefix::Slot(slot)
+            }
+            (None, Some(u)) => {
+                let slot = self.ns.ensure_binding(
+                    inscope_mark,
+                    &self.pinned_slots_buf,
+                    "",
+                    u,
+                    is_root,
+                    &mut self.root_ns_decls,
+                );
+                if slot == 0 {
+                    ResolvedPrefix::None
+                } else {
+                    self.pinned_slots_buf.push(slot);
+                    ResolvedPrefix::Slot(slot)
+                }
+            }
+        };
 
         if self.doc.has_attributes(id) {
             let track_ids = self.track_ids;
+            let check_ids = track_ids || (is_root && self.expected_root_id.is_some());
             let id_attrs = self.id_attrs;
             let id_first_bytes = &self.id_first_bytes;
             let expected_root_id = self.expected_root_id;
             self.doc
-                .for_each_attribute_full(id, |ns_uri, prefix, attr_local, value| {
-                    let effective_prefix = if let Some(uri) = ns_uri {
-                        if uri == XML_NS {
+                .for_each_attribute_full(id, |raw_ns_uri, raw_prefix, attr_local, value| {
+                    let attr_ns = raw_ns_uri.filter(|u| !u.is_empty());
+                    let attr_pfx = raw_prefix.filter(|p| !p.is_empty());
+                    let (effective_prefix, eff_ns_uri) = match (attr_pfx, attr_ns) {
+                        (None, None) => (ResolvedPrefix::None, ""),
+                        (Some("xml"), None) | (Some("xmlns"), None) => (ResolvedPrefix::None, ""),
+                        (Some(p), None) => (ResolvedPrefix::Borrowed(p), ""),
+                        (_, Some(u)) if u == XML_NS => {
                             if is_root {
                                 self.root_has_xml_attrs = true;
                             }
-                            Some("xml")
-                        } else {
-                            prefix.filter(|p| !p.is_empty())
+                            (ResolvedPrefix::Xml, u)
                         }
-                    } else {
-                        None
+                        (_, Some(u)) if u == XMLNS_NS => (ResolvedPrefix::None, ""),
+                        (Some("xml"), Some(u)) | (Some("xmlns"), Some(u)) => {
+                            let slot = self.ns.prefix_for_or_alloc(
+                                inscope_mark,
+                                &self.pinned_slots_buf,
+                                u,
+                                is_root,
+                                &mut self.root_ns_decls,
+                            );
+                            if !self.pinned_slots_buf.contains(&slot) {
+                                self.pinned_slots_buf.push(slot);
+                            }
+                            (ResolvedPrefix::Slot(slot), u)
+                        }
+                        (Some(p), Some(u)) => {
+                            let slot = self.ns.ensure_binding(
+                                inscope_mark,
+                                &self.pinned_slots_buf,
+                                p,
+                                u,
+                                is_root,
+                                &mut self.root_ns_decls,
+                            );
+                            if !self.pinned_slots_buf.contains(&slot) {
+                                self.pinned_slots_buf.push(slot);
+                            }
+                            (ResolvedPrefix::Slot(slot), u)
+                        }
+                        (None, Some(u)) => {
+                            let slot = self.ns.prefix_for_or_alloc(
+                                inscope_mark,
+                                &self.pinned_slots_buf,
+                                u,
+                                is_root,
+                                &mut self.root_ns_decls,
+                            );
+                            if !self.pinned_slots_buf.contains(&slot) {
+                                self.pinned_slots_buf.push(slot);
+                            }
+                            (ResolvedPrefix::Slot(slot), u)
+                        }
                     };
 
-                    if track_ids {
-                        let is_id = match ns_uri {
-                            None => {
-                                let b0 = attr_local.as_bytes().first().copied().unwrap_or(0);
-                                id_first_bytes[b0 as usize] && id_attrs.contains(&attr_local)
-                            }
-                            Some(XML_NS) => attr_local == "id",
-                            Some(_) => false,
+                    if check_ids {
+                        let is_id = if eff_ns_uri.is_empty() {
+                            let b0 = attr_local.as_bytes().first().copied().unwrap_or(0);
+                            id_first_bytes[b0 as usize] && id_attrs.contains(&attr_local)
+                        } else if eff_ns_uri == XML_NS {
+                            attr_local == "id"
+                        } else {
+                            false
                         };
                         if is_id {
                             if is_root && expected_root_id == Some(value) {
                                 self.root_id_matched = true;
                             }
-                            if !self.seen_ids.insert(value) && self.duplicate_id.is_none() {
+                            if track_ids
+                                && !self.seen_ids.insert(value)
+                                && self.duplicate_id.is_none()
+                            {
                                 self.duplicate_id = Some(value.to_owned());
                             }
                         }
                     }
 
-                    self.attrs_buf.push(C14nAttr {
-                        ns_uri: ns_uri.unwrap_or(""),
+                    self.mutable_attrs_buf.push(MutableC14nAttr {
+                        ns_uri: eff_ns_uri,
                         prefix: effective_prefix,
                         local_name: attr_local,
                         value,
@@ -1174,12 +1569,17 @@ where
         }
 
         if self.exclusive {
-            self.maybe_add_decl(elem_prefix.unwrap_or(""));
-            for i in 0..self.attrs_buf.len() {
-                if let Some(p) = self.attrs_buf[i].prefix {
-                    if p != "xml" {
-                        self.maybe_add_decl(p);
-                    }
+            match effective_elem_prefix {
+                ResolvedPrefix::None => self.maybe_add_decl_slot(0),
+                ResolvedPrefix::Xml => {}
+                ResolvedPrefix::Borrowed(p) => self.maybe_add_decl(p),
+                ResolvedPrefix::Slot(slot) => self.maybe_add_decl_slot(slot),
+            }
+            for i in 0..self.mutable_attrs_buf.len() {
+                match self.mutable_attrs_buf[i].prefix {
+                    ResolvedPrefix::None | ResolvedPrefix::Xml => {}
+                    ResolvedPrefix::Borrowed(p) => self.maybe_add_decl(p),
+                    ResolvedPrefix::Slot(slot) => self.maybe_add_decl_slot(slot),
                 }
             }
             for &p in self.inclusive_prefixes {
@@ -1189,30 +1589,25 @@ where
             self.collect_inclusive_decls();
         }
 
-        sort_attrs(&mut self.attrs_buf);
+        sort_mutable_attrs(&mut self.mutable_attrs_buf);
 
         // Emit start tag
         self.out.push_byte(b'<');
-        if let Some(p) = elem_prefix {
-            self.out.push_bytes(p.as_bytes());
-            self.out.push_byte(b':');
-        }
+        self.write_resolved_prefix(effective_elem_prefix);
         self.out.push_bytes(local_name.as_bytes());
 
         let rendered_mark = self.ns.rendered_undo.len();
-        self.emit_ns_decls();
+        self.emit_ns_decls()?;
 
-        for i in 0..self.attrs_buf.len() {
-            let attr = self.attrs_buf[i];
+        for i in 0..self.mutable_attrs_buf.len() {
+            let attr = self.mutable_attrs_buf[i];
             self.out.push_byte(b' ');
-            if let Some(p) = attr.prefix {
-                self.out.push_bytes(p.as_bytes());
-                self.out.push_byte(b':');
-            }
+            self.write_resolved_prefix(attr.prefix);
             self.out.push_bytes(attr.local_name.as_bytes());
             self.out.push_bytes(b"=\"");
-            self.out.push_escaped_attr(attr.value);
+            self.out.push_escaped_attr(attr.value)?;
             self.out.push_byte(b'"');
+            self.out.maybe_flush()?;
         }
         self.out.push_byte(b'>');
 
@@ -1225,45 +1620,9 @@ where
                 child = next;
                 continue;
             }
-            match self.doc.node_kind_tag_of(cid) {
-                Some(NodeKindTag::Element) => {
-                    if let Err(e) = self.visit_element(cid, false) {
-                        res = Err(e);
-                        break;
-                    }
-                }
-                Some(NodeKindTag::Text) | Some(NodeKindTag::CData) => {
-                    if let Some(text) = self.doc.text_content(cid) {
-                        if let Err(e) = self.out.push_escaped_text(text) {
-                            res = Err(e);
-                            break;
-                        }
-                    }
-                }
-                Some(NodeKindTag::Comment) if self.with_comments => {
-                    if let Some(text) = self.doc.comment_text(cid) {
-                        self.out.push_bytes(b"<!--");
-                        if let Err(e) = self.out.push_bytes_streaming(text.as_bytes()) {
-                            res = Err(e);
-                            break;
-                        }
-                        self.out.push_bytes(b"-->");
-                    }
-                }
-                Some(NodeKindTag::ProcessingInstruction) => {
-                    if let Some((target, data)) = self.doc.pi_parts(cid) {
-                        self.out.push_bytes(b"<?");
-                        self.out.push_bytes(target.as_bytes());
-                        if let Some(v) = data {
-                            if !v.is_empty() {
-                                self.out.push_byte(b' ');
-                                self.out.push_escaped_pi(v);
-                            }
-                        }
-                        self.out.push_bytes(b"?>");
-                    }
-                }
-                _ => {}
+            if let Err(e) = self.visit_mutable_child(cid) {
+                res = Err(e);
+                break;
             }
             child = next;
         }
@@ -1274,13 +1633,625 @@ where
 
         // Close tag
         self.out.push_bytes(b"</");
-        if let Some(p) = elem_prefix {
-            self.out.push_bytes(p.as_bytes());
-            self.out.push_byte(b':');
-        }
+        self.write_resolved_prefix(effective_elem_prefix);
         self.out.push_bytes(local_name.as_bytes());
         self.out.push_byte(b'>');
         self.out.maybe_flush()?;
         Ok(())
+    }
+
+    #[inline(always)]
+    fn visit_mutable_child(&mut self, cid: NodeId) -> Result<(), F::Error> {
+        match self.doc.node_kind_tag_of(cid) {
+            Some(NodeKindTag::Element) => self.visit_element(cid, false),
+            Some(NodeKindTag::Text) | Some(NodeKindTag::CData) => {
+                if let Some(text) = self.doc.text_content(cid) {
+                    self.out.push_escaped_text(text)?;
+                }
+                Ok(())
+            }
+            Some(NodeKindTag::Comment) if self.with_comments => {
+                if let Some(text) = self.doc.comment_text(cid) {
+                    self.out.push_bytes(b"<!--");
+                    self.out.push_escaped_cr_only(text)?;
+                    self.out.push_bytes(b"-->");
+                    self.out.maybe_flush()?;
+                }
+                Ok(())
+            }
+            Some(NodeKindTag::ProcessingInstruction) => {
+                if let Some((target, data)) = self.doc.pi_parts(cid) {
+                    self.out.push_bytes(b"<?");
+                    self.out.push_bytes_streaming(target.as_bytes())?;
+                    if let Some(v) = data {
+                        if !v.is_empty() {
+                            self.out.push_byte(b' ');
+                            self.out.push_escaped_cr_only(v)?;
+                        }
+                    }
+                    self.out.push_bytes(b"?>");
+                    self.out.maybe_flush()?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::{Attribute, QName};
+
+    fn default_opts<'a>() -> C14nStreamOptions<'a> {
+        C14nStreamOptions {
+            exclusive: false,
+            with_comments: false,
+            include_top_level_misc: true,
+            inclusive_prefixes: &[],
+            skip_node: None,
+            id_attrs: &[],
+            initial_ids: &[],
+            expected_root_id: None,
+        }
+    }
+
+    fn c14n_string(doc: &Document<'_>, opts: &C14nStreamOptions<'_>) -> (String, C14nStreamResult) {
+        let mut out = Vec::new();
+        let res = doc
+            .stream_c14n_chunks(opts, |chunk| -> Result<(), ()> {
+                out.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        (String::from_utf8(out).unwrap(), res)
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue 1: Reset inherited default namespace for no-namespace compact elems
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn compact_prepended_no_ns_element_resets_inherited_default_ns() {
+        let mut dst = crate::parse(r#"<root xmlns="urn:dst"><a/></root>"#).unwrap();
+        let src = crate::parse(r#"<item><sub/></item>"#).unwrap();
+        let dst_root = dst.document_element().unwrap();
+        let src_root = src.document_element().unwrap();
+        dst.import_subtree_prepend(&src, src_root, dst_root);
+        assert!(
+            matches!(dst.storage, DocStorage::Compact(_)),
+            "document should stay in compact storage"
+        );
+
+        let expected = r#"<root xmlns="urn:dst"><item xmlns=""><sub></sub></item><a></a></root>"#;
+
+        let (inc, _) = c14n_string(&dst, &default_opts());
+        assert_eq!(inc, expected);
+
+        let mut exc_opts = default_opts();
+        exc_opts.exclusive = true;
+        let (exc, _) = c14n_string(&dst, &exc_opts);
+        assert_eq!(exc, expected);
+    }
+
+    #[test]
+    fn compact_prepended_prefixed_wrapper_with_no_ns_descendant_resets_default_ns() {
+        let mut dst = crate::parse(r#"<root xmlns="urn:dst"><a/></root>"#).unwrap();
+        let src = crate::parse(r#"<x:wrap xmlns:x="urn:x"><item/></x:wrap>"#).unwrap();
+        let dst_root = dst.document_element().unwrap();
+        let src_root = src.document_element().unwrap();
+        dst.import_subtree_prepend(&src, src_root, dst_root);
+        assert!(matches!(dst.storage, DocStorage::Compact(_)));
+
+        let expected = r#"<root xmlns="urn:dst"><x:wrap xmlns:x="urn:x"><item xmlns=""></item></x:wrap><a></a></root>"#;
+
+        let (inc, _) = c14n_string(&dst, &default_opts());
+        assert_eq!(inc, expected);
+
+        let mut exc_opts = default_opts();
+        exc_opts.exclusive = true;
+        let (exc, _) = c14n_string(&dst, &exc_opts);
+        assert_eq!(exc, expected);
+    }
+
+    #[test]
+    fn compact_exclusive_c14n_skips_xmlns_reset_when_default_ns_not_rendered() {
+        let mut dst = crate::parse(r#"<r:root xmlns:r="urn:r" xmlns="urn:dst"/>"#).unwrap();
+        let src = crate::parse(r#"<item/>"#).unwrap();
+        let dst_root = dst.document_element().unwrap();
+        let src_root = src.document_element().unwrap();
+        dst.import_subtree_prepend(&src, src_root, dst_root);
+        assert!(matches!(dst.storage, DocStorage::Compact(_)));
+
+        let mut exc_opts = default_opts();
+        exc_opts.exclusive = true;
+        let (exc, _) = c14n_string(&dst, &exc_opts);
+        assert_eq!(exc, r#"<r:root xmlns:r="urn:r"><item></item></r:root>"#);
+
+        exc_opts.inclusive_prefixes = &["#default"];
+        let (exc_incl, _) = c14n_string(&dst, &exc_opts);
+        assert_eq!(
+            exc_incl,
+            r#"<r:root xmlns="urn:dst" xmlns:r="urn:r"><item xmlns=""></item></r:root>"#
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue 2: Mutable C14N QName namespace reconciliation
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn mutable_reconciles_undeclared_element_and_attribute_qnames() {
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let foo = doc.create_element(QName::full("p", "urn:foo", "Foo"));
+        doc.append_child(root_id, foo);
+
+        // Child with unprefixed default namespace, no stored ns_decls
+        let def = doc.create_element(QName::with_namespace("urn:def", "Def"));
+        doc.append_child(foo, def);
+
+        // Child in no namespace under `urn:def` -> must emit `xmlns=""`
+        let plain = doc.create_element(QName::local("Plain"));
+        doc.append_child(def, plain);
+
+        // Child with prefixed undeclared attribute + prefixless namespaced attribute
+        let child = doc.create_element(QName::local("Child"));
+        doc.append_child(foo, child);
+        if let Some(elem) = doc.element_mut(child) {
+            elem.attributes.push(Attribute {
+                name: QName::full("a", "urn:a", "one"),
+                value: "1".into(),
+            });
+            elem.attributes.push(Attribute {
+                name: QName::with_namespace("urn:b", "two"),
+                value: "2".into(),
+            });
+            // Attribute reusing already-in-scope prefix `p` (`urn:foo`) without a prefix
+            elem.attributes.push(Attribute {
+                name: QName::with_namespace("urn:foo", "three"),
+                value: "3".into(),
+            });
+        }
+
+        let expected = concat!(
+            r#"<p:Foo xmlns:p="urn:foo">"#,
+            r#"<Def xmlns="urn:def"><Plain xmlns=""></Plain></Def>"#,
+            r#"<Child xmlns:a="urn:a" xmlns:ns0="urn:b" a:one="1" ns0:two="2" p:three="3"></Child>"#,
+            r#"</p:Foo>"#,
+        );
+
+        let (inc, res) = c14n_string(&doc, &default_opts());
+        assert_eq!(inc, expected);
+        assert_eq!(
+            res.root_ns_decls,
+            vec![("p".to_string(), "urn:foo".to_string())]
+        );
+
+        let mut exc_opts = default_opts();
+        exc_opts.exclusive = true;
+        let (exc, _) = c14n_string(&doc, &exc_opts);
+        assert_eq!(exc, expected);
+
+        // Re-parse canonical output to confirm namespace-well-formedness and fidelity.
+        let reparsed = crate::parse(&inc).unwrap();
+        let r_root = reparsed.document_element().unwrap();
+        assert_eq!(
+            reparsed.element_qname_parts(r_root),
+            Some((Some("urn:foo"), Some("p"), "Foo"))
+        );
+    }
+
+    #[test]
+    fn mutable_reconciles_prefix_collisions_without_hijacking_element_or_attrs() {
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        // Root binds `p` -> `urn:one` and `ns0` -> `urn:taken`
+        let root = doc.create_element(QName::full("p", "urn:one", "Root"));
+        doc.append_child(root_id, root);
+        if let Some(elem) = doc.element_mut(root) {
+            elem.namespace_declarations
+                .push(("ns0".into(), "urn:taken".into()));
+        }
+
+        // Child inherits `p` -> `urn:one` on its own element QName,
+        // carries a conflicting attribute `p:x` in `urn:two`,
+        // and carries a prefixless attribute in `urn:three`.
+        // Since `p` is pinned by the element and `ns0` is taken in scope,
+        // the attributes must allocate `ns1` and `ns2` without overwriting `p`.
+        let child = doc.create_element(QName::full("p", "urn:one", "Child"));
+        doc.append_child(root, child);
+        if let Some(elem) = doc.element_mut(child) {
+            elem.attributes.push(Attribute {
+                name: QName::full("p", "urn:two", "x"),
+                value: "vx".into(),
+            });
+            elem.attributes.push(Attribute {
+                name: QName::with_namespace("urn:three", "y"),
+                value: "vy".into(),
+            });
+        }
+
+        let (inc, _) = c14n_string(&doc, &default_opts());
+        assert_eq!(
+            inc,
+            concat!(
+                r#"<p:Root xmlns:ns0="urn:taken" xmlns:p="urn:one">"#,
+                r#"<p:Child xmlns:ns1="urn:two" xmlns:ns2="urn:three" ns2:y="vy" ns1:x="vx"></p:Child>"#,
+                r#"</p:Root>"#,
+            )
+        );
+
+        let mut exc_opts = default_opts();
+        exc_opts.exclusive = true;
+        let (exc, _) = c14n_string(&doc, &exc_opts);
+        assert_eq!(
+            exc,
+            concat!(
+                r#"<p:Root xmlns:p="urn:one">"#,
+                r#"<p:Child xmlns:ns1="urn:two" xmlns:ns2="urn:three" ns2:y="vy" ns1:x="vx"></p:Child>"#,
+                r#"</p:Root>"#,
+            )
+        );
+
+        // Verify re-parsed QNames preserve exact namespaces for element and both attributes.
+        let reparsed = crate::parse(&inc).unwrap();
+        let r_child = reparsed
+            .first_child(reparsed.document_element().unwrap())
+            .unwrap();
+        assert_eq!(
+            reparsed.element_qname_parts(r_child),
+            Some((Some("urn:one"), Some("p"), "Child"))
+        );
+        let mut attrs = Vec::new();
+        reparsed.for_each_attribute_full(r_child, |ns, _, local, val| {
+            attrs.push((ns.map(str::to_owned), local.to_owned(), val.to_owned()));
+        });
+        assert_eq!(
+            attrs,
+            vec![
+                (Some("urn:three".into()), "y".into(), "vy".into()),
+                (Some("urn:two".into()), "x".into(), "vx".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn mutable_reconciles_prefixless_attribute_in_default_namespace() {
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let root = doc.create_element(QName::with_namespace("urn:def", "Root"));
+        doc.append_child(root_id, root);
+        if let Some(elem) = doc.element_mut(root) {
+            // Attributes are never in the default namespace, so this must get a non-empty prefix.
+            elem.attributes.push(Attribute {
+                name: QName::with_namespace("urn:def", "attr"),
+                value: "v".into(),
+            });
+        }
+
+        let (inc, _) = c14n_string(&doc, &default_opts());
+        assert_eq!(
+            inc,
+            r#"<Root xmlns="urn:def" xmlns:ns0="urn:def" ns0:attr="v"></Root>"#
+        );
+
+        let mut exc_opts = default_opts();
+        exc_opts.exclusive = true;
+        let (exc, _) = c14n_string(&doc, &exc_opts);
+        assert_eq!(
+            exc,
+            r#"<Root xmlns="urn:def" xmlns:ns0="urn:def" ns0:attr="v"></Root>"#
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue 3: Escape CR in comments (mutable + top-level + child)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn comments_escape_cr_only_without_escaping_other_chars() {
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let top_before = doc.create_comment("top\r<before>&\"'");
+        let elem = doc.create_element(QName::local("r"));
+        let inner = doc.create_comment("a\rb\r\nc<&>");
+        let top_after = doc.create_comment("after\r");
+        doc.append_child(root_id, top_before);
+        doc.append_child(root_id, elem);
+        doc.append_child(elem, inner);
+        doc.append_child(root_id, top_after);
+
+        let mut opts = default_opts();
+        opts.with_comments = true;
+        let (out, _) = c14n_string(&doc, &opts);
+        assert_eq!(
+            out,
+            "<!--top&#xD;<before>&\"'-->\n<r><!--a&#xD;b&#xD;\nc<&>--></r>\n<!--after&#xD;-->"
+        );
+
+        // Large CR-heavy comment streams incrementally in bounded chunks and propagates errors.
+        let mut large_doc = Document::new();
+        let lroot = large_doc.root();
+        let lr = large_doc.create_element(QName::local("r"));
+        let cr_payload = "\r".repeat(200 * 1024);
+        let lcomment = large_doc.create_comment(&cr_payload);
+        large_doc.append_child(lroot, lr);
+        large_doc.append_child(lr, lcomment);
+        let mut c_chunks = 0usize;
+        let mut c_max = 0usize;
+        large_doc
+            .stream_c14n_chunks(&opts, |chunk| -> Result<(), ()> {
+                c_chunks += 1;
+                c_max = c_max.max(chunk.len());
+                Ok(())
+            })
+            .unwrap();
+        assert!(c_chunks >= 4);
+        assert!(c_max <= CHUNK_CAPACITY);
+
+        let err = large_doc.stream_c14n_chunks(&opts, |_| -> Result<(), &'static str> {
+            Err("comment_abort")
+        });
+        assert_eq!(err.unwrap_err(), "comment_abort");
+    }
+
+    // -------------------------------------------------------------------------
+    // Issues 4, 5, 6: Bounded streaming for escaped text, attributes, comments, PIs
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn streaming_bounds_chunk_size_for_consecutive_escapable_text_compact_and_mutable() {
+        // 1 MiB of `>` -> 4 MiB of `&gt;`: must flush incrementally instead of buffering 4 MiB.
+        let payload = ">".repeat(1024 * 1024);
+        let xml = format!("<r>{}</r>", payload);
+
+        // Compact unowned fast path (`push_unowned_text_with_gt`)
+        let compact_doc = crate::parse(&xml).unwrap();
+        assert!(matches!(compact_doc.storage, DocStorage::Compact(_)));
+        let mut chunk_count = 0usize;
+        let mut max_chunk = 0usize;
+        let mut total_bytes = 0usize;
+        compact_doc
+            .stream_c14n_chunks(&default_opts(), |chunk| -> Result<(), ()> {
+                chunk_count += 1;
+                max_chunk = max_chunk.max(chunk.len());
+                total_bytes += chunk.len();
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            chunk_count > 4,
+            "expected incremental flushing, got {chunk_count} chunks"
+        );
+        assert!(
+            max_chunk <= CHUNK_CAPACITY,
+            "chunk exceeded capacity: {max_chunk}"
+        );
+        assert_eq!(total_bytes, 3 + 4 * 1024 * 1024 + 4);
+
+        // Callback error must abort early before processing the whole node.
+        let mut err_chunks = 0usize;
+        let err =
+            compact_doc.stream_c14n_chunks(&default_opts(), |_| -> Result<(), &'static str> {
+                err_chunks += 1;
+                if err_chunks == 2 {
+                    return Err("stop");
+                }
+                Ok(())
+            });
+        assert_eq!(err.unwrap_err(), "stop");
+        assert_eq!(err_chunks, 2);
+
+        // Mutable path (`push_escaped_text`)
+        let mut mutable_doc = Document::new();
+        let r = mutable_doc.create_element(QName::local("r"));
+        let root_id = mutable_doc.root();
+        mutable_doc.append_child(root_id, r);
+        let t = mutable_doc.create_text(&payload);
+        mutable_doc.append_child(r, t);
+        let mut m_chunks = 0usize;
+        let mut m_max = 0usize;
+        mutable_doc
+            .stream_c14n_chunks(&default_opts(), |chunk| -> Result<(), ()> {
+                m_chunks += 1;
+                m_max = m_max.max(chunk.len());
+                Ok(())
+            })
+            .unwrap();
+        assert!(m_chunks > 4);
+        assert!(m_max <= CHUNK_CAPACITY);
+    }
+
+    #[test]
+    fn streaming_bounds_large_attribute_values_and_propagates_errors() {
+        // 1) Large escapable attribute value (all `"` -> `&quot;`, ~3 MiB output)
+        let esc_val = "\"".repeat(512 * 1024);
+        let mut mdoc = Document::new();
+        let root_id = mdoc.root();
+        let r = mdoc.create_element(QName::local("r"));
+        mdoc.append_child(root_id, r);
+        if let Some(elem) = mdoc.element_mut(r) {
+            elem.attributes.push(Attribute {
+                name: QName::local("a"),
+                value: esc_val.into(),
+            });
+        }
+
+        let mut chunks = 0usize;
+        let mut max_chunk = 0usize;
+        let mut total = 0usize;
+        mdoc.stream_c14n_chunks(&default_opts(), |chunk| -> Result<(), ()> {
+            chunks += 1;
+            max_chunk = max_chunk.max(chunk.len());
+            total += chunk.len();
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            chunks > 4,
+            "expected multiple streamed chunks for large attribute, got {chunks}"
+        );
+        assert!(
+            max_chunk <= CHUNK_CAPACITY,
+            "attribute chunk exceeded capacity: {max_chunk}"
+        );
+        assert_eq!(total, b"<r a=\"".len() + 6 * 512 * 1024 + b"\"></r>".len());
+
+        // Callback error propagates during attribute streaming
+        let err = mdoc.stream_c14n_chunks(&default_opts(), |_| -> Result<(), &'static str> {
+            Err("attr_abort")
+        });
+        assert_eq!(err.unwrap_err(), "attr_abort");
+
+        // 2) Compact path with 1 large clean attribute (streams directly without buffering)
+        let clean_val = "x".repeat(600 * 1024);
+        let xml = format!(r#"<r a="{clean_val}"/>"#);
+        let cdoc = crate::parse(&xml).unwrap();
+        assert!(matches!(cdoc.storage, DocStorage::Compact(_)));
+        let mut c_chunks = 0usize;
+        let mut c_out = Vec::new();
+        cdoc.stream_c14n_chunks(&default_opts(), |chunk| -> Result<(), ()> {
+            c_chunks += 1;
+            c_out.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            c_chunks >= 2,
+            "expected direct streaming for large clean attr"
+        );
+        assert_eq!(c_out, format!(r#"<r a="{clean_val}"></r>"#).as_bytes());
+    }
+
+    #[test]
+    fn streaming_bounds_large_and_many_pis_with_cr_escaping_and_error_propagation() {
+        // 1) Large PI with CRs in mutable doc
+        let pi_data = "a\r".repeat(200 * 1024); // 200 KiB * 6 bytes ("a&#xD;") = 1.2 MiB
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let top_pi = doc.create_processing_instruction("top", Some(Cow::Owned(pi_data)));
+        let r = doc.create_element(QName::local("r"));
+        let child_pi = doc.create_processing_instruction("inner", Some(Cow::Borrowed("x\ry")));
+        doc.append_child(root_id, top_pi);
+        doc.append_child(root_id, r);
+        doc.append_child(r, child_pi);
+
+        let mut chunks = 0usize;
+        let mut max_chunk = 0usize;
+        let mut out = Vec::new();
+        doc.stream_c14n_chunks(&default_opts(), |chunk| -> Result<(), ()> {
+            chunks += 1;
+            max_chunk = max_chunk.max(chunk.len());
+            out.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            chunks >= 4,
+            "expected streamed chunks for large PI, got {chunks}"
+        );
+        assert!(max_chunk <= CHUNK_CAPACITY);
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("<?top a&#xD;a&#xD;"));
+        assert!(s.ends_with("?>\n<r><?inner x&#xD;y?></r>"));
+
+        // Callback error propagates during PI emission
+        let err = doc.stream_c14n_chunks(&default_opts(), |_| -> Result<(), &'static str> {
+            Err("pi_abort")
+        });
+        assert_eq!(err.unwrap_err(), "pi_abort");
+
+        // 2) Many small top-level PIs before document element stay bounded
+        let mut many_xml = String::new();
+        for _ in 0..40_000 {
+            many_xml.push_str("<?p x?>");
+        }
+        many_xml.push_str("<r/>");
+        let cdoc = crate::parse(&many_xml).unwrap();
+        assert!(matches!(cdoc.storage, DocStorage::Compact(_)));
+        let mut many_chunks = 0usize;
+        let mut many_max = 0usize;
+        cdoc.stream_c14n_chunks(&default_opts(), |chunk| -> Result<(), ()> {
+            many_chunks += 1;
+            many_max = many_max.max(chunk.len());
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            many_chunks >= 2,
+            "many top-level PIs should flush incrementally"
+        );
+        assert!(many_max <= CHUNK_CAPACITY);
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue 7: Match root IDs independently of duplicate-ID tracking
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn root_id_matched_works_with_empty_id_attrs_on_compact_and_mutable() {
+        // 1-attr compact element
+        let compact_one = crate::parse(r#"<r xml:id="target"><c xml:id="target"/></r>"#).unwrap();
+        assert!(matches!(compact_one.storage, DocStorage::Compact(_)));
+        let mut opts = default_opts();
+        opts.expected_root_id = Some("target");
+        opts.id_attrs = &[];
+
+        let (_, res) = c14n_string(&compact_one, &opts);
+        assert!(
+            res.root_id_matched,
+            "xml:id should match root even when id_attrs is empty"
+        );
+        assert_eq!(
+            res.duplicate_id, None,
+            "duplicate-ID detection must remain disabled when id_attrs is empty"
+        );
+        assert!(res.root_has_xml_attrs);
+
+        // >= 2 attrs compact element
+        let compact_two =
+            crate::parse(r#"<r a="1" xml:id="target"><c xml:id="target"/></r>"#).unwrap();
+        assert!(matches!(compact_two.storage, DocStorage::Compact(_)));
+        let (_, res2) = c14n_string(&compact_two, &opts);
+        assert!(res2.root_id_matched);
+        assert_eq!(res2.duplicate_id, None);
+
+        // Non-matching root ID returns false
+        opts.expected_root_id = Some("other");
+        let (_, res_miss) = c14n_string(&compact_one, &opts);
+        assert!(!res_miss.root_id_matched);
+
+        // Mutable document with empty id_attrs
+        let mut mutable = Document::new();
+        let root_id = mutable.root();
+        let r = mutable.create_element(QName::local("r"));
+        let c = mutable.create_element(QName::local("c"));
+        mutable.append_child(root_id, r);
+        mutable.append_child(r, c);
+        if let Some(elem) = mutable.element_mut(r) {
+            elem.attributes.push(Attribute {
+                name: QName::full("xml", XML_NS, "id"),
+                value: "target".into(),
+            });
+        }
+        if let Some(elem) = mutable.element_mut(c) {
+            elem.attributes.push(Attribute {
+                name: QName::full("xml", XML_NS, "id"),
+                value: "target".into(),
+            });
+        }
+        opts.expected_root_id = Some("target");
+        let (_, mres) = c14n_string(&mutable, &opts);
+        assert!(mres.root_id_matched);
+        assert_eq!(mres.duplicate_id, None);
+        assert!(mres.root_has_xml_attrs);
+
+        // Enabling duplicate-ID checking still detects duplicates AND matches root ID
+        opts.id_attrs = &["ID"];
+        let (_, mres_dup) = c14n_string(&mutable, &opts);
+        assert!(mres_dup.root_id_matched);
+        assert_eq!(mres_dup.duplicate_id.as_deref(), Some("target"));
     }
 }
