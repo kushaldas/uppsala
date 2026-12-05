@@ -1678,6 +1678,63 @@ impl<'a> Document<'a> {
         }
     }
 
+    /// Zero-materialization visitor over an element's attributes:
+    /// `(ns_uri, prefix, local_name, value)`.
+    #[inline]
+    pub fn for_each_attribute_full<'d>(
+        &'d self,
+        id: NodeId,
+        mut f: impl FnMut(Option<&'d str>, Option<&'d str>, &'d str, &'d str),
+    ) {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let Some(&n) = t.nodes.get(id.0) else { return };
+                if n.kind != KIND_ELEMENT || n.elem_attr_len() == 0 {
+                    return;
+                }
+                for &a in t.elem_attrs(n) {
+                    let ns_id = a.ns_id();
+                    let ns = if ns_id == NS_NONE {
+                        None
+                    } else {
+                        t.namespaces.get(ns_id as usize).map(|c| c.as_ref())
+                    };
+                    let pfx = a.prefix_in(self.input, &t.owned_strings);
+                    let local = a.local_name_in(self.input, &t.owned_strings);
+                    let val = a.value_str(self.input, &t.owned_strings);
+                    f(ns, pfx, local, val);
+                }
+            }
+            DocStorage::Mutable(nodes) => {
+                if let Some(NodeKind::Element(e)) = nodes.get(id.0).map(|n| &n.kind) {
+                    for a in &e.attributes {
+                        f(
+                            a.name.namespace_uri.as_deref(),
+                            a.name.prefix.as_deref(),
+                            a.name.local_name.as_ref(),
+                            a.value.as_ref(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// O(1) check whether an element has any non-namespace attributes.
+    #[inline]
+    pub fn has_attributes(&self, id: NodeId) -> bool {
+        match &self.storage {
+            DocStorage::Compact(t) => t
+                .nodes
+                .get(id.0)
+                .is_some_and(|n| n.kind == KIND_ELEMENT && n.elem_attr_len() > 0),
+            DocStorage::Mutable(nodes) => matches!(
+                nodes.get(id.0).map(|n| &n.kind),
+                Some(NodeKind::Element(e)) if !e.attributes.is_empty()
+            ),
+        }
+    }
+
     /// Zero-materialization visitor over an element's own namespace declarations: `(prefix, uri)`.
     #[inline]
     pub fn for_each_ns_decl<'d>(&'d self, id: NodeId, mut f: impl FnMut(&'d str, &'d str)) {
@@ -1719,6 +1776,29 @@ impl<'a> Document<'a> {
                 nodes.get(id.0).map(|n| &n.kind),
                 Some(NodeKind::Element(e)) if !e.namespace_declarations.is_empty()
             ),
+        }
+    }
+
+    /// Check whether the document contains any Comment, ProcessingInstruction,
+    /// or CData node matching the requested flags. O(1) on compact parsed trees.
+    #[inline]
+    pub fn has_any_misc_kind(&self, comments: bool, pis: bool, cdata: bool) -> bool {
+        if !comments && !pis && !cdata {
+            return false;
+        }
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let mask = (if comments { 1 } else { 0 })
+                    | (if cdata { 2 } else { 0 })
+                    | (if pis { 4 } else { 0 });
+                (t.present_misc_kinds & mask) != 0
+            }
+            DocStorage::Mutable(nodes) => nodes.iter().any(|n| match n.kind {
+                NodeKind::Comment(_) => comments,
+                NodeKind::ProcessingInstruction(_) => pis,
+                NodeKind::CData(_) => cdata,
+                _ => false,
+            }),
         }
     }
 
@@ -2329,7 +2409,7 @@ impl<'a> Document<'a> {
                     dst_t.namespace_aware = src_t.namespace_aware;
                     dst_t.compact_serializable = src_t.compact_serializable;
                     if dst_t
-                        .import_subtree_from(src_t, self.input, 1, &[], Some(0))
+                        .import_subtree_from(src_t, self.input, 1, &[], Some(0), "")
                         .is_some()
                     {
                         return Document {
@@ -2380,7 +2460,8 @@ impl<'a> Document<'a> {
             dst_t.has_source_ranges = false;
             dst_t.namespace_aware = src_t.namespace_aware;
             dst_t.compact_serializable = src_t.compact_serializable;
-            if let Some(new_idx) = dst_t.import_subtree_from(src_t, self.input, id.0, &extra, None)
+            if let Some(new_idx) =
+                dst_t.import_subtree_from(src_t, self.input, id.0, &extra, None, "")
             {
                 let doc = Document {
                     storage: DocStorage::Compact(dst_t),
@@ -2418,6 +2499,7 @@ impl<'a> Document<'a> {
         } else {
             Vec::new()
         };
+        let dst_input = self.input;
         if let (DocStorage::Compact(dst_t), DocStorage::Compact(src_t)) =
             (&mut self.storage, &src.storage)
         {
@@ -2427,6 +2509,7 @@ impl<'a> Document<'a> {
                 src_id.0,
                 &extra,
                 append_to.map(|p| p.0),
+                dst_input,
             ) {
                 self.invalidate_xpath_caches();
                 return Some(NodeId(new_idx));
@@ -2446,6 +2529,54 @@ impl<'a> Document<'a> {
             self.append_child(pid, new_id);
         }
         Some(new_id)
+    }
+
+    /// Deep-copy `src_id` from `src` and prepend it as the first child of
+    /// `parent`, staying in compact arena storage whenever both documents are
+    /// compact (avoids promoting a large parsed tree to `Mutable`).
+    ///
+    /// Preserves any namespace declarations inherited from ancestors of
+    /// `src_id` in `src` (redeclaring them on the imported root) so prefixes
+    /// remain bound after prepending into `self`.
+    pub fn import_subtree_prepend(
+        &mut self,
+        src: &Document<'_>,
+        src_id: NodeId,
+        parent: NodeId,
+    ) -> Option<NodeId> {
+        let extra = src.inherited_ns_nearest_first(src_id);
+        let dst_input = self.input;
+        if let (DocStorage::Compact(dst_t), DocStorage::Compact(src_t)) =
+            (&mut self.storage, &src.storage)
+        {
+            if let Some(new_idx) = dst_t.import_subtree_from_mode(
+                src_t,
+                src.input,
+                src_id.0,
+                &extra,
+                Some(parent.0),
+                true,
+                dst_input,
+            ) {
+                self.invalidate_xpath_caches();
+                return Some(NodeId(new_idx));
+            }
+        }
+        let imported = self.import_subtree(src, src_id)?;
+        if !extra.is_empty() {
+            let owned_extra: Vec<(Cow<'static, str>, Cow<'static, str>)> = extra
+                .into_iter()
+                .map(|(p, u)| (Cow::Owned(p.to_string()), Cow::Owned(u.to_string())))
+                .collect();
+            if let Some(el) = self.element_mut(imported) {
+                el.namespace_declarations.extend(owned_extra);
+            }
+        }
+        match self.first_child(parent) {
+            Some(first) => self.insert_before(parent, imported, first),
+            None => self.append_child(parent, imported),
+        }
+        Some(imported)
     }
 
     /// Namespace declarations `id` inherits from element ancestors and does not
@@ -3687,6 +3818,14 @@ impl<'a> Document<'a> {
     /// after a mutation costs only those reallocations, never correctness.
     fn serialized_size_hint(&self, id: NodeId) -> usize {
         if !self.source_hint_valid {
+            if id == self.root {
+                if let DocStorage::Compact(t) = &self.storage {
+                    return t
+                        .owned_strings
+                        .len()
+                        .saturating_add(t.nodes.len().saturating_mul(64));
+                }
+            }
             return 0;
         }
         if id == self.root {
@@ -6239,5 +6378,296 @@ mod dom_tests {
             nodes_after_first,
             "redundant prepare_xpath rebuilt the caches (allocated more attribute nodes)"
         );
+    }
+
+    #[test]
+    fn import_subtree_prepend_preserves_inherited_namespaces() {
+        // 1. Compact-to-compact prepend of a prefixed element whose binding is
+        //    declared on an ancestor outside the copied subtree.
+        let src =
+            Parser::new()
+                .parse(r#"<root xmlns:ds="urn:signature"><ds:Signature><ds:SignedInfo/></ds:Signature></root>"#)
+                .unwrap();
+        let src_root = src.document_element().unwrap();
+        let sig_id = src.first_child(src_root).unwrap();
+
+        let mut dst = Parser::new().parse("<dst><body/></dst>").unwrap();
+        let dst_root = dst.document_element().unwrap();
+        let imported = dst.import_subtree_prepend(&src, sig_id, dst_root).unwrap();
+
+        assert!(dst.is_compact());
+        assert!(!dst.can_have_bare_name_under_default_ns());
+        assert_eq!(dst.first_child(dst_root), Some(imported));
+
+        let xml = dst.to_xml();
+        assert_eq!(
+            xml,
+            r#"<dst><ds:Signature xmlns:ds="urn:signature"><ds:SignedInfo/></ds:Signature><body/></dst>"#
+        );
+        let reparsed = Parser::new().parse(&xml).unwrap();
+        let rp_root = reparsed.document_element().unwrap();
+        let rp_sig = reparsed.first_child(rp_root).unwrap();
+        assert_eq!(
+            reparsed
+                .element(rp_sig)
+                .unwrap()
+                .name
+                .namespace_uri
+                .as_deref(),
+            Some("urn:signature")
+        );
+
+        // 2. Nearest ancestor binding wins when shadowed across multiple ancestors.
+        let shadowed_src = Parser::new()
+            .parse(
+                r#"<outer xmlns:ds="urn:outer"><mid xmlns:ds="urn:inner"><ds:Sig/></mid></outer>"#,
+            )
+            .unwrap();
+        let mid = shadowed_src
+            .first_child(shadowed_src.document_element().unwrap())
+            .unwrap();
+        let inner_sig = shadowed_src.first_child(mid).unwrap();
+        let mut dst2 = Parser::new().parse("<dst/>").unwrap();
+        let dst2_root = dst2.document_element().unwrap();
+        dst2.import_subtree_prepend(&shadowed_src, inner_sig, dst2_root)
+            .unwrap();
+        assert_eq!(
+            dst2.to_xml(),
+            r#"<dst><ds:Sig xmlns:ds="urn:inner"/></dst>"#
+        );
+
+        // 3. Inherited default namespace from source overrides destination's default namespace.
+        let def_src = Parser::new()
+            .parse(r#"<root xmlns="urn:src"><child/></root>"#)
+            .unwrap();
+        let def_child = def_src
+            .first_child(def_src.document_element().unwrap())
+            .unwrap();
+        let mut dst3 = Parser::new()
+            .parse(r#"<dst xmlns="urn:dst"><existing/></dst>"#)
+            .unwrap();
+        let dst3_root = dst3.document_element().unwrap();
+        dst3.import_subtree_prepend(&def_src, def_child, dst3_root)
+            .unwrap();
+        assert!(dst3.is_compact());
+        assert!(!dst3.can_have_bare_name_under_default_ns());
+        assert_eq!(
+            dst3.to_xml(),
+            r#"<dst xmlns="urn:dst"><child xmlns="urn:src"/><existing/></dst>"#
+        );
+
+        // 4. Mutable fallback also preserves inherited namespace bindings.
+        let mut dst_mut = Document::new();
+        let m_root = dst_mut.create_element(QName::local("dst"));
+        dst_mut.append_child(dst_mut.root(), m_root);
+        dst_mut
+            .import_subtree_prepend(&src, sig_id, m_root)
+            .unwrap();
+        let mut_xml = dst_mut.to_xml();
+        let reparsed_mut = Parser::new().parse(&mut_xml).unwrap();
+        let rp_m_sig = reparsed_mut
+            .first_child(reparsed_mut.document_element().unwrap())
+            .unwrap();
+        assert_eq!(
+            reparsed_mut
+                .element(rp_m_sig)
+                .unwrap()
+                .name
+                .namespace_uri
+                .as_deref(),
+            Some("urn:signature")
+        );
+    }
+
+    #[test]
+    fn compact_import_accumulates_misc_kinds_only_from_copied_nodes() {
+        let src = Parser::new()
+            .parse(r#"<s><!--outside--><?pi outside?><a/><c><![CDATA[in]]><!--inside--></c></s>"#)
+            .unwrap();
+        let src_root = src.document_element().unwrap();
+        let children = src.children(src_root);
+        let a_id = children[2]; // <a/>
+        let c_id = children[3]; // <c>...</c>
+
+        // Importing <a/> via prepend must NOT copy comment/PI/CDATA bits from siblings.
+        let mut dst = Parser::new().parse("<dst/>").unwrap();
+        let dst_root = dst.document_element().unwrap();
+        dst.import_subtree_prepend(&src, a_id, dst_root).unwrap();
+        assert!(dst.is_compact());
+        assert!(!dst.has_any_misc_kind(true, false, false));
+        assert!(!dst.has_any_misc_kind(false, true, false));
+        assert!(!dst.has_any_misc_kind(false, false, true));
+        assert!(!dst.has_any_misc_kind(true, true, true));
+
+        // Cloning <a/> as a standalone compact document also keeps misc mask empty.
+        let (cloned_a, _) = src.clone_subtree_as_document(a_id, false).unwrap();
+        assert!(cloned_a.is_compact());
+        assert!(!cloned_a.has_any_misc_kind(true, true, true));
+
+        // Importing <c> accumulates only the comment + CDATA bits inside <c>, not the outside PI.
+        let mut dst2 = Parser::new().parse("<dst/>").unwrap();
+        let dst2_root = dst2.document_element().unwrap();
+        dst2.import_subtree_with_ns(&src, c_id, false, Some(dst2_root))
+            .unwrap();
+        assert!(dst2.is_compact());
+        assert!(dst2.has_any_misc_kind(true, false, false));
+        assert!(!dst2.has_any_misc_kind(false, true, false));
+        assert!(dst2.has_any_misc_kind(false, false, true));
+    }
+
+    #[test]
+    fn compact_import_invalidates_compact_serializable_only_on_default_ns_conflict() {
+        // 1. No active default namespace on destination: prepending `<item/>`
+        //    into `<root><a/></root>` keeps the compact serialization fast path.
+        let item_doc = Parser::new().parse("<item/>").unwrap();
+        let item_id = item_doc.document_element().unwrap();
+        let mut dst_plain = Parser::new().parse("<root><a/></root>").unwrap();
+        let dst_plain_root = dst_plain.document_element().unwrap();
+        dst_plain
+            .import_subtree_prepend(&item_doc, item_id, dst_plain_root)
+            .unwrap();
+        assert!(dst_plain.is_compact());
+        assert!(!dst_plain.can_have_bare_name_under_default_ns());
+        assert_eq!(dst_plain.to_xml(), "<root><item/><a/></root>");
+
+        // 2. Destination has a default namespace, but imported subtree has only
+        //    prefixed elements (e.g. `<ds:Signature>`): no conflict, fast path stays enabled.
+        let sig_doc = Parser::new()
+            .parse(r#"<ds:Signature xmlns:ds="urn:dsig"><ds:SignedInfo/></ds:Signature>"#)
+            .unwrap();
+        let sig_id = sig_doc.document_element().unwrap();
+        let mut dst_saml = Parser::new()
+            .parse(r#"<EntitiesDescriptor xmlns="urn:saml"><Entity/></EntitiesDescriptor>"#)
+            .unwrap();
+        let dst_saml_root = dst_saml.document_element().unwrap();
+        dst_saml
+            .import_subtree_prepend(&sig_doc, sig_id, dst_saml_root)
+            .unwrap();
+        assert!(dst_saml.is_compact());
+        assert!(!dst_saml.can_have_bare_name_under_default_ns());
+        assert_eq!(
+            dst_saml.to_xml(),
+            r#"<EntitiesDescriptor xmlns="urn:saml"><ds:Signature xmlns:ds="urn:dsig"><ds:SignedInfo/></ds:Signature><Entity/></EntitiesDescriptor>"#
+        );
+
+        // 3. Actual default-namespace conflict: destination has `xmlns="urn:dst"`
+        //    and imported `<item/>` is unprefixed with no namespace. Compact
+        //    serialization is invalidated so `to_xml()` synthesizes `xmlns=""`.
+        let mut dst_conflict = Parser::new()
+            .parse(r#"<root xmlns="urn:dst"><a/></root>"#)
+            .unwrap();
+        let dst_conflict_root = dst_conflict.document_element().unwrap();
+        dst_conflict
+            .import_subtree_prepend(&item_doc, item_id, dst_conflict_root)
+            .unwrap();
+        assert!(dst_conflict.is_compact());
+        assert!(dst_conflict.can_have_bare_name_under_default_ns());
+        let conflict_xml = dst_conflict.to_xml();
+        assert_eq!(
+            conflict_xml,
+            r#"<root xmlns="urn:dst"><item xmlns=""/><a/></root>"#
+        );
+
+        let reparsed = Parser::new().parse(&conflict_xml).unwrap();
+        let rp_root = reparsed.document_element().unwrap();
+        let rp_children = reparsed.children(rp_root);
+        assert_eq!(
+            reparsed.element(rp_children[0]).unwrap().name.namespace_uri,
+            None
+        );
+        assert_eq!(
+            reparsed
+                .element(rp_children[1])
+                .unwrap()
+                .name
+                .namespace_uri
+                .as_deref(),
+            Some("urn:dst")
+        );
+    }
+
+    #[test]
+    fn compact_import_invalidates_compact_serializable_on_unprefixed_ns_and_attr_mismatch() {
+        // 1. Unprefixed element in `urn:src` imported without inherited ns into
+        //    `<root xmlns="urn:dst"/>` must disable direct compact serialization
+        //    so `to_xml()` emits `xmlns="urn:src"` instead of silently changing
+        //    its namespace to `urn:dst`.
+        let src = Parser::new()
+            .parse(r#"<s xmlns="urn:src"><item/></s>"#)
+            .unwrap();
+        let src_item = src.first_child(src.document_element().unwrap()).unwrap();
+        let mut dst = Parser::new().parse(r#"<root xmlns="urn:dst"/>"#).unwrap();
+        let dst_root = dst.document_element().unwrap();
+        dst.import_subtree_with_ns(&src, src_item, false, Some(dst_root))
+            .unwrap();
+        assert!(dst.is_compact());
+        assert!(dst.can_have_bare_name_under_default_ns());
+        let xml = dst.to_xml();
+        assert_eq!(
+            xml,
+            r#"<root xmlns="urn:dst"><item xmlns="urn:src"/></root>"#
+        );
+        let reparsed = Parser::new().parse(&xml).unwrap();
+        let rp_item = reparsed
+            .first_child(reparsed.document_element().unwrap())
+            .unwrap();
+        assert_eq!(
+            reparsed
+                .element(rp_item)
+                .unwrap()
+                .name
+                .namespace_uri
+                .as_deref(),
+            Some("urn:src")
+        );
+
+        // 2. Same default namespace on source and destination needs no repair
+        //    and preserves the compact serialization fast path.
+        let mut dst_same = Parser::new().parse(r#"<root xmlns="urn:src"/>"#).unwrap();
+        let dst_same_root = dst_same.document_element().unwrap();
+        dst_same
+            .import_subtree_with_ns(&src, src_item, false, Some(dst_same_root))
+            .unwrap();
+        assert!(dst_same.is_compact());
+        assert!(!dst_same.can_have_bare_name_under_default_ns());
+        assert_eq!(dst_same.to_xml(), r#"<root xmlns="urn:src"><item/></root>"#);
+
+        // 3. Imported element carrying a namespaced attribute whose prefix was
+        //    declared on a source ancestor (not copied when `inherit_ns=false`)
+        //    disables direct serialization so `to_xml()` redeclares the prefix.
+        let attr_src = Parser::new()
+            .parse(r#"<s xmlns:p="urn:p"><item p:a="1"/></s>"#)
+            .unwrap();
+        let attr_item = attr_src
+            .first_child(attr_src.document_element().unwrap())
+            .unwrap();
+        let mut dst_plain = Parser::new().parse("<root/>").unwrap();
+        let dst_plain_root = dst_plain.document_element().unwrap();
+        dst_plain
+            .import_subtree_with_ns(&attr_src, attr_item, false, Some(dst_plain_root))
+            .unwrap();
+        assert!(dst_plain.is_compact());
+        assert!(dst_plain.can_have_bare_name_under_default_ns());
+        assert_eq!(
+            dst_plain.to_xml(),
+            r#"<root><item xmlns:p="urn:p" p:a="1"/></root>"#
+        );
+
+        // 4. `create_compact_root_element` with an unbound prefix or forbidden
+        //    reserved declaration disables direct compact serialization.
+        let unbound = Document::create_compact_root_element("r", Some("urn:p"), Some("p"), &[]);
+        assert!(unbound.is_compact());
+        assert!(unbound.can_have_bare_name_under_default_ns());
+        assert_eq!(unbound.to_xml(), r#"<p:r xmlns:p="urn:p"/>"#);
+
+        let reserved = Document::create_compact_root_element(
+            "r",
+            None,
+            None,
+            &[("p", crate::namespace::XMLNS_NAMESPACE)],
+        );
+        assert!(reserved.is_compact());
+        assert!(reserved.can_have_bare_name_under_default_ns());
+        assert_eq!(reserved.to_xml(), "<r/>");
     }
 }

@@ -388,6 +388,9 @@ pub(crate) struct CompactTree<'a> {
     /// `write_node_to` (parsed intact trees and compact-aggregated trees
     /// without conflicting default-namespace scope).
     pub compact_serializable: bool,
+    /// Bitmask of miscellaneous node kinds present in this tree:
+    /// bit 0 (`1`) = Comment, bit 1 (`2`) = CData, bit 2 (`4`) = ProcessingInstruction.
+    pub present_misc_kinds: u8,
     /// On-demand per-node `NodeKind<'a>` view cache for `Document::node_kind`
     /// and `Document::element`. Never allocated unless those methods are called.
     ///
@@ -414,6 +417,7 @@ impl<'a> Clone for CompactTree<'a> {
             has_source_ranges: self.has_source_ranges,
             preorder_contiguous: self.preorder_contiguous,
             compact_serializable: self.compact_serializable,
+            present_misc_kinds: self.present_misc_kinds,
             view_cache: OnceLock::new(),
         }
     }
@@ -452,6 +456,7 @@ impl<'a> CompactTree<'a> {
             has_source_ranges: true,
             preorder_contiguous: true,
             compact_serializable: true,
+            present_misc_kinds: 0,
             view_cache: OnceLock::new(),
         }
     }
@@ -694,13 +699,9 @@ impl<'a> CompactTree<'a> {
         };
 
         let mut flags = FLAG_NAME_OWNED;
-        let mut has_default_ns = false;
         if !ns_decls.is_empty() {
             let decl_start = tree.ns_decls.len() as u32;
             for &(pfx, uri) in ns_decls {
-                if pfx.is_empty() && !uri.is_empty() {
-                    has_default_ns = true;
-                }
                 let (pstart, plen) = if pfx.is_empty() {
                     (0u32, 0u32)
                 } else {
@@ -727,9 +728,6 @@ impl<'a> CompactTree<'a> {
                 len: ns_decls.len() as u32,
             });
         }
-        // If the root declares a default namespace, imported children might
-        // contain bare names needing `xmlns=""` undeclaration in `write_node_to`.
-        tree.compact_serializable = !has_default_ns;
 
         let node = CompactNode {
             kind: KIND_ELEMENT,
@@ -747,12 +745,195 @@ impl<'a> CompactTree<'a> {
         };
         tree.push_child(0, node);
         tree.tree_node_len = tree.nodes.len() as u32;
+        tree.compact_serializable = !tree.subtree_needs_ns_repair(1, None, "");
         Some(tree)
+    }
+
+    /// Returns `true` if any element, attribute, or namespace declaration in the
+    /// subtree rooted at `root_idx` requires namespace repair or sanitization
+    /// (unbound/conflicting prefix, unprefixed element whose namespace URI does
+    /// not match the in-scope default namespace, prefixless namespaced attribute,
+    /// ordinary `xmlns` attribute, invalid/reserved namespace binding, duplicate
+    /// declaration prefix on an element, or invalid NCName).
+    pub(crate) fn subtree_needs_ns_repair(
+        &self,
+        root_idx: usize,
+        parent_idx: Option<usize>,
+        dst_input: &str,
+    ) -> bool {
+        if root_idx >= self.nodes.len() || self.nodes[root_idx].kind != KIND_ELEMENT {
+            return false;
+        }
+        let owned = self.owned_strings.as_str();
+        let mut scope: Vec<(&str, u16)> = Vec::new();
+
+        // Populate destination ancestor scope outermost-first so reverse lookup
+        // always resolves the innermost binding.
+        if let Some(pid) = parent_idx {
+            let mut ancestors = Vec::new();
+            let mut cur = pid;
+            while cur < self.nodes.len() && self.nodes[cur].kind == KIND_ELEMENT {
+                ancestors.push(cur);
+                let p = self.nodes[cur].parent;
+                if p == IDX_NONE {
+                    break;
+                }
+                cur = p as usize;
+            }
+            for &anc in ancestors.iter().rev() {
+                for &d in self.elem_ns_decls(anc as u32, self.nodes[anc]) {
+                    scope.push((d.prefix_in(dst_input, owned), d.ns_id));
+                }
+            }
+        }
+
+        #[inline]
+        fn resolve(scope: &[(&str, u16)], pfx: &str) -> u16 {
+            for &(p, ns) in scope.iter().rev() {
+                if p == pfx {
+                    return ns;
+                }
+            }
+            NS_NONE
+        }
+
+        enum Step {
+            Enter(usize),
+            Exit(usize),
+        }
+
+        let mut stack: Vec<Step> = Vec::with_capacity(16);
+        stack.push(Step::Enter(root_idx));
+
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Exit(mark) => scope.truncate(mark),
+                Step::Enter(nid) => {
+                    let n = self.nodes[nid];
+                    if n.kind != KIND_ELEMENT {
+                        continue;
+                    }
+                    let mark = scope.len();
+
+                    if (n.flags & FLAG_HAS_NS_DECLS) != 0 {
+                        for &d in self.elem_ns_decls(nid as u32, n) {
+                            let pfx = d.prefix_in(dst_input, owned);
+                            let uri = if d.ns_id == NS_NONE {
+                                ""
+                            } else {
+                                self.namespaces[d.ns_id as usize].as_ref()
+                            };
+                            if pfx == "xmlns"
+                                || (pfx == "xml" && uri != XML_NAMESPACE)
+                                || (uri == XML_NAMESPACE && pfx != "xml")
+                                || uri == XMLNS_NAMESPACE
+                            {
+                                return true;
+                            }
+                            if !pfx.is_empty()
+                                && (uri.is_empty() || !crate::writer::is_valid_xml_ncname(pfx))
+                            {
+                                return true;
+                            }
+                            if scope[mark..].iter().any(|&(p, _)| p == pfx) {
+                                return true;
+                            }
+                            scope.push((pfx, d.ns_id));
+                        }
+                    }
+
+                    // Validate element QName against current scope.
+                    let raw = self.elem_raw_name(n, dst_input);
+                    let colon = n.elem_colon_off();
+                    if colon == COLON_NONE {
+                        if !crate::writer::is_valid_xml_ncname(raw) {
+                            return true;
+                        }
+                        if n.ns_id != resolve(&scope, "") {
+                            return true;
+                        }
+                    } else {
+                        let pfx = &raw[..colon as usize];
+                        let local = &raw[colon as usize + 1..];
+                        if !crate::writer::is_valid_xml_ncname(pfx)
+                            || !crate::writer::is_valid_xml_ncname(local)
+                        {
+                            return true;
+                        }
+                        if pfx == "xml" {
+                            if n.ns_id == NS_NONE
+                                || self.namespaces[n.ns_id as usize].as_ref() != XML_NAMESPACE
+                            {
+                                return true;
+                            }
+                        } else if pfx == "xmlns"
+                            || n.ns_id == NS_NONE
+                            || resolve(&scope, pfx) != n.ns_id
+                        {
+                            return true;
+                        }
+                    }
+
+                    // Validate attribute QNames against current scope.
+                    for &a in self.elem_attrs(n) {
+                        let a_ns = a.ns_id();
+                        let a_raw = a.raw_name_in(dst_input, owned);
+                        let a_colon = a.colon_off();
+                        if a_ns == NS_NONE {
+                            if a_colon == ATTR_COLON_NONE {
+                                if a_raw == "xmlns" || !crate::writer::is_valid_xml_ncname(a_raw) {
+                                    return true;
+                                }
+                            } else {
+                                let a_pfx = &a_raw[..a_colon as usize];
+                                if a_pfx == "xml" || a_pfx == "xmlns" {
+                                    return true;
+                                }
+                            }
+                        } else {
+                            let a_uri = self.namespaces[a_ns as usize].as_ref();
+                            if a_uri == XML_NAMESPACE {
+                                if a_colon == ATTR_COLON_NONE || &a_raw[..a_colon as usize] != "xml"
+                                {
+                                    return true;
+                                }
+                            } else if a_uri == XMLNS_NAMESPACE || a_colon == ATTR_COLON_NONE {
+                                return true;
+                            } else {
+                                let a_pfx = &a_raw[..a_colon as usize];
+                                if a_pfx == "xml"
+                                    || a_pfx == "xmlns"
+                                    || !crate::writer::is_valid_xml_ncname(a_pfx)
+                                    || resolve(&scope, a_pfx) != a_ns
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+
+                    stack.push(Step::Exit(mark));
+                    let mut cid = n.first_child;
+                    while cid != IDX_NONE {
+                        let cn = self.nodes[cid as usize];
+                        if cn.kind == KIND_ELEMENT {
+                            stack.push(Step::Enter(cid as usize));
+                        }
+                        cid = cn.next_sibling;
+                    }
+                }
+            }
+        }
+
+        false
     }
 
     /// Import a contiguous compact subtree `src_id..end` from `src` into `self`,
     /// optionally appending `extra_root_ns` declarations onto the imported root
-    /// and optionally linking the imported root as the last child of `append_to`.
+    /// Import a subtree from another `CompactTree` into `self` without
+    /// promoting either tree to `Mutable`, linking the imported root as the
+    /// last child (`prepend == false`) or first child (`prepend == true`) of
+    /// `link_parent`.
     /// Returns the new root's `NodeId` index in `self`, or `None` if compact
     /// import is not applicable (overflow, non-contiguous, virtual attrs present).
     pub(crate) fn import_subtree_from(
@@ -762,6 +943,29 @@ impl<'a> CompactTree<'a> {
         src_id: usize,
         extra_root_ns: &[(&str, &str)],
         append_to: Option<usize>,
+        dst_input: &str,
+    ) -> Option<usize> {
+        self.import_subtree_from_mode(
+            src,
+            src_input,
+            src_id,
+            extra_root_ns,
+            append_to,
+            false,
+            dst_input,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_subtree_from_mode(
+        &mut self,
+        src: &CompactTree<'_>,
+        src_input: &str,
+        src_id: usize,
+        extra_root_ns: &[(&str, &str)],
+        link_parent: Option<usize>,
+        prepend: bool,
+        dst_input: &str,
     ) -> Option<usize> {
         let saved_nodes = self.nodes.len();
         let saved_attrs = self.attrs.len();
@@ -769,7 +973,15 @@ impl<'a> CompactTree<'a> {
         let saved_ns_ranges = self.ns_decl_ranges.len();
         let saved_owned = self.owned_strings.len();
         let saved_pi = self.pi_data.len();
-        let res = self.import_subtree_from_inner(src, src_input, src_id, extra_root_ns, append_to);
+        let res = self.import_subtree_from_inner(
+            src,
+            src_input,
+            src_id,
+            extra_root_ns,
+            link_parent,
+            prepend,
+            dst_input,
+        );
         if res.is_none() {
             self.nodes.truncate(saved_nodes);
             self.attrs.truncate(saved_attrs);
@@ -781,6 +993,7 @@ impl<'a> CompactTree<'a> {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn import_subtree_from_inner(
         &mut self,
         src: &CompactTree<'_>,
@@ -788,6 +1001,8 @@ impl<'a> CompactTree<'a> {
         src_id: usize,
         extra_root_ns: &[(&str, &str)],
         append_to: Option<usize>,
+        prepend: bool,
+        dst_input: &str,
     ) -> Option<usize> {
         // Virtual XPath attribute nodes sit at the tail of `self.nodes`.
         if self.tree_node_len as usize != self.nodes.len() {
@@ -809,40 +1024,6 @@ impl<'a> CompactTree<'a> {
         if let Some(pid) = append_to {
             if pid >= dst_base {
                 return None;
-            }
-            // If `append_to` has an active non-empty default namespace on its
-            // ancestor chain and the imported root does not establish its own
-            // default namespace declaration, fall back to mutable import so
-            // bare-named elements inside the imported subtree serialize with
-            // exact XML/lxml default-namespace semantics.
-            let mut cur = pid;
-            let mut active_default = false;
-            while cur < self.nodes.len() && self.nodes[cur].kind == KIND_ELEMENT {
-                let mut found: Option<bool> = None;
-                for d in self.elem_ns_decls(cur as u32, self.nodes[cur]) {
-                    if d.prefix_len == 0 {
-                        found = Some(d.ns_id != NS_NONE);
-                    }
-                }
-                if let Some(non_empty) = found {
-                    active_default = non_empty;
-                    break;
-                }
-                let p = self.nodes[cur].parent;
-                if p == IDX_NONE {
-                    break;
-                }
-                cur = p as usize;
-            }
-            if active_default {
-                let src_overrides_default = src
-                    .elem_ns_decls(src_id as u32, src_root)
-                    .iter()
-                    .any(|d| d.prefix_len == 0)
-                    || extra_root_ns.iter().any(|(p, _)| p.is_empty());
-                if !src_overrides_default {
-                    return None;
-                }
             }
         }
 
@@ -916,11 +1097,18 @@ impl<'a> CompactTree<'a> {
             BulkMode::PerString
         };
 
-        // Count attributes in this subtree to check compact index limits & pre-reserve.
+        // Count attributes and accumulate misc-kind bitmask from copied nodes only.
         let mut total_attrs = 0usize;
+        let mut copied_misc_kinds: u8 = 0;
         for sn in &src.nodes[src_id..end] {
-            if sn.kind == KIND_ELEMENT {
-                total_attrs += sn.elem_attr_len();
+            match sn.kind {
+                KIND_ELEMENT => {
+                    total_attrs += sn.elem_attr_len();
+                }
+                KIND_COMMENT => copied_misc_kinds |= 1,
+                KIND_CDATA => copied_misc_kinds |= 2,
+                KIND_PI => copied_misc_kinds |= 4,
+                _ => {}
             }
         }
         if self.attrs.len().checked_add(total_attrs)? > ELEM_ATTR_START_MAX {
@@ -1590,39 +1778,75 @@ impl<'a> CompactTree<'a> {
             }
         }
 
-        // Link under `append_to` if requested.
+        // Link under `append_to` if requested (as first child if `prepend`, else last child).
         if let Some(pid) = append_to {
-            // Check whether `pid` lies on the rightmost spine (preserves pre-order contiguity).
-            if self.preorder_contiguous {
-                let mut cur = pid as u32;
-                while cur != IDX_NONE {
-                    if self.nodes[cur as usize].next_sibling != IDX_NONE {
-                        self.preorder_contiguous = false;
-                        break;
-                    }
-                    cur = self.nodes[cur as usize].parent;
-                }
-            }
             let new_root = dst_base as u32;
-            let prev = self.nodes[pid].last_child;
-            self.nodes[pid].last_child = new_root;
-            if prev == IDX_NONE {
+            if prepend {
+                let first = self.nodes[pid].first_child;
+                if first != IDX_NONE {
+                    self.preorder_contiguous = false;
+                } else if self.preorder_contiguous {
+                    let mut cur = pid as u32;
+                    while cur != IDX_NONE {
+                        if self.nodes[cur as usize].next_sibling != IDX_NONE {
+                            self.preorder_contiguous = false;
+                            break;
+                        }
+                        cur = self.nodes[cur as usize].parent;
+                    }
+                }
                 self.nodes[pid].first_child = new_root;
+                if first == IDX_NONE {
+                    self.nodes[pid].last_child = new_root;
+                } else {
+                    self.nodes[first as usize].prev_sibling = new_root;
+                    self.nodes[dst_base].next_sibling = first;
+                }
+                self.nodes[dst_base].parent = pid as u32;
+                self.nodes[dst_base].prev_sibling = IDX_NONE;
             } else {
-                self.nodes[prev as usize].next_sibling = new_root;
+                // Check whether `pid` lies on the rightmost spine (preserves pre-order contiguity).
+                if self.preorder_contiguous {
+                    let mut cur = pid as u32;
+                    while cur != IDX_NONE {
+                        if self.nodes[cur as usize].next_sibling != IDX_NONE {
+                            self.preorder_contiguous = false;
+                            break;
+                        }
+                        cur = self.nodes[cur as usize].parent;
+                    }
+                }
+                let prev = self.nodes[pid].last_child;
+                self.nodes[pid].last_child = new_root;
+                if prev == IDX_NONE {
+                    self.nodes[pid].first_child = new_root;
+                } else {
+                    self.nodes[prev as usize].next_sibling = new_root;
+                }
+                self.nodes[dst_base].parent = pid as u32;
+                self.nodes[dst_base].prev_sibling = prev;
             }
             if matches!(src_root.kind, KIND_ELEMENT | KIND_COMMENT | KIND_PI) {
                 self.nodes[pid].flags |= FLAG_HAS_CONTENT_CHILD;
             }
-            self.nodes[dst_base].parent = pid as u32;
-            self.nodes[dst_base].prev_sibling = prev;
         } else {
             self.preorder_contiguous = dst_base == 1;
         }
 
+        self.present_misc_kinds |= copied_misc_kinds;
         self.tree_node_len = self.nodes.len() as u32;
         if !src.compact_serializable {
             self.compact_serializable = false;
+        } else if self.compact_serializable {
+            // Whole-document clone of an already-serializable tree under the
+            // document node with no extra declarations needs no repair scan.
+            let is_whole_root_clone = src_id == 1
+                && extra_root_ns.is_empty()
+                && append_to.is_none_or(|pid| self.nodes[pid].kind != KIND_ELEMENT);
+            if !is_whole_root_clone && self.subtree_needs_ns_repair(dst_base, append_to, dst_input)
+            {
+                self.compact_serializable = false;
+            }
         }
         if !src.namespace_aware {
             self.namespace_aware = false;
@@ -2910,6 +3134,7 @@ impl<'a> CompactParser<'a> {
             }
         };
         let parent = self.current_parent();
+        self.tree.present_misc_kinds |= 1;
         self.tree.push_child(
             parent,
             CompactNode {
@@ -2949,6 +3174,7 @@ impl<'a> CompactParser<'a> {
             }
         };
         let parent = self.current_parent();
+        self.tree.present_misc_kinds |= 2;
         self.tree.push_child(
             parent,
             CompactNode {
@@ -2995,6 +3221,7 @@ impl<'a> CompactParser<'a> {
             None => (0u8, 0u32),
         };
         let parent = self.current_parent();
+        self.tree.present_misc_kinds |= 4;
         self.tree.push_child(
             parent,
             CompactNode {

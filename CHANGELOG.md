@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-05
+
+### Added
+
+- Add `Document::stream_c14n_chunks` for zero-materialization streaming
+  Canonical XML 1.0 (Inclusive and Exclusive) directly from `CompactTree` and
+  `Mutable` arenas, with a 64-byte direct-mapped prefix cache, pre-rendered
+  namespace declarations, 0/1-attribute fast paths, and single-byte `>`
+  scanning on unowned text slices.
+- Add `Document::import_subtree_prepend` so fragment prepending (such as
+  splicing an enveloped `<ds:Signature>`) stays in `CompactTree` without
+  promoting large parsed documents to `Mutable`.
+- Add zero-materialization `Document::for_each_attribute_full`,
+  `Document::has_attributes`, and O(1) `Document::has_any_misc_kind` backed by
+  `CompactTree::present_misc_kinds`.
+- Expose safe AVX2/SSE2 C14N scanning helpers (`simd_scan_c14n_text_clean`,
+  `simd_scan_c14n_attr_clean`, `simd_scan_name_continuation_and_colon`) under
+  `uppsala::c14n`.
+
+### Fixed
+
+- Compute `Document::serialized_size_hint` accurately for compact mutated or
+  programmatically built trees instead of returning `0`.
+
 ## [0.12.1] - 2026-11-09
 
 ### Fixed

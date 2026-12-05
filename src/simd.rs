@@ -183,6 +183,89 @@ pub(crate) fn scan_escape_run(data: &[u8], is_attr: bool) -> usize {
     }
 }
 
+const C14N_TEXT_STOP_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'<' as usize] = 1;
+    t[b'>' as usize] = 1;
+    t[b'&' as usize] = 1;
+    t[b'\r' as usize] = 1;
+    t
+};
+
+const C14N_ATTR_STOP_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'<' as usize] = 1;
+    t[b'&' as usize] = 1;
+    t[b'\r' as usize] = 1;
+    t[b'\n' as usize] = 1;
+    t[b'\t' as usize] = 1;
+    t
+};
+
+/// Return the offset of the first byte in `data` belonging to `{ '<', '>', '&', '\r' }`,
+/// or `data.len()` if none is present.
+///
+/// Unlike `scan_escape_run`, this does NOT stop on `\t`, `\n`, or non-ASCII
+/// UTF-8 bytes (`>= 0x80`), allowing single-pass AVX2 scanning over C14N text.
+#[inline(always)]
+pub fn scan_c14n_text_clean(data: &[u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if data.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was just checked.
+            return unsafe { scan_c14n_text_avx2(data) };
+        }
+        if data.len() >= 16 {
+            // SAFETY: SSE2 is guaranteed on all x86_64 processors.
+            return unsafe { scan_c14n_text_sse2(data) };
+        }
+    }
+    scan_c14n_text_scalar(data)
+}
+
+/// Return the offset of the first byte in `data` belonging to
+/// `{ quote, '&', '<', '\r', '\n', '\t' }`, or `data.len()` if none is present.
+#[inline(always)]
+pub fn scan_c14n_attr_clean(data: &[u8], quote: u8) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if data.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was just checked.
+            return unsafe { scan_c14n_attr_avx2(data, quote) };
+        }
+        if data.len() >= 16 {
+            // SAFETY: SSE2 is guaranteed on all x86_64 processors.
+            return unsafe { scan_c14n_attr_sse2(data, quote) };
+        }
+    }
+    scan_c14n_attr_scalar(data, quote)
+}
+
+#[inline(always)]
+fn scan_c14n_text_scalar(data: &[u8]) -> usize {
+    let mut i = 0;
+    while i < data.len() {
+        if C14N_TEXT_STOP_LUT[data[i] as usize] != 0 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[inline(always)]
+fn scan_c14n_attr_scalar(data: &[u8], quote: u8) -> usize {
+    let mut i = 0;
+    while i < data.len() {
+        let b = data[i];
+        if b == quote || C14N_ATTR_STOP_LUT[b as usize] != 0 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
 /// Length of the leading run of ASCII NCName *continuation* characters
 /// (`[0-9A-Za-z_.-]`). Any other byte — including any non-ASCII byte
 /// (`>= 0x80`) — ends the run.
@@ -253,7 +336,7 @@ pub(crate) fn scan_name_continuation(data: &[u8]) -> usize {
 /// Uses 32-byte AVX2 `vpshufb` when available (finishing 100% of SAML tag and
 /// attribute names in a single iteration!), falling back to 16-byte SSSE3/SSE2.
 #[inline(always)]
-pub(crate) fn scan_name_continuation_and_colon(data: &[u8]) -> (usize, usize) {
+pub fn scan_name_continuation_and_colon(data: &[u8]) -> (usize, usize) {
     #[cfg(target_arch = "x86_64")]
     {
         #[cfg(target_feature = "avx2")]
@@ -1409,6 +1492,127 @@ unsafe fn scan_escape_sse2(data: &[u8], is_attr: bool) -> usize {
     }
 
     pos + scan_escape_scalar(&data[pos..], is_attr)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_c14n_text_avx2(data: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+
+    let mut pos = 0;
+    let v_lt = _mm256_set1_epi8(b'<' as i8);
+    let v_gt = _mm256_set1_epi8(b'>' as i8);
+    let v_amp = _mm256_set1_epi8(b'&' as i8);
+    let v_cr = _mm256_set1_epi8(b'\r' as i8);
+
+    while pos + 32 <= data.len() {
+        let chunk = _mm256_loadu_si256(data.as_ptr().add(pos) as *const __m256i);
+        let m = _mm256_or_si256(
+            _mm256_or_si256(
+                _mm256_cmpeq_epi8(chunk, v_lt),
+                _mm256_cmpeq_epi8(chunk, v_gt),
+            ),
+            _mm256_or_si256(
+                _mm256_cmpeq_epi8(chunk, v_amp),
+                _mm256_cmpeq_epi8(chunk, v_cr),
+            ),
+        );
+        let mask = _mm256_movemask_epi8(m) as u32;
+        if mask != 0 {
+            return pos + mask.trailing_zeros() as usize;
+        }
+        pos += 32;
+    }
+    pos + scan_c14n_text_sse2(&data[pos..])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn scan_c14n_text_sse2(data: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+
+    let mut pos = 0;
+    let v_lt = _mm_set1_epi8(b'<' as i8);
+    let v_gt = _mm_set1_epi8(b'>' as i8);
+    let v_amp = _mm_set1_epi8(b'&' as i8);
+    let v_cr = _mm_set1_epi8(b'\r' as i8);
+
+    while pos + 16 <= data.len() {
+        let chunk = _mm_loadu_si128(data.as_ptr().add(pos) as *const __m128i);
+        let m = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lt), _mm_cmpeq_epi8(chunk, v_gt)),
+            _mm_or_si128(_mm_cmpeq_epi8(chunk, v_amp), _mm_cmpeq_epi8(chunk, v_cr)),
+        );
+        let mask = _mm_movemask_epi8(m) as u32;
+        if mask != 0 {
+            return pos + mask.trailing_zeros() as usize;
+        }
+        pos += 16;
+    }
+    pos + scan_c14n_text_scalar(&data[pos..])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_c14n_attr_avx2(data: &[u8], quote: u8) -> usize {
+    use std::arch::x86_64::*;
+
+    let mut pos = 0;
+    let v_q = _mm256_set1_epi8(quote as i8);
+    let v_amp = _mm256_set1_epi8(b'&' as i8);
+    let v_lt = _mm256_set1_epi8(b'<' as i8);
+    let v_cr = _mm256_set1_epi8(b'\r' as i8);
+    let v_lf = _mm256_set1_epi8(b'\n' as i8);
+    let v_tab = _mm256_set1_epi8(b'\t' as i8);
+
+    while pos + 32 <= data.len() {
+        let chunk = _mm256_loadu_si256(data.as_ptr().add(pos) as *const __m256i);
+        let m1 = _mm256_or_si256(
+            _mm256_cmpeq_epi8(chunk, v_q),
+            _mm256_cmpeq_epi8(chunk, v_amp),
+        );
+        let m2 = _mm256_or_si256(
+            _mm256_cmpeq_epi8(chunk, v_lt),
+            _mm256_cmpeq_epi8(chunk, v_cr),
+        );
+        let m3 = _mm256_or_si256(
+            _mm256_cmpeq_epi8(chunk, v_lf),
+            _mm256_cmpeq_epi8(chunk, v_tab),
+        );
+        let mask = _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(m1, m2), m3)) as u32;
+        if mask != 0 {
+            return pos + mask.trailing_zeros() as usize;
+        }
+        pos += 32;
+    }
+    pos + scan_c14n_attr_sse2(&data[pos..], quote)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn scan_c14n_attr_sse2(data: &[u8], quote: u8) -> usize {
+    use std::arch::x86_64::*;
+
+    let mut pos = 0;
+    let v_q = _mm_set1_epi8(quote as i8);
+    let v_amp = _mm_set1_epi8(b'&' as i8);
+    let v_lt = _mm_set1_epi8(b'<' as i8);
+    let v_cr = _mm_set1_epi8(b'\r' as i8);
+    let v_lf = _mm_set1_epi8(b'\n' as i8);
+    let v_tab = _mm_set1_epi8(b'\t' as i8);
+
+    while pos + 16 <= data.len() {
+        let chunk = _mm_loadu_si128(data.as_ptr().add(pos) as *const __m128i);
+        let m1 = _mm_or_si128(_mm_cmpeq_epi8(chunk, v_q), _mm_cmpeq_epi8(chunk, v_amp));
+        let m2 = _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lt), _mm_cmpeq_epi8(chunk, v_cr));
+        let m3 = _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lf), _mm_cmpeq_epi8(chunk, v_tab));
+        let mask = _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(m1, m2), m3)) as u32;
+        if mask != 0 {
+            return pos + mask.trailing_zeros() as usize;
+        }
+        pos += 16;
+    }
+    pos + scan_c14n_attr_scalar(&data[pos..], quote)
 }
 
 // ---------------------------------------------------------------------------
