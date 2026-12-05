@@ -137,7 +137,7 @@ pub mod xsd_regex;
 /// XSLT 1.0 transformation engine.
 pub mod xslt;
 
-pub use c14n::{C14nStreamOptions, C14nStreamResult};
+pub use c14n::{C14nStreamError, C14nStreamOptions, C14nStreamResult};
 pub use dom::{
     Attribute, ChildrenIter, Document, Element, NodeId, NodeKind, NodeKindTag,
     ProcessingInstruction, QName, XmlDeclaration, XmlWriteOptions, COMPACT_NS_NONE,

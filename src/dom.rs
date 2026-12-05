@@ -2409,7 +2409,7 @@ impl<'a> Document<'a> {
                     dst_t.namespace_aware = src_t.namespace_aware;
                     dst_t.compact_serializable = src_t.compact_serializable;
                     if dst_t
-                        .import_subtree_from(src_t, self.input, 1, &[], Some(0))
+                        .import_subtree_from(src_t, self.input, 1, &[], Some(0), "")
                         .is_some()
                     {
                         return Document {
@@ -2460,7 +2460,8 @@ impl<'a> Document<'a> {
             dst_t.has_source_ranges = false;
             dst_t.namespace_aware = src_t.namespace_aware;
             dst_t.compact_serializable = src_t.compact_serializable;
-            if let Some(new_idx) = dst_t.import_subtree_from(src_t, self.input, id.0, &extra, None)
+            if let Some(new_idx) =
+                dst_t.import_subtree_from(src_t, self.input, id.0, &extra, None, "")
             {
                 let doc = Document {
                     storage: DocStorage::Compact(dst_t),
@@ -2498,6 +2499,7 @@ impl<'a> Document<'a> {
         } else {
             Vec::new()
         };
+        let dst_input = self.input;
         if let (DocStorage::Compact(dst_t), DocStorage::Compact(src_t)) =
             (&mut self.storage, &src.storage)
         {
@@ -2507,6 +2509,7 @@ impl<'a> Document<'a> {
                 src_id.0,
                 &extra,
                 append_to.map(|p| p.0),
+                dst_input,
             ) {
                 self.invalidate_xpath_caches();
                 return Some(NodeId(new_idx));
@@ -2542,6 +2545,7 @@ impl<'a> Document<'a> {
         parent: NodeId,
     ) -> Option<NodeId> {
         let extra = src.inherited_ns_nearest_first(src_id);
+        let dst_input = self.input;
         if let (DocStorage::Compact(dst_t), DocStorage::Compact(src_t)) =
             (&mut self.storage, &src.storage)
         {
@@ -2552,6 +2556,7 @@ impl<'a> Document<'a> {
                 &extra,
                 Some(parent.0),
                 true,
+                dst_input,
             ) {
                 self.invalidate_xpath_caches();
                 return Some(NodeId(new_idx));
@@ -6579,5 +6584,90 @@ mod dom_tests {
                 .as_deref(),
             Some("urn:dst")
         );
+    }
+
+    #[test]
+    fn compact_import_invalidates_compact_serializable_on_unprefixed_ns_and_attr_mismatch() {
+        // 1. Unprefixed element in `urn:src` imported without inherited ns into
+        //    `<root xmlns="urn:dst"/>` must disable direct compact serialization
+        //    so `to_xml()` emits `xmlns="urn:src"` instead of silently changing
+        //    its namespace to `urn:dst`.
+        let src = Parser::new()
+            .parse(r#"<s xmlns="urn:src"><item/></s>"#)
+            .unwrap();
+        let src_item = src.first_child(src.document_element().unwrap()).unwrap();
+        let mut dst = Parser::new().parse(r#"<root xmlns="urn:dst"/>"#).unwrap();
+        let dst_root = dst.document_element().unwrap();
+        dst.import_subtree_with_ns(&src, src_item, false, Some(dst_root))
+            .unwrap();
+        assert!(dst.is_compact());
+        assert!(dst.can_have_bare_name_under_default_ns());
+        let xml = dst.to_xml();
+        assert_eq!(
+            xml,
+            r#"<root xmlns="urn:dst"><item xmlns="urn:src"/></root>"#
+        );
+        let reparsed = Parser::new().parse(&xml).unwrap();
+        let rp_item = reparsed
+            .first_child(reparsed.document_element().unwrap())
+            .unwrap();
+        assert_eq!(
+            reparsed
+                .element(rp_item)
+                .unwrap()
+                .name
+                .namespace_uri
+                .as_deref(),
+            Some("urn:src")
+        );
+
+        // 2. Same default namespace on source and destination needs no repair
+        //    and preserves the compact serialization fast path.
+        let mut dst_same = Parser::new().parse(r#"<root xmlns="urn:src"/>"#).unwrap();
+        let dst_same_root = dst_same.document_element().unwrap();
+        dst_same
+            .import_subtree_with_ns(&src, src_item, false, Some(dst_same_root))
+            .unwrap();
+        assert!(dst_same.is_compact());
+        assert!(!dst_same.can_have_bare_name_under_default_ns());
+        assert_eq!(dst_same.to_xml(), r#"<root xmlns="urn:src"><item/></root>"#);
+
+        // 3. Imported element carrying a namespaced attribute whose prefix was
+        //    declared on a source ancestor (not copied when `inherit_ns=false`)
+        //    disables direct serialization so `to_xml()` redeclares the prefix.
+        let attr_src = Parser::new()
+            .parse(r#"<s xmlns:p="urn:p"><item p:a="1"/></s>"#)
+            .unwrap();
+        let attr_item = attr_src
+            .first_child(attr_src.document_element().unwrap())
+            .unwrap();
+        let mut dst_plain = Parser::new().parse("<root/>").unwrap();
+        let dst_plain_root = dst_plain.document_element().unwrap();
+        dst_plain
+            .import_subtree_with_ns(&attr_src, attr_item, false, Some(dst_plain_root))
+            .unwrap();
+        assert!(dst_plain.is_compact());
+        assert!(dst_plain.can_have_bare_name_under_default_ns());
+        assert_eq!(
+            dst_plain.to_xml(),
+            r#"<root><item xmlns:p="urn:p" p:a="1"/></root>"#
+        );
+
+        // 4. `create_compact_root_element` with an unbound prefix or forbidden
+        //    reserved declaration disables direct compact serialization.
+        let unbound = Document::create_compact_root_element("r", Some("urn:p"), Some("p"), &[]);
+        assert!(unbound.is_compact());
+        assert!(unbound.can_have_bare_name_under_default_ns());
+        assert_eq!(unbound.to_xml(), r#"<p:r xmlns:p="urn:p"/>"#);
+
+        let reserved = Document::create_compact_root_element(
+            "r",
+            None,
+            None,
+            &[("p", crate::namespace::XMLNS_NAMESPACE)],
+        );
+        assert!(reserved.is_compact());
+        assert!(reserved.can_have_bare_name_under_default_ns());
+        assert_eq!(reserved.to_xml(), "<r/>");
     }
 }
