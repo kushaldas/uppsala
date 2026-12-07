@@ -802,6 +802,26 @@ impl<'a> CompactTree<'a> {
             Exit(usize),
         }
 
+        // Cache XML-char validity per interned namespace ID so repeated
+        // elements/attributes sharing a large namespace URI scan it at most once:
+        // 0 = unchecked, 1 = valid, 2 = invalid.
+        let mut ns_char_valid = vec![0u8; self.namespaces.len()];
+        let mut is_ns_chars_valid = |ns_id: u16| -> bool {
+            if ns_id == NS_NONE {
+                return true;
+            }
+            let idx = ns_id as usize;
+            match ns_char_valid[idx] {
+                1 => true,
+                2 => false,
+                _ => {
+                    let ok = self.namespaces[idx].chars().all(crate::writer::is_xml_char);
+                    ns_char_valid[idx] = if ok { 1 } else { 2 };
+                    ok
+                }
+            }
+        };
+
         let mut stack: Vec<Step> = Vec::with_capacity(16);
         stack.push(Step::Enter(root_idx));
 
@@ -827,7 +847,7 @@ impl<'a> CompactTree<'a> {
                                 || (pfx == "xml" && uri != XML_NAMESPACE)
                                 || (uri == XML_NAMESPACE && pfx != "xml")
                                 || uri == XMLNS_NAMESPACE
-                                || !uri.chars().all(crate::writer::is_xml_char)
+                                || !is_ns_chars_valid(d.ns_id)
                             {
                                 return true;
                             }
@@ -844,11 +864,7 @@ impl<'a> CompactTree<'a> {
                     }
 
                     // Validate element QName against current scope.
-                    if n.ns_id != NS_NONE
-                        && !self.namespaces[n.ns_id as usize]
-                            .chars()
-                            .all(crate::writer::is_xml_char)
-                    {
+                    if !is_ns_chars_valid(n.ns_id) {
                         return true;
                     }
                     let raw = self.elem_raw_name(n, dst_input);
@@ -904,10 +920,10 @@ impl<'a> CompactTree<'a> {
                                 }
                             }
                         } else {
-                            let a_uri = self.namespaces[a_ns as usize].as_ref();
-                            if !a_uri.chars().all(crate::writer::is_xml_char) {
+                            if !is_ns_chars_valid(a_ns) {
                                 return true;
                             }
+                            let a_uri = self.namespaces[a_ns as usize].as_ref();
                             if a_uri == XML_NAMESPACE {
                                 if a_colon == ATTR_COLON_NONE
                                     || &a_raw[..a_colon as usize] != "xml"

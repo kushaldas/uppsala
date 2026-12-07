@@ -2413,6 +2413,21 @@ mod tests {
                     scan_content_clean_scalar(&buf),
                     "content_clean b={b:#04x} pos={pos}"
                 );
+                assert_eq!(
+                    scan_c14n_text_clean(&buf),
+                    scan_c14n_text_scalar(&buf),
+                    "c14n_text_clean b={b:#04x} pos={pos}"
+                );
+                assert_eq!(
+                    scan_c14n_attr_clean(&buf, b'"'),
+                    scan_c14n_attr_scalar(&buf, b'"'),
+                    "c14n_attr_clean \" b={b:#04x} pos={pos}"
+                );
+                assert_eq!(
+                    scan_c14n_attr_clean(&buf, b'\''),
+                    scan_c14n_attr_scalar(&buf, b'\''),
+                    "c14n_attr_clean ' b={b:#04x} pos={pos}"
+                );
                 #[cfg(target_arch = "x86_64")]
                 unsafe {
                     assert_eq!(
@@ -2434,6 +2449,21 @@ mod tests {
                         scan_attr_clean_sse2(&buf, b'"'),
                         scan_attr_clean_scalar(&buf, b'"'),
                         "attr_clean_sse2 b={b:#04x} pos={pos}"
+                    );
+                    assert_eq!(
+                        scan_c14n_text_sse2(&buf),
+                        scan_c14n_text_scalar(&buf),
+                        "c14n_text_sse2 b={b:#04x} pos={pos}"
+                    );
+                    assert_eq!(
+                        scan_c14n_attr_sse2(&buf, b'"'),
+                        scan_c14n_attr_scalar(&buf, b'"'),
+                        "c14n_attr_sse2 \" b={b:#04x} pos={pos}"
+                    );
+                    assert_eq!(
+                        scan_c14n_attr_sse2(&buf, b'\''),
+                        scan_c14n_attr_scalar(&buf, b'\''),
+                        "c14n_attr_sse2 ' b={b:#04x} pos={pos}"
                     );
                     assert_eq!(
                         scan_name_like_continuation_sse2::<true>(&buf),
@@ -2508,6 +2538,121 @@ mod tests {
                             scan_name_and_colon_avx2(&buf),
                             scan_name_and_colon_scalar(&buf),
                             "name_colon_avx2 b={b:#04x} pos={pos}"
+                        );
+                        assert_eq!(
+                            scan_c14n_text_avx2(&buf),
+                            scan_c14n_text_scalar(&buf),
+                            "c14n_text_avx2 b={b:#04x} pos={pos}"
+                        );
+                        assert_eq!(
+                            scan_c14n_attr_avx2(&buf, b'"'),
+                            scan_c14n_attr_scalar(&buf, b'"'),
+                            "c14n_attr_avx2 \" b={b:#04x} pos={pos}"
+                        );
+                        assert_eq!(
+                            scan_c14n_attr_avx2(&buf, b'\''),
+                            scan_c14n_attr_scalar(&buf, b'\''),
+                            "c14n_attr_avx2 ' b={b:#04x} pos={pos}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn c14n_scanners_match_scalar_across_lengths_boundaries_and_quotes() {
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+
+        // 1) Sweep lengths 0..=72 (covering <16, 16..32, 32..48, 48..64, >64
+        //    vector/tail transitions) with every stop byte at every offset.
+        for len in 0..=72usize {
+            let clean = vec![b'a'; len];
+            assert_eq!(scan_c14n_text_clean(&clean), len);
+            assert_eq!(scan_c14n_attr_clean(&clean, b'"'), len);
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                assert_eq!(scan_c14n_text_sse2(&clean), len);
+                assert_eq!(scan_c14n_attr_sse2(&clean, b'"'), len);
+                if has_avx2 {
+                    assert_eq!(scan_c14n_text_avx2(&clean), len);
+                    assert_eq!(scan_c14n_attr_avx2(&clean, b'"'), len);
+                }
+            }
+
+            for pos in 0..len {
+                for &stop in &[
+                    b'<', b'>', b'&', b'\r', b'\n', b'\t', b'"', 0x00, 0x80, 0xFF,
+                ] {
+                    let mut buf = vec![b'a'; len];
+                    buf[pos] = stop;
+                    let t_scalar = scan_c14n_text_scalar(&buf);
+                    assert_eq!(
+                        scan_c14n_text_clean(&buf),
+                        t_scalar,
+                        "c14n_text len={len} pos={pos} stop={stop:#04x}"
+                    );
+                    let a_scalar = scan_c14n_attr_scalar(&buf, b'"');
+                    assert_eq!(
+                        scan_c14n_attr_clean(&buf, b'"'),
+                        a_scalar,
+                        "c14n_attr len={len} pos={pos} stop={stop:#04x}"
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        assert_eq!(
+                            scan_c14n_text_sse2(&buf),
+                            t_scalar,
+                            "c14n_text_sse2 len={len} pos={pos} stop={stop:#04x}"
+                        );
+                        assert_eq!(
+                            scan_c14n_attr_sse2(&buf, b'"'),
+                            a_scalar,
+                            "c14n_attr_sse2 len={len} pos={pos} stop={stop:#04x}"
+                        );
+                        if has_avx2 {
+                            assert_eq!(
+                                scan_c14n_text_avx2(&buf),
+                                t_scalar,
+                                "c14n_text_avx2 len={len} pos={pos} stop={stop:#04x}"
+                            );
+                            assert_eq!(
+                                scan_c14n_attr_avx2(&buf, b'"'),
+                                a_scalar,
+                                "c14n_attr_avx2 len={len} pos={pos} stop={stop:#04x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Sweep all 256 possible quote bytes across vector boundaries.
+        for quote in 0u8..=255u8 {
+            let fill = if quote == b'a' { b'b' } else { b'a' };
+            for pos in [0usize, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64] {
+                let mut buf = vec![fill; pos + 35];
+                buf[pos] = quote;
+                let expected = scan_c14n_attr_scalar(&buf, quote);
+                assert_eq!(expected, pos);
+                assert_eq!(
+                    scan_c14n_attr_clean(&buf, quote),
+                    expected,
+                    "c14n_attr quote={quote:#04x} pos={pos}"
+                );
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    assert_eq!(
+                        scan_c14n_attr_sse2(&buf, quote),
+                        expected,
+                        "c14n_attr_sse2 quote={quote:#04x} pos={pos}"
+                    );
+                    if has_avx2 {
+                        assert_eq!(
+                            scan_c14n_attr_avx2(&buf, quote),
+                            expected,
+                            "c14n_attr_avx2 quote={quote:#04x} pos={pos}"
                         );
                     }
                 }
@@ -2640,6 +2785,12 @@ pub mod fuzz_exports {
     pub fn scan_escape_run(data: &[u8], is_attr: bool) -> usize {
         super::scan_escape_run(data, is_attr)
     }
+    pub fn scan_c14n_text_clean(data: &[u8]) -> usize {
+        super::scan_c14n_text_clean(data)
+    }
+    pub fn scan_c14n_attr_clean(data: &[u8], quote: u8) -> usize {
+        super::scan_c14n_attr_clean(data, quote)
+    }
     pub fn scan_ncname_continuation(data: &[u8]) -> usize {
         super::scan_ncname_continuation(data)
     }
@@ -2659,6 +2810,12 @@ pub mod fuzz_exports {
     }
     pub fn scan_escape_scalar(data: &[u8], is_attr: bool) -> usize {
         super::scan_escape_scalar(data, is_attr)
+    }
+    pub fn scan_c14n_text_scalar(data: &[u8]) -> usize {
+        super::scan_c14n_text_scalar(data)
+    }
+    pub fn scan_c14n_attr_scalar(data: &[u8], quote: u8) -> usize {
+        super::scan_c14n_attr_scalar(data, quote)
     }
     pub fn scan_ncname_continuation_scalar(data: &[u8]) -> usize {
         super::scan_name_like_continuation_scalar::<false>(data)
@@ -2683,6 +2840,30 @@ pub mod fuzz_exports {
     #[cfg(target_arch = "x86_64")]
     pub fn scan_escape_sse2(data: &[u8], is_attr: bool) -> usize {
         unsafe { super::scan_escape_sse2(data, is_attr) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn scan_c14n_text_sse2(data: &[u8]) -> usize {
+        unsafe { super::scan_c14n_text_sse2(data) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn scan_c14n_attr_sse2(data: &[u8], quote: u8) -> usize {
+        unsafe { super::scan_c14n_attr_sse2(data, quote) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn scan_c14n_text_avx2(data: &[u8]) -> Option<usize> {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            Some(unsafe { super::scan_c14n_text_avx2(data) })
+        } else {
+            None
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn scan_c14n_attr_avx2(data: &[u8], quote: u8) -> Option<usize> {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            Some(unsafe { super::scan_c14n_attr_avx2(data, quote) })
+        } else {
+            None
+        }
     }
     #[cfg(target_arch = "x86_64")]
     pub fn scan_ncname_continuation_sse2(data: &[u8]) -> usize {

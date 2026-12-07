@@ -6671,4 +6671,42 @@ mod dom_tests {
         assert!(reserved.can_have_bare_name_under_default_ns());
         assert_eq!(reserved.to_xml(), "<r/>");
     }
+
+    #[test]
+    fn compact_import_large_shared_namespace_uri_caches_char_validity() {
+        // 2,000 elements + attributes sharing a 256 KiB namespace URI:
+        // `subtree_needs_ns_repair` must cache XML-char validity per interned
+        // namespace ID so importing validates the URI once rather than once per
+        // element/attribute.
+        let big_uri = format!("urn:{}", "a".repeat(256 * 1024));
+        let mut src_xml = String::with_capacity(big_uri.len() + 2_000 * 32);
+        src_xml.push_str(r#"<s xmlns:p=""#);
+        src_xml.push_str(&big_uri);
+        src_xml.push_str(r#""><wrap>"#);
+        for i in 0..2_000usize {
+            use std::fmt::Write;
+            let _ = write!(src_xml, r#"<p:e p:k="{i}"/>"#);
+        }
+        src_xml.push_str("</wrap></s>");
+
+        let src = Parser::new().parse(&src_xml).unwrap();
+        let wrap = src.first_child(src.document_element().unwrap()).unwrap();
+        let mut dst = Parser::new().parse("<dst><tail/></dst>").unwrap();
+        let dst_root = dst.document_element().unwrap();
+        let imported = dst.import_subtree_prepend(&src, wrap, dst_root).unwrap();
+        assert!(dst.is_compact());
+        assert!(!dst.can_have_bare_name_under_default_ns());
+        assert_eq!(dst.first_child(dst_root), Some(imported));
+
+        // A shared namespace URI containing an XML-forbidden character still
+        // invalidates `compact_serializable` when checked via the cache.
+        let bad = Document::create_compact_root_element(
+            "r",
+            Some("urn:bad\0uri"),
+            Some("p"),
+            &[("p", "urn:bad\0uri")],
+        );
+        assert!(bad.is_compact());
+        assert!(bad.can_have_bare_name_under_default_ns());
+    }
 }

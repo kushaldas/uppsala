@@ -32,6 +32,12 @@ fn stop_byte_content(b: u8) -> bool {
 fn stop_byte_attr(b: u8, quote: u8) -> bool {
     b == quote || b == b'&' || b == b'<'
 }
+fn stop_byte_c14n_text(b: u8) -> bool {
+    matches!(b, b'<' | b'>' | b'&' | b'\r')
+}
+fn stop_byte_c14n_attr(b: u8, quote: u8) -> bool {
+    b == quote || matches!(b, b'<' | b'&' | b'\r' | b'\n' | b'\t')
+}
 
 fn check_content(data: &[u8]) {
     let scalar = sx::scan_content_scalar(data);
@@ -85,6 +91,91 @@ fn check_attr(data: &[u8], quote: u8) {
     }
 }
 
+fn check_c14n_text(data: &[u8]) {
+    let scalar = sx::scan_c14n_text_scalar(data);
+    assert!(
+        scalar <= data.len(),
+        "c14n_text: pos {} > len {}",
+        scalar,
+        data.len()
+    );
+    assert!(
+        data[..scalar].iter().all(|&b| !stop_byte_c14n_text(b)),
+        "c14n_text: skipped a stop byte before {scalar}"
+    );
+    if scalar < data.len() {
+        assert!(
+            stop_byte_c14n_text(data[scalar]),
+            "c14n_text: stopped at non-delimiter {:#04x} at {}",
+            data[scalar],
+            scalar
+        );
+    }
+    let dispatched = sx::scan_c14n_text_clean(data);
+    assert_eq!(
+        dispatched, scalar,
+        "scan_c14n_text_clean divergence: dispatched={dispatched} scalar={scalar} data={data:?}"
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        let sse2 = sx::scan_c14n_text_sse2(data);
+        assert_eq!(
+            sse2, scalar,
+            "scan_c14n_text_sse2 divergence: sse2={sse2} scalar={scalar} data={data:?}"
+        );
+        if let Some(avx2) = sx::scan_c14n_text_avx2(data) {
+            assert_eq!(
+                avx2, scalar,
+                "scan_c14n_text_avx2 divergence: avx2={avx2} scalar={scalar} data={data:?}"
+            );
+        }
+    }
+}
+
+fn check_c14n_attr(data: &[u8], quote: u8) {
+    let scalar = sx::scan_c14n_attr_scalar(data, quote);
+    assert!(
+        scalar <= data.len(),
+        "c14n_attr: pos {} > len {}",
+        scalar,
+        data.len()
+    );
+    assert!(
+        data[..scalar]
+            .iter()
+            .all(|&b| !stop_byte_c14n_attr(b, quote)),
+        "c14n_attr: skipped a stop byte before {scalar} (quote={quote:#04x})"
+    );
+    if scalar < data.len() {
+        assert!(
+            stop_byte_c14n_attr(data[scalar], quote),
+            "c14n_attr: stopped at non-delimiter {:#04x} at {} (quote={:#04x})",
+            data[scalar],
+            scalar,
+            quote
+        );
+    }
+    let dispatched = sx::scan_c14n_attr_clean(data, quote);
+    assert_eq!(
+        dispatched, scalar,
+        "scan_c14n_attr_clean divergence: dispatched={dispatched} scalar={scalar} quote={quote:#04x} data={data:?}"
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        let sse2 = sx::scan_c14n_attr_sse2(data, quote);
+        assert_eq!(
+            sse2, scalar,
+            "scan_c14n_attr_sse2 divergence: sse2={sse2} scalar={scalar} quote={quote:#04x} data={data:?}"
+        );
+        if let Some(avx2) = sx::scan_c14n_attr_avx2(data, quote) {
+            assert_eq!(
+                avx2, scalar,
+                "scan_c14n_attr_avx2 divergence: avx2={avx2} scalar={scalar} quote={quote:#04x} data={data:?}"
+            );
+        }
+    }
+}
+
 fuzz_target!(|bytes: &[u8]| {
     let mut u = Unstructured::new(bytes);
     let Ok(input) = Input::arbitrary(&mut u) else {
@@ -93,6 +184,8 @@ fuzz_target!(|bytes: &[u8]| {
     check_content(&input.data);
     // Fuzz the quote byte across all 256 values, not just `"` and `'`.
     check_attr(&input.data, input.quote);
+    check_c14n_text(&input.data);
+    check_c14n_attr(&input.data, input.quote);
 
     // NCName continuation scanner: SSE2 must equal scalar, the returned length
     // must be in bounds, and the byte at the stop offset (if any) must genuinely

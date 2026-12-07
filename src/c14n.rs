@@ -178,24 +178,113 @@ fn is_reserved_invalid_ns_decl(pfx: &str, uri: &str) -> bool {
         || (!pfx.is_empty() && uri.is_empty())
 }
 
-/// Record an effective namespace declaration `(pfx, uri)` on the document
-/// element in `root_ns_decls`, deduplicating by prefix, ignoring the implicit
-/// `xml` prefix, and dropping empty default-namespace undeclarations on root.
-#[inline]
-fn record_root_ns_decl(root_ns_decls: &mut Vec<(String, String)>, pfx: &str, uri: &str) {
-    if pfx == "xml" {
-        return;
+/// Effective namespace declarations on the document element, supporting O(1)
+/// direct appends on the validated compact path and lazily indexed O(1)
+/// deduplication on the reconciling mutable path.
+struct RootNsDecls {
+    decls: Vec<(String, String)>,
+    /// Lazily populated prefix -> index map once `decls.len() > 16`.
+    index: Option<FastHashMap<String, usize>>,
+    /// Set when the default namespace (`""`) entry has been cleared to an empty
+    /// tombstone so `into_vec` strips it without shifting indices mid-walk.
+    has_cleared_default: bool,
+}
+
+impl RootNsDecls {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            decls: Vec::new(),
+            index: None,
+            has_cleared_default: false,
+        }
     }
-    if pfx.is_empty() && uri.is_empty() {
-        root_ns_decls.retain(|(p, _)| !p.is_empty());
-        return;
+
+    /// Append a unique declaration from the validated compact path without
+    /// scanning previously recorded prefixes, while still excluding the
+    /// implicit `xml` prefix and empty default-namespace undeclarations.
+    #[inline]
+    fn push_unique(&mut self, pfx: &str, uri: &str) {
+        if pfx == "xml" || (pfx.is_empty() && uri.is_empty()) {
+            return;
+        }
+        self.decls.push((pfx.to_owned(), uri.to_owned()));
     }
-    if let Some((_, existing_uri)) = root_ns_decls.iter_mut().find(|(p, _)| p == pfx) {
-        existing_uri.clear();
-        existing_uri.push_str(uri);
-    } else {
-        root_ns_decls.push((pfx.to_owned(), uri.to_owned()));
+
+    /// Record an effective namespace declaration `(pfx, uri)` on the document
+    /// element during reconciling traversal, deduplicating by prefix in O(1)
+    /// amortized time, ignoring the implicit `xml` prefix, and dropping empty
+    /// default-namespace undeclarations on root.
+    #[inline]
+    fn record(&mut self, pfx: &str, uri: &str) {
+        if pfx == "xml" {
+            return;
+        }
+        if pfx.is_empty() && uri.is_empty() {
+            let existing = if let Some(ref map) = self.index {
+                map.get("").copied()
+            } else {
+                self.decls.iter().position(|(p, _)| p.is_empty())
+            };
+            if let Some(idx) = existing {
+                self.decls[idx].1.clear();
+                self.has_cleared_default = true;
+            }
+            return;
+        }
+        if let Some(ref mut map) = self.index {
+            if let Some(&idx) = map.get(pfx) {
+                self.decls[idx].1.clear();
+                self.decls[idx].1.push_str(uri);
+                if pfx.is_empty() {
+                    self.has_cleared_default = false;
+                }
+                return;
+            }
+            let idx = self.decls.len();
+            self.decls.push((pfx.to_owned(), uri.to_owned()));
+            map.insert(pfx.to_owned(), idx);
+            return;
+        }
+        if let Some((_, existing_uri)) = self.decls.iter_mut().find(|(p, _)| p == pfx) {
+            existing_uri.clear();
+            existing_uri.push_str(uri);
+            if pfx.is_empty() {
+                self.has_cleared_default = false;
+            }
+            return;
+        }
+        self.decls.push((pfx.to_owned(), uri.to_owned()));
+        if self.decls.len() > 16 {
+            let mut map = FastHashMap::default();
+            map.reserve(self.decls.len());
+            for (idx, (p, _)) in self.decls.iter().enumerate() {
+                map.insert(p.clone(), idx);
+            }
+            self.index = Some(map);
+        }
     }
+
+    #[inline]
+    fn into_vec(mut self) -> Vec<(String, String)> {
+        if self.has_cleared_default {
+            self.decls.retain(|(p, u)| !(p.is_empty() && u.is_empty()));
+        }
+        self.decls
+    }
+}
+
+/// Normalized namespace URI stored in [`PrefixTable`].
+///
+/// Valid XML 1.0 URIs (the common case, including all parser-validated
+/// documents) are borrowed zero-copy via [`NsUri::Borrowed`]. Programmatic URIs
+/// containing XML 1.0 forbidden characters are sanitized once (replacing
+/// forbidden characters with U+FFFD) and interned in
+/// [`PrefixTable::sanitized_uris`].
+#[derive(Clone, Copy)]
+enum NsUri<'a> {
+    Borrowed(&'a str),
+    Interned(usize),
 }
 
 /// Zero-copy attribute representation used on the compact C14N fast path.
@@ -265,7 +354,7 @@ enum ResolvedPrefix<'a> {
 /// Reconciled attribute record buffered on the generic/mutable C14N path before
 /// collision disambiguation and canonical sorting.
 struct MutableC14nAttr<'a> {
-    ns_uri: &'a str,
+    ns_uri: Cow<'a, str>,
     prefix: ResolvedPrefix<'a>,
     local_name: Cow<'a, str>,
     value: &'a str,
@@ -285,7 +374,8 @@ impl MutableC14nAttr<'_> {
             (true, true) => self.local_name.as_ref().cmp(other.local_name.as_ref()),
             (false, false) => self
                 .ns_uri
-                .cmp(other.ns_uri)
+                .as_ref()
+                .cmp(other.ns_uri.as_ref())
                 .then_with(|| self.local_name.as_ref().cmp(other.local_name.as_ref())),
         }
     }
@@ -384,7 +474,7 @@ fn push_escaped_attr_vec(out: &mut Vec<u8>, s: &str) {
 
 /// Undo record `(slot, previous_inscope_uri, previous_preformatted_decl)`
 /// pushed onto [`PrefixTable::inscope_undo`] when entering an element scope.
-type InscopeUndo<'a> = (usize, Option<&'a str>, Option<Vec<u8>>);
+type InscopeUndo<'a> = (usize, Option<NsUri<'a>>, Option<Vec<u8>>);
 
 /// Scoped namespace binding and rendered-declaration tracker for Inclusive and
 /// Exclusive C14N 1.0.
@@ -404,10 +494,14 @@ type InscopeUndo<'a> = (usize, Option<&'a str>, Option<Vec<u8>>);
 /// newly required declarations rather than O(total_prefixes).
 struct PrefixTable<'a> {
     prefixes: Vec<Cow<'a, str>>,
-    inscope: Vec<Option<&'a str>>,
+    inscope: Vec<Option<NsUri<'a>>>,
     /// Pre-formatted ` xmlns:pfx="escaped_uri"` bytes for the current inscope URI.
     inscope_decl: Vec<Option<Vec<u8>>>,
-    rendered: Vec<Option<&'a str>>,
+    rendered: Vec<Option<NsUri<'a>>>,
+    /// Deduplicated pool of sanitized namespace URIs (populated only when a
+    /// programmatic URI contains XML 1.0 forbidden characters).
+    sanitized_uris: Vec<String>,
+    sanitized_uri_map: Option<FastHashMap<String, usize>>,
     no_decl_mask: u64,
     /// Sparse list of slots `>= 64` that currently need a declaration emitted.
     pending_high: Vec<usize>,
@@ -422,7 +516,7 @@ struct PrefixTable<'a> {
     /// Lazily populated O(1) prefix lookup map once `prefixes.len() > 32`.
     lookup_overflow: Option<FastHashMap<String, usize>>,
     inscope_undo: Vec<InscopeUndo<'a>>,
-    rendered_undo: Vec<(usize, Option<&'a str>)>,
+    rendered_undo: Vec<(usize, Option<NsUri<'a>>)>,
 }
 
 impl<'a> PrefixTable<'a> {
@@ -442,6 +536,8 @@ impl<'a> PrefixTable<'a> {
             inscope,
             inscope_decl,
             rendered,
+            sanitized_uris: Vec::new(),
+            sanitized_uri_map: None,
             no_decl_mask: u64::MAX,
             pending_high: Vec::new(),
             high_pending_pos: Vec::new(),
@@ -452,6 +548,70 @@ impl<'a> PrefixTable<'a> {
             inscope_undo: Vec::with_capacity(64),
             rendered_undo: Vec::with_capacity(64),
         }
+    }
+
+    #[inline(always)]
+    fn uri_str(&self, u: NsUri<'a>) -> &str {
+        match u {
+            NsUri::Borrowed(s) => s,
+            NsUri::Interned(idx) => self.sanitized_uris[idx].as_str(),
+        }
+    }
+
+    #[inline(always)]
+    fn uri_cow(&self, u: NsUri<'a>) -> Cow<'a, str> {
+        match u {
+            NsUri::Borrowed(s) => Cow::Borrowed(s),
+            NsUri::Interned(idx) => Cow::Owned(self.sanitized_uris[idx].clone()),
+        }
+    }
+
+    #[inline(always)]
+    fn uri_is_empty(&self, u: NsUri<'a>) -> bool {
+        self.uri_str(u).is_empty()
+    }
+
+    #[inline(always)]
+    fn uri_eq(&self, a: Option<NsUri<'a>>, b: Option<NsUri<'a>>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(NsUri::Borrowed(sa)), Some(NsUri::Borrowed(sb))) => sa == sb,
+            (Some(NsUri::Interned(ia)), Some(NsUri::Interned(ib))) => ia == ib,
+            (Some(ua), Some(ub)) => self.uri_str(ua) == self.uri_str(ub),
+            _ => false,
+        }
+    }
+
+    /// Normalize a namespace URI by replacing XML 1.0 forbidden characters with
+    /// U+FFFD before binding, collision detection, and canonical sorting.
+    #[inline]
+    fn normalize_uri(&mut self, uri: &'a str) -> NsUri<'a> {
+        if uri.bytes().all(|b| (0x20..0x80).contains(&b))
+            || uri.chars().all(crate::writer::is_xml_char)
+        {
+            return NsUri::Borrowed(uri);
+        }
+        let sanitized: String = uri.chars().map(crate::writer::sanitized_xml_char).collect();
+        if let Some(ref map) = self.sanitized_uri_map {
+            if let Some(&idx) = map.get(&sanitized) {
+                return NsUri::Interned(idx);
+            }
+        } else if let Some(idx) = self.sanitized_uris.iter().position(|s| s == &sanitized) {
+            return NsUri::Interned(idx);
+        }
+        let idx = self.sanitized_uris.len();
+        self.sanitized_uris.push(sanitized);
+        if let Some(ref mut map) = self.sanitized_uri_map {
+            map.insert(self.sanitized_uris[idx].clone(), idx);
+        } else if self.sanitized_uris.len() > 16 {
+            let mut map = FastHashMap::default();
+            map.reserve(self.sanitized_uris.len());
+            for (i, s) in self.sanitized_uris.iter().enumerate() {
+                map.insert(s.clone(), i);
+            }
+            self.sanitized_uri_map = Some(map);
+        }
+        NsUri::Interned(idx)
     }
 
     /// Look up the interned slot index for `prefix` (`""` -> `Some(0)`).
@@ -562,10 +722,10 @@ impl<'a> PrefixTable<'a> {
             true
         } else {
             match self.inscope[slot] {
-                Some(uri) => self.rendered[slot] == Some(uri),
+                Some(uri) => self.uri_eq(self.rendered[slot], Some(uri)),
                 None => {
                     if slot == 0 {
-                        !self.rendered[0].is_some_and(|u| !u.is_empty())
+                        !self.rendered[0].is_some_and(|u| !self.uri_is_empty(u))
                     } else {
                         true
                     }
@@ -598,12 +758,17 @@ impl<'a> PrefixTable<'a> {
     }
 
     #[inline]
-    fn push_inscope_slot(&mut self, slot: usize, uri: &'a str) {
+    fn push_inscope_slot(&mut self, slot: usize, uri: NsUri<'a>) {
         if self.prefixes[slot].as_ref() == "xml" {
             return;
         }
-        let new_val = if uri.is_empty() { None } else { Some(uri) };
-        let new_decl = new_val.map(|u| format_ns_decl_bytes(self.prefixes[slot].as_ref(), u));
+        let new_val = if self.uri_is_empty(uri) {
+            None
+        } else {
+            Some(uri)
+        };
+        let new_decl =
+            new_val.map(|u| format_ns_decl_bytes(self.prefixes[slot].as_ref(), self.uri_str(u)));
         let prev = self.inscope[slot];
         let prev_decl = std::mem::replace(&mut self.inscope_decl[slot], new_decl);
         self.inscope_undo.push((slot, prev, prev_decl));
@@ -618,22 +783,32 @@ impl<'a> PrefixTable<'a> {
             return;
         }
         let slot = self.intern(prefix);
+        self.push_inscope_slot(slot, NsUri::Borrowed(uri));
+    }
+
+    #[inline]
+    fn push_inscope_uri(&mut self, prefix: &'a str, uri: NsUri<'a>) -> Option<usize> {
+        if prefix == "xml" {
+            return None;
+        }
+        let slot = self.intern(prefix);
         self.push_inscope_slot(slot, uri);
+        Some(slot)
     }
 
     /// Find an existing non-empty valid NCName prefix currently bound to `uri`
     /// in scope, preferring one that is already rendered.
-    fn prefix_for_uri(&self, uri: &str) -> Option<usize> {
+    fn prefix_for_uri(&self, uri: NsUri<'a>) -> Option<usize> {
         let mut fallback = None;
         for &slot in &self.active_slots {
-            if self.inscope[slot] != Some(uri) {
+            if !self.uri_eq(self.inscope[slot], Some(uri)) {
                 continue;
             }
             let pfx = self.prefixes[slot].as_ref();
             if pfx == "xml" || pfx == "xmlns" {
                 continue;
             }
-            if self.rendered[slot] == Some(uri) {
+            if self.uri_eq(self.rendered[slot], Some(uri)) {
                 return Some(slot);
             }
             if fallback.is_none() {
@@ -645,9 +820,15 @@ impl<'a> PrefixTable<'a> {
 
     /// Allocate a fresh `nsN` prefix slot that is neither currently bound in
     /// scope nor already declared/pinned on the current element.
-    fn alloc_ns_prefix(&mut self, inscope_mark: usize, pinned_slots: &[usize]) -> usize {
-        let mut n = 0usize;
+    fn alloc_ns_prefix(
+        &mut self,
+        inscope_mark: usize,
+        pinned_slots: &[usize],
+        next_alloc_ns: &mut usize,
+    ) -> usize {
         loop {
+            let n = *next_alloc_ns;
+            *next_alloc_ns += 1;
             let cand = format!("ns{}", n);
             let taken = self.lookup(&cand).is_some_and(|slot| {
                 self.inscope[slot].is_some()
@@ -659,7 +840,6 @@ impl<'a> PrefixTable<'a> {
             if !taken {
                 return self.intern_owned(cand);
             }
-            n += 1;
         }
     }
 
@@ -669,17 +849,18 @@ impl<'a> PrefixTable<'a> {
         &mut self,
         inscope_mark: usize,
         pinned_slots: &[usize],
-        uri: &'a str,
+        next_alloc_ns: &mut usize,
+        uri: NsUri<'a>,
         is_root: bool,
-        root_ns_decls: &mut Vec<(String, String)>,
+        root_ns_decls: &mut RootNsDecls,
     ) -> usize {
         if let Some(slot) = self.prefix_for_uri(uri) {
             return slot;
         }
-        let slot = self.alloc_ns_prefix(inscope_mark, pinned_slots);
+        let slot = self.alloc_ns_prefix(inscope_mark, pinned_slots, next_alloc_ns);
         self.push_inscope_slot(slot, uri);
         if is_root {
-            record_root_ns_decl(root_ns_decls, self.prefixes[slot].as_ref(), uri);
+            root_ns_decls.record(self.prefixes[slot].as_ref(), self.uri_str(uri));
         }
         slot
     }
@@ -688,17 +869,19 @@ impl<'a> PrefixTable<'a> {
     /// XML NCName) resolves to `uri` on the current element. Returns the slot
     /// to use (`0` for default namespace, or a non-zero slot if prefixed /
     /// reassigned on conflict).
+    #[allow(clippy::too_many_arguments)]
     fn ensure_binding(
         &mut self,
         inscope_mark: usize,
         pinned_slots: &[usize],
+        next_alloc_ns: &mut usize,
         desired_prefix: &'a str,
-        uri: &'a str,
+        uri: NsUri<'a>,
         is_root: bool,
-        root_ns_decls: &mut Vec<(String, String)>,
+        root_ns_decls: &mut RootNsDecls,
     ) -> usize {
         if let Some(slot) = self.lookup(desired_prefix) {
-            if self.inscope[slot] == Some(uri) {
+            if self.uri_eq(self.inscope[slot], Some(uri)) {
                 return slot;
             }
             let conflict = self.inscope_undo[inscope_mark..]
@@ -709,6 +892,7 @@ impl<'a> PrefixTable<'a> {
                 return self.prefix_for_or_alloc(
                     inscope_mark,
                     pinned_slots,
+                    next_alloc_ns,
                     uri,
                     is_root,
                     root_ns_decls,
@@ -716,14 +900,14 @@ impl<'a> PrefixTable<'a> {
             }
             self.push_inscope_slot(slot, uri);
             if is_root {
-                record_root_ns_decl(root_ns_decls, desired_prefix, uri);
+                root_ns_decls.record(desired_prefix, self.uri_str(uri));
             }
             return slot;
         }
         let slot = self.intern(desired_prefix);
         self.push_inscope_slot(slot, uri);
         if is_root {
-            record_root_ns_decl(root_ns_decls, desired_prefix, uri);
+            root_ns_decls.record(desired_prefix, self.uri_str(uri));
         }
         slot
     }
@@ -741,7 +925,7 @@ impl<'a> PrefixTable<'a> {
     }
 
     #[inline(always)]
-    fn push_rendered(&mut self, slot: usize, uri: &'a str) {
+    fn push_rendered(&mut self, slot: usize, uri: NsUri<'a>) {
         let prev = self.rendered[slot];
         self.rendered_undo.push((slot, prev));
         self.rendered[slot] = Some(uri);
@@ -759,7 +943,7 @@ impl<'a> PrefixTable<'a> {
     }
 
     #[inline(always)]
-    fn needed_decl(&self, slot: usize) -> Option<&'a str> {
+    fn needed_decl(&self, slot: usize) -> Option<NsUri<'a>> {
         if slot < 64 && (self.no_decl_mask & (1u64 << slot)) != 0 {
             return None;
         }
@@ -767,17 +951,17 @@ impl<'a> PrefixTable<'a> {
             return None;
         }
         match self.inscope[slot] {
-            Some(uri) => (self.rendered[slot] != Some(uri)).then_some(uri),
+            Some(uri) => (!self.uri_eq(self.rendered[slot], Some(uri))).then_some(uri),
             None if slot == 0 => self.rendered[0]
-                .is_some_and(|u| !u.is_empty())
-                .then_some(""),
+                .is_some_and(|u| !self.uri_is_empty(u))
+                .then_some(NsUri::Borrowed("")),
             None => None,
         }
     }
 
     #[inline(always)]
-    fn decl_bytes(&self, slot: usize, uri: &str) -> &[u8] {
-        if uri.is_empty() {
+    fn decl_bytes(&self, slot: usize, uri: NsUri<'a>) -> &[u8] {
+        if self.uri_is_empty(uri) {
             b" xmlns=\"\""
         } else {
             self.inscope_decl[slot]
@@ -1343,7 +1527,7 @@ impl<'doc> Document<'doc> {
             expected_root_id: opts.expected_root_id,
             seen_ids,
             root_elem: self.document_element(),
-            root_ns_decls: Vec::new(),
+            root_ns_decls: RootNsDecls::new(),
             root_id_matched: false,
             root_has_xml_attrs: false,
             duplicate_id,
@@ -1364,7 +1548,7 @@ impl<'doc> Document<'doc> {
         walker.out.flush()?;
 
         Ok(C14nStreamResult {
-            root_ns_decls: walker.root_ns_decls,
+            root_ns_decls: walker.root_ns_decls.into_vec(),
             root_id_matched: walker.root_id_matched,
             root_has_xml_attrs: walker.root_has_xml_attrs,
             duplicate_id: walker.duplicate_id,
@@ -1408,12 +1592,12 @@ struct C14nWalker<'a, 'doc, 'p, F> {
     expected_root_id: Option<&'p str>,
     seen_ids: HashSet<&'p str>,
     root_elem: Option<NodeId>,
-    root_ns_decls: Vec<(String, String)>,
+    root_ns_decls: RootNsDecls,
     root_id_matched: bool,
     root_has_xml_attrs: bool,
     duplicate_id: Option<String>,
     ns: PrefixTable<'a>,
-    ns_decls_buf: Vec<(usize, &'a str)>,
+    ns_decls_buf: Vec<(usize, NsUri<'a>)>,
     attrs_buf: Vec<C14nAttr<'a>>,
     mutable_attrs_buf: Vec<MutableC14nAttr<'a>>,
     pinned_slots_buf: Vec<usize>,
@@ -1700,7 +1884,7 @@ where
                     return Err(F::relative_ns_error(uri.to_owned()));
                 }
                 if is_root {
-                    record_root_ns_decl(&mut self.root_ns_decls, pfx, uri);
+                    self.root_ns_decls.push_unique(pfx, uri);
                 }
                 self.ns.push_inscope(pfx, uri);
             }
@@ -1719,7 +1903,10 @@ where
                 }
             } else {
                 let elem_ns = t.namespaces[n.ns_id as usize].as_ref();
-                if self.ns.inscope[0] != Some(elem_ns) {
+                if !self
+                    .ns
+                    .uri_eq(self.ns.inscope[0], Some(NsUri::Borrowed(elem_ns)))
+                {
                     if is_relative_namespace_uri(elem_ns) {
                         self.ns.pop_inscope(inscope_mark);
                         return Err(F::relative_ns_error(elem_ns.to_owned()));
@@ -2066,11 +2253,11 @@ where
             'outer: for i in 0..len {
                 let pi = self.resolved_prefix_str(self.mutable_attrs_buf[i].prefix);
                 let li = self.mutable_attrs_buf[i].local_name.as_ref();
-                let ni = self.mutable_attrs_buf[i].ns_uri;
+                let ni = self.mutable_attrs_buf[i].ns_uri.as_ref();
                 for j in (i + 1)..len {
                     let pj = self.resolved_prefix_str(self.mutable_attrs_buf[j].prefix);
                     let lj = self.mutable_attrs_buf[j].local_name.as_ref();
-                    let nj = self.mutable_attrs_buf[j].ns_uri;
+                    let nj = self.mutable_attrs_buf[j].ns_uri.as_ref();
                     if li == lj && (pi == pj || (!ni.is_empty() && ni == nj)) {
                         dup = true;
                         break 'outer;
@@ -2085,7 +2272,7 @@ where
             for i in 0..len {
                 let p = self.resolved_prefix_str(self.mutable_attrs_buf[i].prefix);
                 let l = self.mutable_attrs_buf[i].local_name.as_ref();
-                let n = self.mutable_attrs_buf[i].ns_uri;
+                let n = self.mutable_attrs_buf[i].ns_uri.as_ref();
                 if !seen_qname.insert((p, l)) || (!n.is_empty() && !seen_expanded.insert((n, l))) {
                     dup = true;
                     break;
@@ -2114,7 +2301,7 @@ where
                     .resolved_prefix_str(self.mutable_attrs_buf[i].prefix)
                     .to_owned();
                 let l = self.mutable_attrs_buf[i].local_name.as_ref().to_owned();
-                let n = self.mutable_attrs_buf[i].ns_uri;
+                let n = self.mutable_attrs_buf[i].ns_uri.as_ref();
                 let qkey = (p, l.clone());
                 let ekey = if n.is_empty() {
                     None
@@ -2134,6 +2321,12 @@ where
             }
         }
 
+        // Track the next candidate suffix per QName group `(prefix, base)` and
+        // per expanded-name group `(ns_uri, base)` so colliding runs assign
+        // suffixes in O(1) amortized time instead of restarting from 1.
+        let mut next_qname_suffix: FastHashMap<(String, String), usize> = FastHashMap::default();
+        let mut next_expanded_suffix: FastHashMap<(String, String), usize> = FastHashMap::default();
+
         for (i, &rename) in needs_rename.iter().enumerate() {
             if !rename {
                 continue;
@@ -2142,8 +2335,18 @@ where
                 .resolved_prefix_str(self.mutable_attrs_buf[i].prefix)
                 .to_owned();
             let base = self.mutable_attrs_buf[i].local_name.as_ref().to_owned();
-            let n = self.mutable_attrs_buf[i].ns_uri;
-            let mut suffix = 1usize;
+            let n = self.mutable_attrs_buf[i].ns_uri.as_ref();
+            let q_group = (p.clone(), base.clone());
+            let mut suffix = next_qname_suffix.get(&q_group).copied().unwrap_or(1);
+            let e_group = if n.is_empty() {
+                None
+            } else {
+                let eg = (n.to_owned(), base.clone());
+                if let Some(&es) = next_expanded_suffix.get(&eg) {
+                    suffix = suffix.max(es);
+                }
+                Some(eg)
+            };
             loop {
                 let cand = format!("{base}_{suffix}");
                 let qkey = (p.clone(), cand.clone());
@@ -2158,6 +2361,11 @@ where
                     used_qnames.insert(qkey);
                     if let Some(ek) = ekey {
                         used_expanded.insert(ek);
+                    }
+                    let next = suffix + 1;
+                    next_qname_suffix.insert(q_group, next);
+                    if let Some(eg) = e_group {
+                        next_expanded_suffix.insert(eg, next);
                     }
                     self.mutable_attrs_buf[i].local_name = Cow::Owned(cand);
                     break;
@@ -2176,6 +2384,12 @@ where
         let inscope_mark = self.ns.inscope_undo.len();
         let mut rel_uri_err: Option<String> = None;
         if self.doc.has_own_ns_decls(id) {
+            // Lazily populated only if an invalid declaration prefix is seen on
+            // this element; tracks all slots declared on this element and a
+            // monotonically advancing `__N` suffix counter so sanitizing large
+            // declaration lists stays O(n) instead of O(n^3).
+            let mut declared_slots: Option<HashSet<usize>> = None;
+            let mut next_sanitized_suffix = 1usize;
             self.doc.for_each_ns_decl(id, |pfx, uri| {
                 if rel_uri_err.is_some() || is_reserved_invalid_ns_decl(pfx, uri) {
                     return;
@@ -2184,31 +2398,48 @@ where
                     rel_uri_err = Some(uri.to_owned());
                     return;
                 }
+                let norm_uri = self.ns.normalize_uri(uri);
                 if pfx.is_empty() || crate::writer::is_valid_xml_ncname(pfx) {
                     if is_root {
-                        record_root_ns_decl(&mut self.root_ns_decls, pfx, uri);
+                        self.root_ns_decls.record(pfx, self.ns.uri_str(norm_uri));
                     }
-                    self.ns.push_inscope(pfx, uri);
+                    if let Some(slot) = self.ns.push_inscope_uri(pfx, norm_uri) {
+                        if let Some(ref mut set) = declared_slots {
+                            set.insert(slot);
+                        }
+                    }
                 } else {
                     // Programmatic invalid declaration prefix: sanitize to a
                     // valid XML NCName (`_`, disambiguating collisions on this
                     // element with `__1`, `__2`, ...) before interning.
-                    let base = crate::writer::safe_xml_ncname(pfx);
-                    let mut cand = base.into_owned();
-                    let mut suffix = 1usize;
-                    while self.ns.lookup(&cand).is_some_and(|slot| {
+                    let set = declared_slots.get_or_insert_with(|| {
                         self.ns.inscope_undo[inscope_mark..]
                             .iter()
-                            .any(|&(s, _, _)| s == slot)
-                    }) {
-                        cand = format!("__{suffix}");
-                        suffix += 1;
-                    }
+                            .map(|&(s, _, _)| s)
+                            .collect()
+                    });
+                    let base = crate::writer::safe_xml_ncname(pfx);
+                    let cand = if !self
+                        .ns
+                        .lookup(base.as_ref())
+                        .is_some_and(|s| set.contains(&s))
+                    {
+                        base.into_owned()
+                    } else {
+                        loop {
+                            let candidate = format!("__{next_sanitized_suffix}");
+                            next_sanitized_suffix += 1;
+                            if !self.ns.lookup(&candidate).is_some_and(|s| set.contains(&s)) {
+                                break candidate;
+                            }
+                        }
+                    };
                     if is_root {
-                        record_root_ns_decl(&mut self.root_ns_decls, &cand, uri);
+                        self.root_ns_decls.record(&cand, self.ns.uri_str(norm_uri));
                     }
                     let slot = self.ns.intern_owned(cand);
-                    self.ns.push_inscope_slot(slot, uri);
+                    self.ns.push_inscope_slot(slot, norm_uri);
+                    set.insert(slot);
                 }
             });
         }
@@ -2230,6 +2461,7 @@ where
         self.ns_decls_buf.clear();
         self.mutable_attrs_buf.clear();
         self.pinned_slots_buf.clear();
+        let mut next_alloc_ns = 0usize;
 
         // Reconcile the element's QName with the in-scope namespace bindings
         // (matching `plan_element_namespaces` and name sanitization in `src/dom.rs`).
@@ -2238,7 +2470,7 @@ where
                 if self.ns.inscope[0].is_some() {
                     self.ns.push_inscope("", "");
                     if is_root {
-                        record_root_ns_decl(&mut self.root_ns_decls, "", "");
+                        self.root_ns_decls.record("", "");
                     }
                 }
                 ResolvedPrefix::None
@@ -2247,7 +2479,7 @@ where
                 if self.ns.inscope[0].is_some() {
                     self.ns.push_inscope("", "");
                     if is_root {
-                        record_root_ns_decl(&mut self.root_ns_decls, "", "");
+                        self.root_ns_decls.record("", "");
                     }
                 }
                 ResolvedPrefix::None
@@ -2259,7 +2491,7 @@ where
                     if self.ns.inscope[0].is_some() {
                         self.ns.push_inscope("", "");
                         if is_root {
-                            record_root_ns_decl(&mut self.root_ns_decls, "", "");
+                            self.root_ns_decls.record("", "");
                         }
                     }
                     ResolvedPrefix::None
@@ -2270,7 +2502,7 @@ where
                 if self.ns.inscope[0].is_some() {
                     self.ns.push_inscope("", "");
                     if is_root {
-                        record_root_ns_decl(&mut self.root_ns_decls, "", "");
+                        self.root_ns_decls.record("", "");
                     }
                 }
                 ResolvedPrefix::None
@@ -2280,10 +2512,12 @@ where
                     self.ns.pop_inscope(inscope_mark);
                     return Err(F::relative_ns_error(u.to_owned()));
                 }
+                let norm_u = self.ns.normalize_uri(u);
                 let slot = self.ns.prefix_for_or_alloc(
                     inscope_mark,
                     &self.pinned_slots_buf,
-                    u,
+                    &mut next_alloc_ns,
+                    norm_u,
                     is_root,
                     &mut self.root_ns_decls,
                 );
@@ -2295,12 +2529,14 @@ where
                     self.ns.pop_inscope(inscope_mark);
                     return Err(F::relative_ns_error(u.to_owned()));
                 }
+                let norm_u = self.ns.normalize_uri(u);
                 let slot = if crate::writer::is_valid_xml_ncname(p) {
                     self.ns.ensure_binding(
                         inscope_mark,
                         &self.pinned_slots_buf,
+                        &mut next_alloc_ns,
                         p,
-                        u,
+                        norm_u,
                         is_root,
                         &mut self.root_ns_decls,
                     )
@@ -2308,7 +2544,8 @@ where
                     self.ns.prefix_for_or_alloc(
                         inscope_mark,
                         &self.pinned_slots_buf,
-                        u,
+                        &mut next_alloc_ns,
+                        norm_u,
                         is_root,
                         &mut self.root_ns_decls,
                     )
@@ -2321,11 +2558,13 @@ where
                     self.ns.pop_inscope(inscope_mark);
                     return Err(F::relative_ns_error(u.to_owned()));
                 }
+                let norm_u = self.ns.normalize_uri(u);
                 let slot = self.ns.ensure_binding(
                     inscope_mark,
                     &self.pinned_slots_buf,
+                    &mut next_alloc_ns,
                     "",
-                    u,
+                    norm_u,
                     is_root,
                     &mut self.root_ns_decls,
                 );
@@ -2349,25 +2588,33 @@ where
                     let attr_pfx = raw_prefix.filter(|p| !p.is_empty());
                     let (effective_prefix, eff_ns_uri, eff_local, repaired_name): (
                         ResolvedPrefix<'a>,
-                        &'a str,
+                        Cow<'a, str>,
                         Cow<'a, str>,
                         bool,
                     ) = match (attr_pfx, attr_ns) {
-                        (None, None) if attr_local == "xmlns" => {
-                            (ResolvedPrefix::None, "", Cow::Borrowed("xmlns_"), true)
-                        }
+                        (None, None) if attr_local == "xmlns" => (
+                            ResolvedPrefix::None,
+                            Cow::Borrowed(""),
+                            Cow::Borrowed("xmlns_"),
+                            true,
+                        ),
                         (None, None) => {
                             let safe = crate::writer::safe_xml_ncname(attr_local);
                             let repaired = safe.as_ref() != attr_local;
-                            (ResolvedPrefix::None, "", safe, repaired)
+                            (ResolvedPrefix::None, Cow::Borrowed(""), safe, repaired)
                         }
                         (Some("xml"), None) | (Some("xmlns"), None) => {
                             if attr_local == "xmlns" {
-                                (ResolvedPrefix::None, "", Cow::Borrowed("xmlns_"), true)
+                                (
+                                    ResolvedPrefix::None,
+                                    Cow::Borrowed(""),
+                                    Cow::Borrowed("xmlns_"),
+                                    true,
+                                )
                             } else {
                                 (
                                     ResolvedPrefix::None,
-                                    "",
+                                    Cow::Borrowed(""),
                                     crate::writer::safe_xml_ncname(attr_local),
                                     true,
                                 )
@@ -2377,13 +2624,23 @@ where
                             if crate::writer::is_valid_xml_ncname(p) {
                                 let safe = crate::writer::safe_xml_ncname(attr_local);
                                 let repaired = safe.as_ref() != attr_local;
-                                (ResolvedPrefix::Borrowed(p), "", safe, repaired)
+                                (
+                                    ResolvedPrefix::Borrowed(p),
+                                    Cow::Borrowed(""),
+                                    safe,
+                                    repaired,
+                                )
                             } else if attr_local == "xmlns" {
-                                (ResolvedPrefix::None, "", Cow::Borrowed("xmlns_"), true)
+                                (
+                                    ResolvedPrefix::None,
+                                    Cow::Borrowed(""),
+                                    Cow::Borrowed("xmlns_"),
+                                    true,
+                                )
                             } else {
                                 (
                                     ResolvedPrefix::None,
-                                    "",
+                                    Cow::Borrowed(""),
                                     crate::writer::safe_xml_ncname(attr_local),
                                     true,
                                 )
@@ -2395,15 +2652,20 @@ where
                             }
                             let safe = crate::writer::safe_xml_ncname(attr_local);
                             let repaired = safe.as_ref() != attr_local;
-                            (ResolvedPrefix::Xml, u, safe, repaired)
+                            (ResolvedPrefix::Xml, Cow::Borrowed(u), safe, repaired)
                         }
                         (_, Some(u)) if u == XMLNS_NS => {
                             if attr_local == "xmlns" {
-                                (ResolvedPrefix::None, "", Cow::Borrowed("xmlns_"), true)
+                                (
+                                    ResolvedPrefix::None,
+                                    Cow::Borrowed(""),
+                                    Cow::Borrowed("xmlns_"),
+                                    true,
+                                )
                             } else {
                                 (
                                     ResolvedPrefix::None,
-                                    "",
+                                    Cow::Borrowed(""),
                                     crate::writer::safe_xml_ncname(attr_local),
                                     true,
                                 )
@@ -2414,10 +2676,12 @@ where
                                 rel_uri_err = Some(u.to_owned());
                                 return;
                             }
+                            let norm_u = self.ns.normalize_uri(u);
                             let slot = self.ns.prefix_for_or_alloc(
                                 inscope_mark,
                                 &self.pinned_slots_buf,
-                                u,
+                                &mut next_alloc_ns,
+                                norm_u,
                                 is_root,
                                 &mut self.root_ns_decls,
                             );
@@ -2426,19 +2690,26 @@ where
                             }
                             let safe = crate::writer::safe_xml_ncname(attr_local);
                             let repaired = safe.as_ref() != attr_local;
-                            (ResolvedPrefix::Slot(slot), u, safe, repaired)
+                            (
+                                ResolvedPrefix::Slot(slot),
+                                self.ns.uri_cow(norm_u),
+                                safe,
+                                repaired,
+                            )
                         }
                         (Some(p), Some(u)) => {
                             if is_relative_namespace_uri(u) {
                                 rel_uri_err = Some(u.to_owned());
                                 return;
                             }
+                            let norm_u = self.ns.normalize_uri(u);
                             let slot = if crate::writer::is_valid_xml_ncname(p) {
                                 self.ns.ensure_binding(
                                     inscope_mark,
                                     &self.pinned_slots_buf,
+                                    &mut next_alloc_ns,
                                     p,
-                                    u,
+                                    norm_u,
                                     is_root,
                                     &mut self.root_ns_decls,
                                 )
@@ -2446,7 +2717,8 @@ where
                                 self.ns.prefix_for_or_alloc(
                                     inscope_mark,
                                     &self.pinned_slots_buf,
-                                    u,
+                                    &mut next_alloc_ns,
+                                    norm_u,
                                     is_root,
                                     &mut self.root_ns_decls,
                                 )
@@ -2456,17 +2728,24 @@ where
                             }
                             let safe = crate::writer::safe_xml_ncname(attr_local);
                             let repaired = safe.as_ref() != attr_local;
-                            (ResolvedPrefix::Slot(slot), u, safe, repaired)
+                            (
+                                ResolvedPrefix::Slot(slot),
+                                self.ns.uri_cow(norm_u),
+                                safe,
+                                repaired,
+                            )
                         }
                         (None, Some(u)) => {
                             if is_relative_namespace_uri(u) {
                                 rel_uri_err = Some(u.to_owned());
                                 return;
                             }
+                            let norm_u = self.ns.normalize_uri(u);
                             let slot = self.ns.prefix_for_or_alloc(
                                 inscope_mark,
                                 &self.pinned_slots_buf,
-                                u,
+                                &mut next_alloc_ns,
+                                norm_u,
                                 is_root,
                                 &mut self.root_ns_decls,
                             );
@@ -2475,7 +2754,12 @@ where
                             }
                             let safe = crate::writer::safe_xml_ncname(attr_local);
                             let repaired = safe.as_ref() != attr_local;
-                            (ResolvedPrefix::Slot(slot), u, safe, repaired)
+                            (
+                                ResolvedPrefix::Slot(slot),
+                                self.ns.uri_cow(norm_u),
+                                safe,
+                                repaired,
+                            )
                         }
                     };
 
@@ -2499,7 +2783,7 @@ where
         // attributes (e.g. `ID` -> `ID_1`) are not misclassified as IDs.
         if check_ids {
             for i in 0..self.mutable_attrs_buf.len() {
-                let ns_uri = self.mutable_attrs_buf[i].ns_uri;
+                let ns_uri = self.mutable_attrs_buf[i].ns_uri.as_ref();
                 let value = self.mutable_attrs_buf[i].value;
                 let is_id = {
                     let eff_local_str = self.mutable_attrs_buf[i].local_name.as_ref();
@@ -4102,5 +4386,232 @@ mod tests {
         assert_eq!(res.root_ns_decls, vec![("p".into(), "urn:two".into())]);
         assert!(res.root_id_matched);
         assert_eq!(res.duplicate_id, None);
+    }
+
+    #[test]
+    fn normalized_namespace_uris_disambiguate_and_sort_consistently() {
+        // Attributes whose raw namespace URIs differ only in XML-forbidden
+        // characters (`urn:x\0` vs `urn:x\u{FFFE}`) or match an already-valid
+        // U+FFFD URI (`urn:x\u{FFFD}`) sanitize to the same emitted URI
+        // `urn:x\u{FFFD}`. Normalization must happen before binding,
+        // disambiguation, and sorting so:
+        // 1) duplicate expanded attribute names are disambiguated,
+        // 2) sorting uses the emitted URI (`urn:xa` < `urn:x\u{FFFD}`, even
+        //    though raw `urn:x\0` < `urn:xa`),
+        // 3) redundant child declarations for the same normalized URI are not
+        //    re-emitted, and
+        // 4) output parses cleanly and is a one-pass C14N fixpoint.
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let r = doc.create_element(QName::local("r"));
+        doc.append_child(root_id, r);
+        if let Some(el) = doc.element_mut(r) {
+            el.namespace_declarations
+                .push(("p".into(), "urn:x\0".into()));
+            el.namespace_declarations
+                .push(("q".into(), "urn:x\u{FFFE}".into()));
+            el.namespace_declarations
+                .push(("u".into(), "urn:x\u{FFFD}".into()));
+            el.namespace_declarations
+                .push(("s".into(), "urn:xa".into()));
+            el.attributes.push(Attribute {
+                name: QName::full("p", "urn:x\0", "a"),
+                value: "1".into(),
+            });
+            el.attributes.push(Attribute {
+                name: QName::full("q", "urn:x\u{FFFE}", "a"),
+                value: "2".into(),
+            });
+            el.attributes.push(Attribute {
+                name: QName::full("u", "urn:x\u{FFFD}", "a"),
+                value: "3".into(),
+            });
+            el.attributes.push(Attribute {
+                name: QName::full("s", "urn:xa", "a"),
+                value: "4".into(),
+            });
+        }
+        // Child redeclaring `p` with `urn:x\u{FFFE}` matches parent's normalized
+        // `urn:x\u{FFFD}` and must not emit a redundant `xmlns:p`.
+        let c = doc.create_element(QName::full("p", "urn:x\u{FFFE}", "c"));
+        doc.declare_namespace(c, Some("p"), "urn:x\u{FFFE}");
+        doc.append_child(r, c);
+
+        let (out, res) = c14n_string(&doc, &default_opts());
+        assert_eq!(
+            out,
+            concat!(
+                "<r xmlns:p=\"urn:x\u{FFFD}\" xmlns:q=\"urn:x\u{FFFD}\" ",
+                "xmlns:s=\"urn:xa\" xmlns:u=\"urn:x\u{FFFD}\" ",
+                "s:a=\"4\" p:a=\"1\" q:a_1=\"2\" u:a_2=\"3\">",
+                "<p:c></p:c></r>"
+            )
+        );
+        assert_eq!(
+            res.root_ns_decls,
+            vec![
+                ("p".into(), "urn:x\u{FFFD}".into()),
+                ("q".into(), "urn:x\u{FFFD}".into()),
+                ("u".into(), "urn:x\u{FFFD}".into()),
+                ("s".into(), "urn:xa".into()),
+            ]
+        );
+        let reparsed = crate::parse(&out).unwrap();
+        let (second, _) = c14n_string(&reparsed, &default_opts());
+        assert_eq!(out, second, "canonical output must be a one-pass fixpoint");
+    }
+
+    #[test]
+    fn many_root_ns_decls_compact_and_mutable_stay_linear() {
+        use std::fmt::Write;
+
+        // 1) Compact path: 10,000 distinct root declarations + redundant `xml`
+        //    (reusing 64 namespace URIs so the tree stays within CompactTree's
+        //    12-bit namespace-table cap and actually exercises `visit_compact_root`).
+        let n_compact = 10_000usize;
+        let mut xml = String::with_capacity(n_compact * 36);
+        xml.push_str(r#"<r xmlns:xml="http://www.w3.org/XML/1998/namespace""#);
+        for i in 0..n_compact {
+            let _ = write!(xml, r#" xmlns:p{i:05}="urn:n{}""#, i % 64);
+        }
+        xml.push_str("/>");
+
+        let compact = crate::parse(&xml).unwrap();
+        assert!(matches!(compact.storage, DocStorage::Compact(_)));
+        let (cout, cres) = c14n_string(&compact, &default_opts());
+        assert_eq!(cres.root_ns_decls.len(), n_compact);
+        assert!(cres.root_ns_decls.iter().all(|(p, _)| p != "xml"));
+        assert!(cout.starts_with(r#"<r xmlns:p00000="urn:n0""#));
+        assert!(cout.ends_with(&format!(
+            r#" xmlns:p{:05}="urn:n{}"></r>"#,
+            n_compact - 1,
+            (n_compact - 1) % 64
+        )));
+
+        // 2) Mutable reconciling path: 4,000 root declarations including
+        //    duplicate prefix overrides and a stale default namespace cleared
+        //    by the unprefixed no-namespace root element.
+        let n_mut = 4_000usize;
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let r = doc.create_element(QName::local("r"));
+        doc.append_child(root_id, r);
+        if let Some(el) = doc.element_mut(r) {
+            el.namespace_declarations
+                .push(("".into(), "urn:stale".into()));
+            for i in 0..n_mut {
+                el.namespace_declarations
+                    .push((format!("p{i:05}").into(), format!("urn:old{i}").into()));
+            }
+            // Override an early prefix and a late prefix to verify O(1) indexed
+            // deduplication updates in place without duplicating entries.
+            el.namespace_declarations
+                .push(("p00000".into(), "urn:final0".into()));
+            el.namespace_declarations
+                .push((format!("p{:05}", n_mut - 1).into(), "urn:final_last".into()));
+        }
+        let (mout, mres) = c14n_string(&doc, &default_opts());
+        assert_eq!(mres.root_ns_decls.len(), n_mut);
+        assert!(mres.root_ns_decls.iter().all(|(p, _)| !p.is_empty()));
+        assert_eq!(
+            mres.root_ns_decls[0],
+            ("p00000".into(), "urn:final0".into())
+        );
+        assert_eq!(
+            mres.root_ns_decls[n_mut - 1],
+            (format!("p{:05}", n_mut - 1), "urn:final_last".into())
+        );
+        assert!(mout.contains(r#"xmlns:p00000="urn:final0""#));
+        assert!(!mout.contains("urn:stale"));
+    }
+
+    #[test]
+    fn many_colliding_sanitized_attributes_disambiguate_linearly() {
+        // 4,000 programmatic attributes whose invalid local names all sanitize
+        // to `_` (2,000 unnamespaced + 2,000 across distinct prefixes bound to
+        // the same namespace URI) plus a pre-existing valid `_1` attribute.
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let r = doc.create_element(QName::local("r"));
+        doc.append_child(root_id, r);
+        if let Some(el) = doc.element_mut(r) {
+            el.attributes.push(Attribute {
+                name: QName::local("__1"),
+                value: "keep-valid".into(),
+            });
+            el.attributes.push(Attribute {
+                name: QName::local("_1"),
+                value: "keep-existing".into(),
+            });
+            for i in 0..2_000usize {
+                el.attributes.push(Attribute {
+                    name: QName::local(format!("bad {i}")),
+                    value: format!("u{i}").into(),
+                });
+            }
+            el.namespace_declarations
+                .push(("a".into(), "urn:shared".into()));
+            el.namespace_declarations
+                .push(("b".into(), "urn:shared".into()));
+            for i in 0..2_000usize {
+                let pfx = if i % 2 == 0 { "a" } else { "b" };
+                el.attributes.push(Attribute {
+                    name: QName::full(pfx, "urn:shared", format!("ns bad {i}")),
+                    value: format!("n{i}").into(),
+                });
+            }
+        }
+
+        let (out, _) = c14n_string(&doc, &default_opts());
+        assert!(out.contains(r#" _1="keep-existing""#));
+        assert!(out.contains(r#" __1="keep-valid""#));
+        let reparsed = crate::parse(&out).unwrap();
+        let rp_root = reparsed.document_element().unwrap();
+        assert_eq!(reparsed.element(rp_root).unwrap().attributes.len(), 4_002);
+        let (second, _) = c14n_string(&reparsed, &default_opts());
+        assert_eq!(out, second);
+    }
+
+    #[test]
+    fn many_invalid_ns_decl_prefixes_sanitize_linearly() {
+        // 4,000 invalid declaration prefixes (which all sanitize to `_`) plus
+        // valid `__1` (declared before any invalid prefix) and `__12` (declared
+        // mid-stream after `declared_slots` is initialized).
+        let n = 4_000usize;
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let r = doc.create_element(QName::local("r"));
+        doc.append_child(root_id, r);
+        if let Some(el) = doc.element_mut(r) {
+            el.namespace_declarations
+                .push(("__1".into(), "urn:valid1".into()));
+            for i in 0..n {
+                if i == 10 {
+                    el.namespace_declarations
+                        .push(("__12".into(), "urn:valid12".into()));
+                }
+                el.namespace_declarations
+                    .push((format!("bad pfx {i}").into(), format!("urn:b{i}").into()));
+            }
+        }
+
+        let (out, res) = c14n_string(&doc, &default_opts());
+        assert_eq!(res.root_ns_decls.len(), n + 2);
+        assert!(out.contains(r#"xmlns:__1="urn:valid1""#));
+        assert!(out.contains(r#"xmlns:__12="urn:valid12""#));
+        assert!(out.contains(r#"xmlns:_="urn:b0""#));
+        assert!(out.contains(r#"xmlns:__2="urn:b1""#));
+        assert!(out.contains(r#"xmlns:__11="urn:b10""#));
+        assert!(out.contains(r#"xmlns:__13="urn:b11""#));
+        let reparsed = crate::parse(&out).unwrap();
+        let rp_root = reparsed.document_element().unwrap();
+        assert_eq!(
+            reparsed
+                .element(rp_root)
+                .unwrap()
+                .namespace_declarations
+                .len(),
+            n + 2
+        );
     }
 }
