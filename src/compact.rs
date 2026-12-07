@@ -827,6 +827,7 @@ impl<'a> CompactTree<'a> {
                                 || (pfx == "xml" && uri != XML_NAMESPACE)
                                 || (uri == XML_NAMESPACE && pfx != "xml")
                                 || uri == XMLNS_NAMESPACE
+                                || !uri.chars().all(crate::writer::is_xml_char)
                             {
                                 return true;
                             }
@@ -843,6 +844,13 @@ impl<'a> CompactTree<'a> {
                     }
 
                     // Validate element QName against current scope.
+                    if n.ns_id != NS_NONE
+                        && !self.namespaces[n.ns_id as usize]
+                            .chars()
+                            .all(crate::writer::is_xml_char)
+                    {
+                        return true;
+                    }
                     let raw = self.elem_raw_name(n, dst_input);
                     let colon = n.elem_colon_off();
                     if colon == COLON_NONE {
@@ -886,14 +894,26 @@ impl<'a> CompactTree<'a> {
                                 }
                             } else {
                                 let a_pfx = &a_raw[..a_colon as usize];
-                                if a_pfx == "xml" || a_pfx == "xmlns" {
+                                let a_local = &a_raw[a_colon as usize + 1..];
+                                if a_pfx == "xml"
+                                    || a_pfx == "xmlns"
+                                    || !crate::writer::is_valid_xml_ncname(a_pfx)
+                                    || !crate::writer::is_valid_xml_ncname(a_local)
+                                {
                                     return true;
                                 }
                             }
                         } else {
                             let a_uri = self.namespaces[a_ns as usize].as_ref();
+                            if !a_uri.chars().all(crate::writer::is_xml_char) {
+                                return true;
+                            }
                             if a_uri == XML_NAMESPACE {
-                                if a_colon == ATTR_COLON_NONE || &a_raw[..a_colon as usize] != "xml"
+                                if a_colon == ATTR_COLON_NONE
+                                    || &a_raw[..a_colon as usize] != "xml"
+                                    || !crate::writer::is_valid_xml_ncname(
+                                        &a_raw[a_colon as usize + 1..],
+                                    )
                                 {
                                     return true;
                                 }
@@ -901,9 +921,11 @@ impl<'a> CompactTree<'a> {
                                 return true;
                             } else {
                                 let a_pfx = &a_raw[..a_colon as usize];
+                                let a_local = &a_raw[a_colon as usize + 1..];
                                 if a_pfx == "xml"
                                     || a_pfx == "xmlns"
                                     || !crate::writer::is_valid_xml_ncname(a_pfx)
+                                    || !crate::writer::is_valid_xml_ncname(a_local)
                                     || resolve(&scope, a_pfx) != a_ns
                                 {
                                     return true;

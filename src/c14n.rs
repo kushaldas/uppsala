@@ -13,6 +13,7 @@ use crate::compact::{
     KIND_ELEMENT, KIND_PI, KIND_TEXT, NS_NONE,
 };
 use crate::dom::{DocStorage, Document, NodeId, NodeKindTag};
+use crate::fasthash::FastHashMap;
 use crate::simd::{find_byte, scan_c14n_attr_clean, scan_c14n_text_clean};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -25,6 +26,7 @@ pub use crate::simd::{
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
+const UTF8_REPLACEMENT: &[u8] = "\u{FFFD}".as_bytes();
 const CHUNK_CAPACITY: usize = 256 * 1024;
 const CHUNK_FLUSH_THRESHOLD: usize = 240 * 1024;
 const ATTR_COLON_NONE: u8 = 0xFF;
@@ -205,7 +207,7 @@ struct MutableC14nAttr<'a> {
     prefix: ResolvedPrefix<'a>,
     local_name: Cow<'a, str>,
     value: &'a str,
-    renamed_xmlns: bool,
+    repaired_name: bool,
 }
 
 impl MutableC14nAttr<'_> {
@@ -249,6 +251,10 @@ fn prefix_hash(pb: &[u8]) -> usize {
 }
 
 fn format_ns_decl_bytes(prefix: &str, uri: &str) -> Vec<u8> {
+    debug_assert!(
+        prefix.is_empty() || crate::writer::is_valid_xml_ncname(prefix),
+        "namespace declaration prefix must be empty or a valid XML NCName"
+    );
     let mut out = Vec::with_capacity(10 + prefix.len() + uri.len());
     out.extend_from_slice(b" xmlns");
     if !prefix.is_empty() {
@@ -261,6 +267,8 @@ fn format_ns_decl_bytes(prefix: &str, uri: &str) -> Vec<u8> {
     out
 }
 
+/// Escape an attribute value (or namespace URI) into `out`, replacing any
+/// XML 1.0 forbidden characters (`!writer::is_xml_char`) with U+FFFD.
 #[inline]
 fn push_escaped_attr_vec(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
@@ -269,10 +277,16 @@ fn push_escaped_attr_vec(out: &mut Vec<u8>, s: &str) {
     }
     let mut pos = 0;
     while pos < bytes.len() {
-        let run = scan_c14n_attr_clean(&bytes[pos..], b'"');
-        if run > 0 {
-            out.extend_from_slice(&bytes[pos..pos + run]);
-            pos += run;
+        let start = pos;
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if !(0x20..0x80).contains(&b) || ATTR_ESC_LUT[b as usize] != 0 {
+                break;
+            }
+            pos += 1;
+        }
+        if pos > start {
+            out.extend_from_slice(&bytes[start..pos]);
             if pos >= bytes.len() {
                 break;
             }
@@ -280,10 +294,20 @@ fn push_escaped_attr_vec(out: &mut Vec<u8>, s: &str) {
         let b = bytes[pos];
         if ATTR_ESC_LUT[b as usize] != 0 {
             out.extend_from_slice(attr_entity(b));
+            pos += 1;
+        } else if b < 0x20 {
+            out.extend_from_slice(UTF8_REPLACEMENT);
+            pos += 1;
         } else {
-            out.push(b);
+            let c = s[pos..].chars().next().unwrap();
+            let clen = c.len_utf8();
+            if crate::writer::is_xml_char(c) {
+                out.extend_from_slice(&bytes[pos..pos + clen]);
+            } else {
+                out.extend_from_slice(UTF8_REPLACEMENT);
+            }
+            pos += clen;
         }
-        pos += 1;
     }
 }
 
@@ -296,8 +320,18 @@ struct PrefixTable<'a> {
     inscope_decl: Vec<Option<Vec<u8>>>,
     rendered: Vec<Option<&'a str>>,
     no_decl_mask: u64,
+    /// Sparse list of slots `>= 64` that currently need a declaration emitted.
+    pending_high: Vec<usize>,
+    /// Index into `pending_high` for `slot >= 64` (`u32::MAX` if absent).
+    high_pending_pos: Vec<u32>,
+    /// Sparse list of non-empty prefix slots (`>= 1`) currently bound in scope.
+    active_slots: Vec<usize>,
+    /// Index into `active_slots` for each slot (`u32::MAX` if absent).
+    active_pos: Vec<u32>,
     /// 64-byte (single cache line) direct-mapped prefix -> slot cache (`0xFF` = empty).
     lookup_cache: [u8; 64],
+    /// Lazily populated O(1) prefix lookup map once `prefixes.len() > 32`.
+    lookup_overflow: Option<FastHashMap<String, usize>>,
     inscope_undo: Vec<InscopeUndo<'a>>,
     rendered_undo: Vec<(usize, Option<&'a str>)>,
 }
@@ -312,13 +346,20 @@ impl<'a> PrefixTable<'a> {
         inscope_decl.push(None);
         let mut rendered = Vec::with_capacity(32);
         rendered.push(None);
+        let mut active_pos = Vec::with_capacity(32);
+        active_pos.push(u32::MAX);
         Self {
             prefixes,
             inscope,
             inscope_decl,
             rendered,
             no_decl_mask: u64::MAX,
+            pending_high: Vec::new(),
+            high_pending_pos: Vec::new(),
+            active_slots: Vec::with_capacity(16),
+            active_pos,
             lookup_cache: [0xFF; 64],
+            lookup_overflow: None,
             inscope_undo: Vec::with_capacity(64),
             rendered_undo: Vec::with_capacity(64),
         }
@@ -335,6 +376,9 @@ impl<'a> PrefixTable<'a> {
         if cached < self.prefixes.len() && self.prefixes[cached].as_bytes() == pb {
             return Some(cached);
         }
+        if let Some(ref map) = self.lookup_overflow {
+            return map.get(prefix).copied();
+        }
         let plen = pb.len();
         let p0 = pb[0];
         for (idx, p) in self.prefixes.iter().enumerate().skip(1) {
@@ -348,6 +392,10 @@ impl<'a> PrefixTable<'a> {
 
     #[inline]
     fn intern_cow(&mut self, prefix: Cow<'a, str>) -> usize {
+        debug_assert!(
+            prefix.is_empty() || crate::writer::is_valid_xml_ncname(prefix.as_ref()),
+            "cannot intern invalid XML NCName prefix"
+        );
         let slot = self.prefixes.len();
         let update_cache = slot < 255 && !prefix.is_empty();
         let h = if update_cache {
@@ -359,8 +407,22 @@ impl<'a> PrefixTable<'a> {
         self.inscope.push(None);
         self.inscope_decl.push(None);
         self.rendered.push(None);
+        self.active_pos.push(u32::MAX);
+        if slot >= 64 {
+            self.high_pending_pos.push(u32::MAX);
+        }
         if update_cache && self.lookup_cache[h] == 0xFF {
             self.lookup_cache[h] = slot as u8;
+        }
+        if let Some(ref mut map) = self.lookup_overflow {
+            map.insert(self.prefixes[slot].as_ref().to_owned(), slot);
+        } else if self.prefixes.len() > 32 {
+            let mut map = FastHashMap::default();
+            map.reserve(self.prefixes.len());
+            for (idx, p) in self.prefixes.iter().enumerate().skip(1) {
+                map.insert(p.as_ref().to_owned(), idx);
+            }
+            self.lookup_overflow = Some(map);
         }
         self.update_mask_bit(slot);
         slot
@@ -383,10 +445,28 @@ impl<'a> PrefixTable<'a> {
     }
 
     #[inline(always)]
-    fn update_mask_bit(&mut self, slot: usize) {
-        if slot >= 64 {
+    fn set_inscope_active(&mut self, slot: usize, active: bool) {
+        if slot == 0 {
             return;
         }
+        let pos = self.active_pos[slot];
+        if active {
+            if pos == u32::MAX {
+                self.active_pos[slot] = self.active_slots.len() as u32;
+                self.active_slots.push(slot);
+            }
+        } else if pos != u32::MAX {
+            self.active_pos[slot] = u32::MAX;
+            let last = self.active_slots.pop().unwrap();
+            if (pos as usize) < self.active_slots.len() {
+                self.active_slots[pos as usize] = last;
+                self.active_pos[last] = pos;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn update_mask_bit(&mut self, slot: usize) {
         let no_decl = if self.prefixes[slot].as_ref() == "xml" {
             true
         } else {
@@ -401,10 +481,28 @@ impl<'a> PrefixTable<'a> {
                 }
             }
         };
-        if no_decl {
-            self.no_decl_mask |= 1u64 << slot;
+        if slot < 64 {
+            if no_decl {
+                self.no_decl_mask |= 1u64 << slot;
+            } else {
+                self.no_decl_mask &= !(1u64 << slot);
+            }
         } else {
-            self.no_decl_mask &= !(1u64 << slot);
+            let hi = slot - 64;
+            let pos = self.high_pending_pos[hi];
+            if no_decl {
+                if pos != u32::MAX {
+                    self.high_pending_pos[hi] = u32::MAX;
+                    let last = self.pending_high.pop().unwrap();
+                    if (pos as usize) < self.pending_high.len() {
+                        self.pending_high[pos as usize] = last;
+                        self.high_pending_pos[last - 64] = pos;
+                    }
+                }
+            } else if pos == u32::MAX {
+                self.high_pending_pos[hi] = self.pending_high.len() as u32;
+                self.pending_high.push(slot);
+            }
         }
     }
 
@@ -419,6 +517,7 @@ impl<'a> PrefixTable<'a> {
         let prev_decl = std::mem::replace(&mut self.inscope_decl[slot], new_decl);
         self.inscope_undo.push((slot, prev, prev_decl));
         self.inscope[slot] = new_val;
+        self.set_inscope_active(slot, new_val.is_some());
         self.update_mask_bit(slot);
     }
 
@@ -435,12 +534,12 @@ impl<'a> PrefixTable<'a> {
     /// in scope, preferring one that is already rendered.
     fn prefix_for_uri(&self, uri: &str) -> Option<usize> {
         let mut fallback = None;
-        for slot in 1..self.prefixes.len() {
+        for &slot in &self.active_slots {
             if self.inscope[slot] != Some(uri) {
                 continue;
             }
             let pfx = self.prefixes[slot].as_ref();
-            if pfx == "xml" || pfx == "xmlns" || !crate::writer::is_valid_xml_ncname(pfx) {
+            if pfx == "xml" || pfx == "xmlns" {
                 continue;
             }
             if self.rendered[slot] == Some(uri) {
@@ -494,9 +593,10 @@ impl<'a> PrefixTable<'a> {
         slot
     }
 
-    /// Ensure `desired_prefix` (empty string = default namespace) resolves to
-    /// `uri` on the current element. Returns the slot to use (`0` for default
-    /// namespace, or a non-zero slot if prefixed / reassigned on conflict).
+    /// Ensure `desired_prefix` (empty string = default namespace, or a valid
+    /// XML NCName) resolves to `uri` on the current element. Returns the slot
+    /// to use (`0` for default namespace, or a non-zero slot if prefixed /
+    /// reassigned on conflict).
     fn ensure_binding(
         &mut self,
         inscope_mark: usize,
@@ -543,6 +643,7 @@ impl<'a> PrefixTable<'a> {
             if let Some((slot, prev, prev_decl)) = self.inscope_undo.pop() {
                 self.inscope[slot] = prev;
                 self.inscope_decl[slot] = prev_decl;
+                self.set_inscope_active(slot, prev.is_some());
                 self.update_mask_bit(slot);
             }
         }
@@ -797,8 +898,8 @@ impl<S: ChunkSink> ChunkBuf<S> {
         Ok(())
     }
 
-    /// Stream bytes while escaping only `\r` as `&#xD;` (used by C14N comments
-    /// and processing instruction data).
+    /// Stream bytes while escaping only `\r` as `&#xD;` (used by parser-validated
+    /// compact comments and processing instruction data).
     #[inline]
     fn push_escaped_cr_only(&mut self, s: &str) -> Result<(), S::Error> {
         let bytes = s.as_bytes();
@@ -819,6 +920,241 @@ impl<S: ChunkSink> ChunkBuf<S> {
         }
         if pos < bytes.len() {
             self.push_bytes_streaming(&bytes[pos..])?;
+        }
+        Ok(())
+    }
+
+    /// Stream C14N text while replacing XML 1.0 forbidden characters
+    /// (`!writer::is_xml_char`) with U+FFFD (used by the generic/mutable walker).
+    #[inline]
+    fn push_escaped_text_sanitized(&mut self, s: &str) -> Result<(), S::Error> {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let start = pos;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if (b < 0x20 && b != b'\t' && b != b'\n')
+                    || b >= 0x80
+                    || TEXT_ESC_LUT[b as usize] != 0
+                {
+                    break;
+                }
+                pos += 1;
+            }
+            if pos > start {
+                self.push_bytes_streaming(&bytes[start..pos])?;
+                if pos >= bytes.len() {
+                    break;
+                }
+            }
+            let b = bytes[pos];
+            if TEXT_ESC_LUT[b as usize] != 0 {
+                self.buf.extend_from_slice(text_entity(b));
+                self.maybe_flush()?;
+                pos += 1;
+            } else if b < 0x20 {
+                self.buf.extend_from_slice(UTF8_REPLACEMENT);
+                self.maybe_flush()?;
+                pos += 1;
+            } else {
+                let c = s[pos..].chars().next().unwrap();
+                let clen = c.len_utf8();
+                if crate::writer::is_xml_char(c) {
+                    self.buf.extend_from_slice(&bytes[pos..pos + clen]);
+                } else {
+                    self.buf.extend_from_slice(UTF8_REPLACEMENT);
+                }
+                self.maybe_flush()?;
+                pos += clen;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stream a C14N attribute value while replacing XML 1.0 forbidden
+    /// characters (`!writer::is_xml_char`) with U+FFFD.
+    #[inline]
+    fn push_escaped_attr_sanitized(&mut self, s: &str) -> Result<(), S::Error> {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let start = pos;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if !(0x20..0x80).contains(&b) || ATTR_ESC_LUT[b as usize] != 0 {
+                    break;
+                }
+                pos += 1;
+            }
+            if pos > start {
+                self.push_bytes_streaming(&bytes[start..pos])?;
+                if pos >= bytes.len() {
+                    break;
+                }
+            }
+            let b = bytes[pos];
+            if ATTR_ESC_LUT[b as usize] != 0 {
+                self.buf.extend_from_slice(attr_entity(b));
+                self.maybe_flush()?;
+                pos += 1;
+            } else if b < 0x20 {
+                self.buf.extend_from_slice(UTF8_REPLACEMENT);
+                self.maybe_flush()?;
+                pos += 1;
+            } else {
+                let c = s[pos..].chars().next().unwrap();
+                let clen = c.len_utf8();
+                if crate::writer::is_xml_char(c) {
+                    self.buf.extend_from_slice(&bytes[pos..pos + clen]);
+                } else {
+                    self.buf.extend_from_slice(UTF8_REPLACEMENT);
+                }
+                self.maybe_flush()?;
+                pos += clen;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stream comment content matching `writer::sanitize_comment_content`
+    /// (separating `--`, padding trailing `-`, replacing forbidden XML chars
+    /// with U+FFFD) plus C14N `\r` -> `&#xD;` escaping, with O(1) memory.
+    #[inline]
+    fn push_sanitized_comment(&mut self, s: &str) -> Result<(), S::Error> {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut pos = 0;
+        let mut prev_was_dash = false;
+        while pos < bytes.len() {
+            let start = pos;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if (b < 0x20 && b != b'\t' && b != b'\n') || b >= 0x80 || b == b'-' {
+                    break;
+                }
+                pos += 1;
+            }
+            if pos > start {
+                prev_was_dash = false;
+                self.push_bytes_streaming(&bytes[start..pos])?;
+                if pos >= bytes.len() {
+                    break;
+                }
+            }
+            let b = bytes[pos];
+            if b == b'-' {
+                if prev_was_dash {
+                    self.buf.push(b' ');
+                }
+                self.buf.push(b'-');
+                prev_was_dash = true;
+                self.maybe_flush()?;
+                pos += 1;
+            } else if b == b'\r' {
+                prev_was_dash = false;
+                self.buf.extend_from_slice(b"&#xD;");
+                self.maybe_flush()?;
+                pos += 1;
+            } else if b < 0x20 {
+                prev_was_dash = false;
+                self.buf.extend_from_slice(UTF8_REPLACEMENT);
+                self.maybe_flush()?;
+                pos += 1;
+            } else {
+                prev_was_dash = false;
+                let c = s[pos..].chars().next().unwrap();
+                let clen = c.len_utf8();
+                if crate::writer::is_xml_char(c) {
+                    self.buf.extend_from_slice(&bytes[pos..pos + clen]);
+                } else {
+                    self.buf.extend_from_slice(UTF8_REPLACEMENT);
+                }
+                self.maybe_flush()?;
+                pos += clen;
+            }
+        }
+        if prev_was_dash {
+            self.buf.push(b' ');
+            self.maybe_flush()?;
+        }
+        Ok(())
+    }
+
+    /// Stream PI data matching `writer::sanitize_pi_data` (breaking `?>` into
+    /// `? >`, replacing forbidden XML chars with U+FFFD) plus C14N `\r` -> `&#xD;`
+    /// escaping, with O(1) memory.
+    #[inline]
+    fn push_sanitized_pi_data(&mut self, s: &str) -> Result<(), S::Error> {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut pos = 0;
+        let mut prev_was_qmark = false;
+        while pos < bytes.len() {
+            let start = pos;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if (b < 0x20 && b != b'\t' && b != b'\n')
+                    || b >= 0x80
+                    || b == b'?'
+                    || (prev_was_qmark && b == b'>')
+                {
+                    break;
+                }
+                prev_was_qmark = false;
+                pos += 1;
+            }
+            if pos > start {
+                prev_was_qmark = false;
+                self.push_bytes_streaming(&bytes[start..pos])?;
+                if pos >= bytes.len() {
+                    break;
+                }
+            }
+            let b = bytes[pos];
+            if b == b'?' {
+                self.buf.push(b'?');
+                prev_was_qmark = true;
+                self.maybe_flush()?;
+                pos += 1;
+            } else if b == b'>' && prev_was_qmark {
+                self.buf.push(b' ');
+                self.buf.push(b'>');
+                prev_was_qmark = false;
+                self.maybe_flush()?;
+                pos += 1;
+            } else if b == b'\r' {
+                prev_was_qmark = false;
+                self.buf.extend_from_slice(b"&#xD;");
+                self.maybe_flush()?;
+                pos += 1;
+            } else if b < 0x20 {
+                prev_was_qmark = false;
+                self.buf.extend_from_slice(UTF8_REPLACEMENT);
+                self.maybe_flush()?;
+                pos += 1;
+            } else {
+                prev_was_qmark = false;
+                let c = s[pos..].chars().next().unwrap();
+                let clen = c.len_utf8();
+                if crate::writer::is_xml_char(c) {
+                    self.buf.extend_from_slice(&bytes[pos..pos + clen]);
+                } else {
+                    self.buf.extend_from_slice(UTF8_REPLACEMENT);
+                }
+                self.maybe_flush()?;
+                pos += clen;
+            }
         }
         Ok(())
     }
@@ -933,6 +1269,21 @@ impl<'doc> Document<'doc> {
     }
 }
 
+struct CompactFrame<'a> {
+    next_child: u32,
+    raw_name: &'a str,
+    inscope_mark: usize,
+    rendered_mark: usize,
+}
+
+struct GenericFrame<'a> {
+    next_child: Option<NodeId>,
+    effective_prefix: ResolvedPrefix<'a>,
+    effective_local: Cow<'a, str>,
+    inscope_mark: usize,
+    rendered_mark: usize,
+}
+
 struct C14nWalker<'a, 'doc, 'p, F> {
     doc: &'a Document<'doc>,
     exclusive: bool,
@@ -1006,7 +1357,7 @@ where
     #[inline]
     fn collect_inclusive_decls(&mut self) {
         let count = self.ns.prefixes.len();
-        if count > 64 || self.ns.no_decl_mask != u64::MAX {
+        if self.ns.no_decl_mask != u64::MAX {
             let mut pending = !self.ns.no_decl_mask;
             while pending != 0 {
                 let slot = pending.trailing_zeros() as usize;
@@ -1017,10 +1368,11 @@ where
                     }
                 }
             }
-            for slot in 64..count {
-                if let Some(uri) = self.ns.needed_decl(slot) {
-                    self.ns_decls_buf.push((slot, uri));
-                }
+        }
+        for i in 0..self.ns.pending_high.len() {
+            let slot = self.ns.pending_high[i];
+            if let Some(uri) = self.ns.needed_decl(slot) {
+                self.ns_decls_buf.push((slot, uri));
             }
         }
     }
@@ -1066,9 +1418,20 @@ where
         Ok(())
     }
 
+    #[inline(always)]
+    fn resolved_prefix_str(&self, prefix: ResolvedPrefix<'a>) -> &str {
+        match prefix {
+            ResolvedPrefix::None => "",
+            ResolvedPrefix::Xml => "xml",
+            ResolvedPrefix::Borrowed(p) => p,
+            ResolvedPrefix::Slot(slot) => self.ns.prefixes[slot].as_ref(),
+        }
+    }
+
     // =========================================================================
-    // Direct CompactTree fast path (zero DocStorage dispatch, zero attr sorting
-    // on 0/1-attr elements, single-byte `>` scan for unowned text)
+    // Direct CompactTree fast path (iterative heap-backed frames, zero
+    // DocStorage dispatch, zero attr sorting on 0/1-attr elements, single-byte
+    // `>` scan for unowned text)
     // =========================================================================
 
     fn visit_compact_root(
@@ -1078,6 +1441,7 @@ where
     ) -> Result<(), F::Error> {
         let mut seen_root_elem = false;
         let root_elem_idx = self.root_elem.map_or(IDX_NONE, |r| r.0 as u32);
+        let mut stack: Vec<CompactFrame<'a>> = Vec::with_capacity(32);
         let mut cid = t.nodes[0].first_child;
         while cid != IDX_NONE {
             let n = t.nodes[cid as usize];
@@ -1089,7 +1453,64 @@ where
             match n.kind {
                 KIND_ELEMENT => {
                     seen_root_elem = true;
-                    self.visit_compact_element(t, input, cid, cid == root_elem_idx)?;
+                    self.enter_compact_element(t, input, cid, cid == root_elem_idx, &mut stack)?;
+                    while let Some(frame) = stack.last_mut() {
+                        let child_id = frame.next_child;
+                        if child_id == IDX_NONE {
+                            let done = stack.pop().unwrap();
+                            self.ns.pop_rendered(done.rendered_mark);
+                            self.ns.pop_inscope(done.inscope_mark);
+                            self.out.push_bytes(b"</");
+                            self.out.push_name(done.raw_name.as_bytes())?;
+                            self.out.push_byte(b'>');
+                            self.out.maybe_flush()?;
+                            continue;
+                        }
+                        let cn = t.nodes[child_id as usize];
+                        frame.next_child = cn.next_sibling;
+                        if child_id == self.skip_idx {
+                            continue;
+                        }
+                        match cn.kind {
+                            KIND_ELEMENT => {
+                                self.enter_compact_element(t, input, child_id, false, &mut stack)?;
+                            }
+                            KIND_TEXT => {
+                                let text = t.text_str(cn, input);
+                                if (cn.flags & FLAG_OWNED_STR) == 0 {
+                                    self.out.push_unowned_text(text)?;
+                                } else {
+                                    self.out.push_escaped_text(text)?;
+                                }
+                            }
+                            KIND_CDATA => {
+                                let text = t.text_str(cn, input);
+                                self.out.push_escaped_text(text)?;
+                            }
+                            KIND_COMMENT if self.with_comments => {
+                                let text = t.text_str(cn, input);
+                                self.out.push_bytes(b"<!--");
+                                self.out.push_escaped_cr_only(text)?;
+                                self.out.push_bytes(b"-->");
+                                self.out.maybe_flush()?;
+                            }
+                            KIND_PI => {
+                                let target = t.pi_target_str(cn, input);
+                                let data = t.pi_data_str(cn, input);
+                                self.out.push_bytes(b"<?");
+                                self.out.push_bytes_streaming(target.as_bytes())?;
+                                if let Some(v) = data {
+                                    if !v.is_empty() {
+                                        self.out.push_byte(b' ');
+                                        self.out.push_escaped_cr_only(v)?;
+                                    }
+                                }
+                                self.out.push_bytes(b"?>");
+                                self.out.maybe_flush()?;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 KIND_COMMENT if self.include_top_level_misc && self.with_comments => {
                     let text = t.text_str(n, input);
@@ -1131,12 +1552,13 @@ where
         Ok(())
     }
 
-    fn visit_compact_element(
+    fn enter_compact_element(
         &mut self,
         t: &'a CompactTree<'doc>,
         input: &'a str,
         idx: u32,
         is_root: bool,
+        stack: &mut Vec<CompactFrame<'a>>,
     ) -> Result<(), F::Error> {
         let n = t.nodes[idx as usize];
         let owned = t.owned_strings.as_str();
@@ -1363,93 +1785,34 @@ where
             self.out.maybe_flush()?;
         }
 
-        // Visit children directly through `t.nodes` in a single streaming pass
-        // so downstream consumers (e.g. hardware SHA-NI hashing on a dedicated
-        // thread) overlap 100% with C14N with zero intermediate buffering.
-        let mut res = Ok(());
-        let mut cid = n.first_child;
-        while cid != IDX_NONE {
-            let cn = t.nodes[cid as usize];
-            let next = cn.next_sibling;
-            if cid == self.skip_idx {
-                cid = next;
-                continue;
-            }
-            if let Err(e) = self.visit_compact_child(t, input, cid, cn) {
-                res = Err(e);
-                break;
-            }
-            cid = next;
+        if n.first_child == IDX_NONE {
+            // Leaf element: close immediately without pushing a frame.
+            self.ns.pop_rendered(rendered_mark);
+            self.ns.pop_inscope(inscope_mark);
+            self.out.push_bytes(b"</");
+            self.out.push_name(raw_name.as_bytes())?;
+            self.out.push_byte(b'>');
+            self.out.maybe_flush()?;
+        } else {
+            stack.push(CompactFrame {
+                next_child: n.first_child,
+                raw_name,
+                inscope_mark,
+                rendered_mark,
+            });
         }
-
-        self.ns.pop_rendered(rendered_mark);
-        self.ns.pop_inscope(inscope_mark);
-        res?;
-
-        // Close tag
-        self.out.push_bytes(b"</");
-        self.out.push_name(raw_name.as_bytes())?;
-        self.out.push_byte(b'>');
-        self.out.maybe_flush()?;
         Ok(())
     }
 
-    #[inline(always)]
-    fn visit_compact_child(
-        &mut self,
-        t: &'a CompactTree<'doc>,
-        input: &'a str,
-        cid: u32,
-        cn: crate::compact::CompactNode,
-    ) -> Result<(), F::Error> {
-        match cn.kind {
-            KIND_ELEMENT => self.visit_compact_element(t, input, cid, false),
-            KIND_TEXT => {
-                let text = t.text_str(cn, input);
-                if (cn.flags & FLAG_OWNED_STR) == 0 {
-                    self.out.push_unowned_text(text)
-                } else {
-                    self.out.push_escaped_text(text)
-                }
-            }
-            KIND_CDATA => {
-                let text = t.text_str(cn, input);
-                self.out.push_escaped_text(text)
-            }
-            KIND_COMMENT if self.with_comments => {
-                let text = t.text_str(cn, input);
-                self.out.push_bytes(b"<!--");
-                self.out.push_escaped_cr_only(text)?;
-                self.out.push_bytes(b"-->");
-                self.out.maybe_flush()?;
-                Ok(())
-            }
-            KIND_PI => {
-                let target = t.pi_target_str(cn, input);
-                let data = t.pi_data_str(cn, input);
-                self.out.push_bytes(b"<?");
-                self.out.push_bytes_streaming(target.as_bytes())?;
-                if let Some(v) = data {
-                    if !v.is_empty() {
-                        self.out.push_byte(b' ');
-                        self.out.push_escaped_cr_only(v)?;
-                    }
-                }
-                self.out.push_bytes(b"?>");
-                self.out.maybe_flush()?;
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
     // =========================================================================
-    // Generic Mutable-arena path
+    // Generic Mutable / reconciling path (iterative heap-backed frames +
+    // full XML 1.0 & Namespaces 1.0 sanitization)
     // =========================================================================
 
     fn visit_root(&mut self) -> Result<(), F::Error> {
         let mut seen_root_elem = false;
         let root_id = self.doc.root();
+        let mut stack: Vec<GenericFrame<'a>> = Vec::with_capacity(32);
         let mut child = self.doc.first_child(root_id);
         while let Some(cid) = child {
             let next = self.doc.next_sibling(cid);
@@ -1460,7 +1823,58 @@ where
             match self.doc.node_kind_tag_of(cid) {
                 Some(NodeKindTag::Element) => {
                     seen_root_elem = true;
-                    self.visit_element(cid, Some(cid) == self.root_elem)?;
+                    self.enter_element(cid, Some(cid) == self.root_elem, &mut stack)?;
+                    while let Some(frame) = stack.last_mut() {
+                        let Some(child_id) = frame.next_child else {
+                            let done = stack.pop().unwrap();
+                            self.ns.pop_rendered(done.rendered_mark);
+                            self.ns.pop_inscope(done.inscope_mark);
+                            self.out.push_bytes(b"</");
+                            self.write_resolved_prefix(done.effective_prefix)?;
+                            self.out.push_name(done.effective_local.as_bytes())?;
+                            self.out.push_byte(b'>');
+                            self.out.maybe_flush()?;
+                            continue;
+                        };
+                        frame.next_child = self.doc.next_sibling(child_id);
+                        if self.skip_node == Some(child_id) {
+                            continue;
+                        }
+                        match self.doc.node_kind_tag_of(child_id) {
+                            Some(NodeKindTag::Element) => {
+                                self.enter_element(child_id, false, &mut stack)?;
+                            }
+                            Some(NodeKindTag::Text) | Some(NodeKindTag::CData) => {
+                                if let Some(text) = self.doc.text_content(child_id) {
+                                    self.out.push_escaped_text_sanitized(text)?;
+                                }
+                            }
+                            Some(NodeKindTag::Comment) if self.with_comments => {
+                                if let Some(text) = self.doc.comment_text(child_id) {
+                                    self.out.push_bytes(b"<!--");
+                                    self.out.push_sanitized_comment(text)?;
+                                    self.out.push_bytes(b"-->");
+                                    self.out.maybe_flush()?;
+                                }
+                            }
+                            Some(NodeKindTag::ProcessingInstruction) => {
+                                if let Some((raw_target, data)) = self.doc.pi_parts(child_id) {
+                                    let target = crate::writer::sanitize_pi_target(raw_target);
+                                    self.out.push_bytes(b"<?");
+                                    self.out.push_bytes_streaming(target.as_bytes())?;
+                                    if let Some(v) = data {
+                                        if !v.is_empty() {
+                                            self.out.push_byte(b' ');
+                                            self.out.push_sanitized_pi_data(v)?;
+                                        }
+                                    }
+                                    self.out.push_bytes(b"?>");
+                                    self.out.maybe_flush()?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 Some(NodeKindTag::Comment) if self.include_top_level_misc && self.with_comments => {
                     if let Some(text) = self.doc.comment_text(cid) {
@@ -1468,7 +1882,7 @@ where
                             self.out.push_byte(b'\n');
                         }
                         self.out.push_bytes(b"<!--");
-                        self.out.push_escaped_cr_only(text)?;
+                        self.out.push_sanitized_comment(text)?;
                         self.out.push_bytes(b"-->");
                         if !seen_root_elem && self.root_elem.is_some() {
                             self.out.push_byte(b'\n');
@@ -1477,7 +1891,8 @@ where
                     }
                 }
                 Some(NodeKindTag::ProcessingInstruction) if self.include_top_level_misc => {
-                    if let Some((target, data)) = self.doc.pi_parts(cid) {
+                    if let Some((raw_target, data)) = self.doc.pi_parts(cid) {
+                        let target = crate::writer::sanitize_pi_target(raw_target);
                         if seen_root_elem {
                             self.out.push_byte(b'\n');
                         }
@@ -1486,7 +1901,7 @@ where
                         if let Some(v) = data {
                             if !v.is_empty() {
                                 self.out.push_byte(b' ');
-                                self.out.push_escaped_cr_only(v)?;
+                                self.out.push_sanitized_pi_data(v)?;
                             }
                         }
                         self.out.push_bytes(b"?>");
@@ -1503,7 +1918,126 @@ where
         Ok(())
     }
 
-    fn visit_element(&mut self, id: NodeId, is_root: bool) -> Result<(), F::Error> {
+    fn disambiguate_mutable_attrs(&mut self) {
+        let len = self.mutable_attrs_buf.len();
+        if len <= 1 {
+            return;
+        }
+
+        // Fast check: detect whether any two attributes collide on either
+        // emitted QName `(prefix, local)` or expanded name `(ns_uri, local)`.
+        let has_collision = if len <= 8 {
+            let mut dup = false;
+            'outer: for i in 0..len {
+                let pi = self.resolved_prefix_str(self.mutable_attrs_buf[i].prefix);
+                let li = self.mutable_attrs_buf[i].local_name.as_ref();
+                let ni = self.mutable_attrs_buf[i].ns_uri;
+                for j in (i + 1)..len {
+                    let pj = self.resolved_prefix_str(self.mutable_attrs_buf[j].prefix);
+                    let lj = self.mutable_attrs_buf[j].local_name.as_ref();
+                    let nj = self.mutable_attrs_buf[j].ns_uri;
+                    if li == lj && (pi == pj || (!ni.is_empty() && ni == nj)) {
+                        dup = true;
+                        break 'outer;
+                    }
+                }
+            }
+            dup
+        } else {
+            let mut seen_qname: HashSet<(&str, &str)> = HashSet::with_capacity(len);
+            let mut seen_expanded: HashSet<(&str, &str)> = HashSet::new();
+            let mut dup = false;
+            for i in 0..len {
+                let p = self.resolved_prefix_str(self.mutable_attrs_buf[i].prefix);
+                let l = self.mutable_attrs_buf[i].local_name.as_ref();
+                let n = self.mutable_attrs_buf[i].ns_uri;
+                if !seen_qname.insert((p, l)) || (!n.is_empty() && !seen_expanded.insert((n, l))) {
+                    dup = true;
+                    break;
+                }
+            }
+            dup
+        };
+
+        if !has_collision {
+            return;
+        }
+
+        // Reserve non-repaired attributes first so existing valid names (e.g.
+        // `xmlns_`) take precedence over repaired fallbacks (e.g. `xmlns` -> `xmlns_`).
+        let mut used_qnames: HashSet<(String, String)> = HashSet::with_capacity(len);
+        let mut used_expanded: HashSet<(String, String)> = HashSet::new();
+        let mut needs_rename = vec![false; len];
+
+        for pass in 0..2 {
+            for (i, rename_slot) in needs_rename.iter_mut().enumerate().take(len) {
+                let is_repaired = self.mutable_attrs_buf[i].repaired_name;
+                if (pass == 0 && is_repaired) || (pass == 1 && !is_repaired) {
+                    continue;
+                }
+                let p = self
+                    .resolved_prefix_str(self.mutable_attrs_buf[i].prefix)
+                    .to_owned();
+                let l = self.mutable_attrs_buf[i].local_name.as_ref().to_owned();
+                let n = self.mutable_attrs_buf[i].ns_uri;
+                let qkey = (p, l.clone());
+                let ekey = if n.is_empty() {
+                    None
+                } else {
+                    Some((n.to_owned(), l))
+                };
+                let clash = used_qnames.contains(&qkey)
+                    || ekey.as_ref().is_some_and(|k| used_expanded.contains(k));
+                if clash {
+                    *rename_slot = true;
+                } else {
+                    used_qnames.insert(qkey);
+                    if let Some(ek) = ekey {
+                        used_expanded.insert(ek);
+                    }
+                }
+            }
+        }
+
+        for (i, &rename) in needs_rename.iter().enumerate() {
+            if !rename {
+                continue;
+            }
+            let p = self
+                .resolved_prefix_str(self.mutable_attrs_buf[i].prefix)
+                .to_owned();
+            let base = self.mutable_attrs_buf[i].local_name.as_ref().to_owned();
+            let n = self.mutable_attrs_buf[i].ns_uri;
+            let mut suffix = 1usize;
+            loop {
+                let cand = format!("{base}_{suffix}");
+                let qkey = (p.clone(), cand.clone());
+                let ekey = if n.is_empty() {
+                    None
+                } else {
+                    Some((n.to_owned(), cand.clone()))
+                };
+                if !used_qnames.contains(&qkey)
+                    && !ekey.as_ref().is_some_and(|k| used_expanded.contains(k))
+                {
+                    used_qnames.insert(qkey);
+                    if let Some(ek) = ekey {
+                        used_expanded.insert(ek);
+                    }
+                    self.mutable_attrs_buf[i].local_name = Cow::Owned(cand);
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+    }
+
+    fn enter_element(
+        &mut self,
+        id: NodeId,
+        is_root: bool,
+        stack: &mut Vec<GenericFrame<'a>>,
+    ) -> Result<(), F::Error> {
         let inscope_mark = self.ns.inscope_undo.len();
         let mut rel_uri_err: Option<String> = None;
         if self.doc.has_own_ns_decls(id) {
@@ -1515,10 +2049,32 @@ where
                     rel_uri_err = Some(uri.to_owned());
                     return;
                 }
-                if is_root {
-                    self.root_ns_decls.push((pfx.to_owned(), uri.to_owned()));
+                if pfx.is_empty() || crate::writer::is_valid_xml_ncname(pfx) {
+                    if is_root {
+                        self.root_ns_decls.push((pfx.to_owned(), uri.to_owned()));
+                    }
+                    self.ns.push_inscope(pfx, uri);
+                } else {
+                    // Programmatic invalid declaration prefix: sanitize to a
+                    // valid XML NCName (`_`, disambiguating collisions on this
+                    // element with `__1`, `__2`, ...) before interning.
+                    let base = crate::writer::safe_xml_ncname(pfx);
+                    let mut cand = base.into_owned();
+                    let mut suffix = 1usize;
+                    while self.ns.lookup(&cand).is_some_and(|slot| {
+                        self.ns.inscope_undo[inscope_mark..]
+                            .iter()
+                            .any(|&(s, _, _)| s == slot)
+                    }) {
+                        cand = format!("__{suffix}");
+                        suffix += 1;
+                    }
+                    if is_root {
+                        self.root_ns_decls.push((cand.clone(), uri.to_owned()));
+                    }
+                    let slot = self.ns.intern_owned(cand);
+                    self.ns.push_inscope_slot(slot, uri);
                 }
-                self.ns.push_inscope(pfx, uri);
             });
         }
         if let Some(uri) = rel_uri_err {
@@ -1534,95 +2090,107 @@ where
 
         let elem_ns = raw_elem_ns.filter(|u| !u.is_empty());
         let elem_prefix = raw_elem_prefix.filter(|p| !p.is_empty());
+        let safe_elem_local = crate::writer::safe_xml_ncname(raw_local_name);
 
         self.ns_decls_buf.clear();
         self.mutable_attrs_buf.clear();
         self.pinned_slots_buf.clear();
 
         // Reconcile the element's QName with the in-scope namespace bindings
-        // (matching `plan_element_namespaces` in `src/dom.rs`).
-        let (effective_elem_prefix, effective_local_name): (ResolvedPrefix<'a>, Cow<'a, str>) =
-            match (elem_prefix, elem_ns) {
-                (None, None) => {
+        // (matching `plan_element_namespaces` and name sanitization in `src/dom.rs`).
+        let effective_elem_prefix: ResolvedPrefix<'a> = match (elem_prefix, elem_ns) {
+            (None, None) => {
+                if self.ns.inscope[0].is_some() {
+                    self.ns.push_inscope("", "");
+                }
+                ResolvedPrefix::None
+            }
+            (Some("xml"), None) | (Some("xmlns"), None) => {
+                if self.ns.inscope[0].is_some() {
+                    self.ns.push_inscope("", "");
+                }
+                ResolvedPrefix::None
+            }
+            (Some(p), None) => {
+                if crate::writer::is_valid_xml_ncname(p) {
+                    ResolvedPrefix::Borrowed(p)
+                } else {
                     if self.ns.inscope[0].is_some() {
                         self.ns.push_inscope("", "");
                     }
-                    (ResolvedPrefix::None, Cow::Borrowed(raw_local_name))
+                    ResolvedPrefix::None
                 }
-                (Some("xml"), None) | (Some("xmlns"), None) => {
-                    if self.ns.inscope[0].is_some() {
-                        self.ns.push_inscope("", "");
-                    }
-                    (
-                        ResolvedPrefix::None,
-                        crate::writer::safe_xml_ncname(raw_local_name),
-                    )
+            }
+            (_, Some(u)) if u == XML_NS => ResolvedPrefix::Xml,
+            (_, Some(u)) if u == XMLNS_NS => {
+                if self.ns.inscope[0].is_some() {
+                    self.ns.push_inscope("", "");
                 }
-                (Some(p), None) => (ResolvedPrefix::Borrowed(p), Cow::Borrowed(raw_local_name)),
-                (_, Some(u)) if u == XML_NS => (ResolvedPrefix::Xml, Cow::Borrowed(raw_local_name)),
-                (_, Some(u)) if u == XMLNS_NS => {
-                    if self.ns.inscope[0].is_some() {
-                        self.ns.push_inscope("", "");
-                    }
-                    (
-                        ResolvedPrefix::None,
-                        crate::writer::safe_xml_ncname(raw_local_name),
-                    )
+                ResolvedPrefix::None
+            }
+            (Some("xml"), Some(u)) | (Some("xmlns"), Some(u)) => {
+                if is_relative_namespace_uri(u) {
+                    self.ns.pop_inscope(inscope_mark);
+                    return Err(F::relative_ns_error(u.to_owned()));
                 }
-                (Some("xml"), Some(u)) | (Some("xmlns"), Some(u)) => {
-                    if is_relative_namespace_uri(u) {
-                        self.ns.pop_inscope(inscope_mark);
-                        return Err(F::relative_ns_error(u.to_owned()));
-                    }
-                    let slot = self.ns.prefix_for_or_alloc(
-                        inscope_mark,
-                        &self.pinned_slots_buf,
-                        u,
-                        is_root,
-                        &mut self.root_ns_decls,
-                    );
-                    self.pinned_slots_buf.push(slot);
-                    (ResolvedPrefix::Slot(slot), Cow::Borrowed(raw_local_name))
+                let slot = self.ns.prefix_for_or_alloc(
+                    inscope_mark,
+                    &self.pinned_slots_buf,
+                    u,
+                    is_root,
+                    &mut self.root_ns_decls,
+                );
+                self.pinned_slots_buf.push(slot);
+                ResolvedPrefix::Slot(slot)
+            }
+            (Some(p), Some(u)) => {
+                if is_relative_namespace_uri(u) {
+                    self.ns.pop_inscope(inscope_mark);
+                    return Err(F::relative_ns_error(u.to_owned()));
                 }
-                (Some(p), Some(u)) => {
-                    if is_relative_namespace_uri(u) {
-                        self.ns.pop_inscope(inscope_mark);
-                        return Err(F::relative_ns_error(u.to_owned()));
-                    }
-                    let slot = self.ns.ensure_binding(
+                let slot = if crate::writer::is_valid_xml_ncname(p) {
+                    self.ns.ensure_binding(
                         inscope_mark,
                         &self.pinned_slots_buf,
                         p,
                         u,
                         is_root,
                         &mut self.root_ns_decls,
-                    );
-                    self.pinned_slots_buf.push(slot);
-                    (ResolvedPrefix::Slot(slot), Cow::Borrowed(raw_local_name))
-                }
-                (None, Some(u)) => {
-                    if is_relative_namespace_uri(u) {
-                        self.ns.pop_inscope(inscope_mark);
-                        return Err(F::relative_ns_error(u.to_owned()));
-                    }
-                    let slot = self.ns.ensure_binding(
+                    )
+                } else {
+                    self.ns.prefix_for_or_alloc(
                         inscope_mark,
                         &self.pinned_slots_buf,
-                        "",
                         u,
                         is_root,
                         &mut self.root_ns_decls,
-                    );
-                    if slot == 0 {
-                        (ResolvedPrefix::None, Cow::Borrowed(raw_local_name))
-                    } else {
-                        self.pinned_slots_buf.push(slot);
-                        (ResolvedPrefix::Slot(slot), Cow::Borrowed(raw_local_name))
-                    }
+                    )
+                };
+                self.pinned_slots_buf.push(slot);
+                ResolvedPrefix::Slot(slot)
+            }
+            (None, Some(u)) => {
+                if is_relative_namespace_uri(u) {
+                    self.ns.pop_inscope(inscope_mark);
+                    return Err(F::relative_ns_error(u.to_owned()));
                 }
-            };
+                let slot = self.ns.ensure_binding(
+                    inscope_mark,
+                    &self.pinned_slots_buf,
+                    "",
+                    u,
+                    is_root,
+                    &mut self.root_ns_decls,
+                );
+                if slot == 0 {
+                    ResolvedPrefix::None
+                } else {
+                    self.pinned_slots_buf.push(slot);
+                    ResolvedPrefix::Slot(slot)
+                }
+            }
+        };
 
-        let mut any_renamed_xmlns = false;
         if self.doc.has_attributes(id) {
             let track_ids = self.track_ids;
             let check_ids = track_ids || (is_root && self.expected_root_id.is_some());
@@ -1636,7 +2204,7 @@ where
                     }
                     let attr_ns = raw_ns_uri.filter(|u| !u.is_empty());
                     let attr_pfx = raw_prefix.filter(|p| !p.is_empty());
-                    let (effective_prefix, eff_ns_uri, eff_local, renamed_xmlns): (
+                    let (effective_prefix, eff_ns_uri, eff_local, repaired_name): (
                         ResolvedPrefix<'a>,
                         &'a str,
                         Cow<'a, str>,
@@ -1646,7 +2214,9 @@ where
                             (ResolvedPrefix::None, "", Cow::Borrowed("xmlns_"), true)
                         }
                         (None, None) => {
-                            (ResolvedPrefix::None, "", Cow::Borrowed(attr_local), false)
+                            let safe = crate::writer::safe_xml_ncname(attr_local);
+                            let repaired = safe.as_ref() != attr_local;
+                            (ResolvedPrefix::None, "", safe, repaired)
                         }
                         (Some("xml"), None) | (Some("xmlns"), None) => {
                             if attr_local == "xmlns" {
@@ -1656,21 +2226,33 @@ where
                                     ResolvedPrefix::None,
                                     "",
                                     crate::writer::safe_xml_ncname(attr_local),
-                                    false,
+                                    true,
                                 )
                             }
                         }
-                        (Some(p), None) => (
-                            ResolvedPrefix::Borrowed(p),
-                            "",
-                            Cow::Borrowed(attr_local),
-                            false,
-                        ),
+                        (Some(p), None) => {
+                            if crate::writer::is_valid_xml_ncname(p) {
+                                let safe = crate::writer::safe_xml_ncname(attr_local);
+                                let repaired = safe.as_ref() != attr_local;
+                                (ResolvedPrefix::Borrowed(p), "", safe, repaired)
+                            } else if attr_local == "xmlns" {
+                                (ResolvedPrefix::None, "", Cow::Borrowed("xmlns_"), true)
+                            } else {
+                                (
+                                    ResolvedPrefix::None,
+                                    "",
+                                    crate::writer::safe_xml_ncname(attr_local),
+                                    true,
+                                )
+                            }
+                        }
                         (_, Some(u)) if u == XML_NS => {
                             if is_root {
                                 self.root_has_xml_attrs = true;
                             }
-                            (ResolvedPrefix::Xml, u, Cow::Borrowed(attr_local), false)
+                            let safe = crate::writer::safe_xml_ncname(attr_local);
+                            let repaired = safe.as_ref() != attr_local;
+                            (ResolvedPrefix::Xml, u, safe, repaired)
                         }
                         (_, Some(u)) if u == XMLNS_NS => {
                             if attr_local == "xmlns" {
@@ -1680,7 +2262,7 @@ where
                                     ResolvedPrefix::None,
                                     "",
                                     crate::writer::safe_xml_ncname(attr_local),
-                                    false,
+                                    true,
                                 )
                             }
                         }
@@ -1699,35 +2281,39 @@ where
                             if !self.pinned_slots_buf.contains(&slot) {
                                 self.pinned_slots_buf.push(slot);
                             }
-                            (
-                                ResolvedPrefix::Slot(slot),
-                                u,
-                                Cow::Borrowed(attr_local),
-                                false,
-                            )
+                            let safe = crate::writer::safe_xml_ncname(attr_local);
+                            let repaired = safe.as_ref() != attr_local;
+                            (ResolvedPrefix::Slot(slot), u, safe, repaired)
                         }
                         (Some(p), Some(u)) => {
                             if is_relative_namespace_uri(u) {
                                 rel_uri_err = Some(u.to_owned());
                                 return;
                             }
-                            let slot = self.ns.ensure_binding(
-                                inscope_mark,
-                                &self.pinned_slots_buf,
-                                p,
-                                u,
-                                is_root,
-                                &mut self.root_ns_decls,
-                            );
+                            let slot = if crate::writer::is_valid_xml_ncname(p) {
+                                self.ns.ensure_binding(
+                                    inscope_mark,
+                                    &self.pinned_slots_buf,
+                                    p,
+                                    u,
+                                    is_root,
+                                    &mut self.root_ns_decls,
+                                )
+                            } else {
+                                self.ns.prefix_for_or_alloc(
+                                    inscope_mark,
+                                    &self.pinned_slots_buf,
+                                    u,
+                                    is_root,
+                                    &mut self.root_ns_decls,
+                                )
+                            };
                             if !self.pinned_slots_buf.contains(&slot) {
                                 self.pinned_slots_buf.push(slot);
                             }
-                            (
-                                ResolvedPrefix::Slot(slot),
-                                u,
-                                Cow::Borrowed(attr_local),
-                                false,
-                            )
+                            let safe = crate::writer::safe_xml_ncname(attr_local);
+                            let repaired = safe.as_ref() != attr_local;
+                            (ResolvedPrefix::Slot(slot), u, safe, repaired)
                         }
                         (None, Some(u)) => {
                             if is_relative_namespace_uri(u) {
@@ -1744,18 +2330,11 @@ where
                             if !self.pinned_slots_buf.contains(&slot) {
                                 self.pinned_slots_buf.push(slot);
                             }
-                            (
-                                ResolvedPrefix::Slot(slot),
-                                u,
-                                Cow::Borrowed(attr_local),
-                                false,
-                            )
+                            let safe = crate::writer::safe_xml_ncname(attr_local);
+                            let repaired = safe.as_ref() != attr_local;
+                            (ResolvedPrefix::Slot(slot), u, safe, repaired)
                         }
                     };
-
-                    if renamed_xmlns {
-                        any_renamed_xmlns = true;
-                    }
 
                     if check_ids {
                         let eff_local_str = eff_local.as_ref();
@@ -1785,7 +2364,7 @@ where
                         prefix: effective_prefix,
                         local_name: eff_local,
                         value,
-                        renamed_xmlns,
+                        repaired_name,
                     });
                 });
         }
@@ -1794,30 +2373,7 @@ where
             return Err(F::relative_ns_error(uri));
         }
 
-        // If an ordinary `xmlns` attribute was repaired to `xmlns_`, ensure it
-        // does not collide with an existing unprefixed `xmlns_` attribute on
-        // the same element before sorting.
-        if any_renamed_xmlns {
-            for i in 0..self.mutable_attrs_buf.len() {
-                if !self.mutable_attrs_buf[i].renamed_xmlns {
-                    continue;
-                }
-                let mut candidate = self.mutable_attrs_buf[i].local_name.as_ref().to_owned();
-                let mut suffix = 1usize;
-                while self.mutable_attrs_buf.iter().enumerate().any(|(j, a)| {
-                    j != i
-                        && a.ns_uri.is_empty()
-                        && matches!(a.prefix, ResolvedPrefix::None)
-                        && a.local_name.as_ref() == candidate
-                }) {
-                    candidate = format!("xmlns__{suffix}");
-                    suffix += 1;
-                }
-                if candidate != self.mutable_attrs_buf[i].local_name.as_ref() {
-                    self.mutable_attrs_buf[i].local_name = Cow::Owned(candidate);
-                }
-            }
-        }
+        self.disambiguate_mutable_attrs();
 
         if self.exclusive {
             match effective_elem_prefix {
@@ -1845,7 +2401,7 @@ where
         // Emit start tag
         self.out.push_byte(b'<');
         self.write_resolved_prefix(effective_elem_prefix)?;
-        self.out.push_name(effective_local_name.as_bytes())?;
+        self.out.push_name(safe_elem_local.as_bytes())?;
 
         let rendered_mark = self.ns.rendered_undo.len();
         self.emit_ns_decls()?;
@@ -1858,78 +2414,35 @@ where
             self.out
                 .push_name(self.mutable_attrs_buf[i].local_name.as_bytes())?;
             self.out.push_bytes(b"=\"");
-            self.out.push_escaped_attr(value)?;
+            self.out.push_escaped_attr_sanitized(value)?;
             self.out.push_byte(b'"');
             self.out.maybe_flush()?;
         }
         self.out.push_byte(b'>');
         self.out.maybe_flush()?;
 
-        // Visit children
-        let mut res = Ok(());
-        let mut child = self.doc.first_child(id);
-        while let Some(cid) = child {
-            let next = self.doc.next_sibling(cid);
-            if self.skip_node == Some(cid) {
-                child = next;
-                continue;
+        match self.doc.first_child(id) {
+            None => {
+                // Leaf element: close immediately without pushing a frame.
+                self.ns.pop_rendered(rendered_mark);
+                self.ns.pop_inscope(inscope_mark);
+                self.out.push_bytes(b"</");
+                self.write_resolved_prefix(effective_elem_prefix)?;
+                self.out.push_name(safe_elem_local.as_bytes())?;
+                self.out.push_byte(b'>');
+                self.out.maybe_flush()?;
             }
-            if let Err(e) = self.visit_mutable_child(cid) {
-                res = Err(e);
-                break;
+            Some(first_child) => {
+                stack.push(GenericFrame {
+                    next_child: Some(first_child),
+                    effective_prefix: effective_elem_prefix,
+                    effective_local: safe_elem_local,
+                    inscope_mark,
+                    rendered_mark,
+                });
             }
-            child = next;
         }
-
-        self.ns.pop_rendered(rendered_mark);
-        self.ns.pop_inscope(inscope_mark);
-        res?;
-
-        // Close tag
-        self.out.push_bytes(b"</");
-        self.write_resolved_prefix(effective_elem_prefix)?;
-        self.out.push_name(effective_local_name.as_bytes())?;
-        self.out.push_byte(b'>');
-        self.out.maybe_flush()?;
         Ok(())
-    }
-
-    #[inline(always)]
-    fn visit_mutable_child(&mut self, cid: NodeId) -> Result<(), F::Error> {
-        match self.doc.node_kind_tag_of(cid) {
-            Some(NodeKindTag::Element) => self.visit_element(cid, false),
-            Some(NodeKindTag::Text) | Some(NodeKindTag::CData) => {
-                if let Some(text) = self.doc.text_content(cid) {
-                    self.out.push_escaped_text(text)?;
-                }
-                Ok(())
-            }
-            Some(NodeKindTag::Comment) if self.with_comments => {
-                if let Some(text) = self.doc.comment_text(cid) {
-                    self.out.push_bytes(b"<!--");
-                    self.out.push_escaped_cr_only(text)?;
-                    self.out.push_bytes(b"-->");
-                    self.out.maybe_flush()?;
-                }
-                Ok(())
-            }
-            Some(NodeKindTag::ProcessingInstruction) => {
-                if let Some((target, data)) = self.doc.pi_parts(cid) {
-                    self.out.push_bytes(b"<?");
-                    self.out.push_bytes_streaming(target.as_bytes())?;
-                    if let Some(v) = data {
-                        if !v.is_empty() {
-                            self.out.push_byte(b' ');
-                            self.out.push_escaped_cr_only(v)?;
-                        }
-                    }
-                    self.out.push_bytes(b"?>");
-                    self.out.maybe_flush()?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
     }
 }
 
@@ -2814,5 +3327,297 @@ mod tests {
         exc_opts.exclusive = true;
         let (exc, _) = c14n_string(&doc, &exc_opts);
         assert_eq!(exc, "<r></r>");
+    }
+
+    // -------------------------------------------------------------------------
+    // Review round 4 regressions (7 security / DoS / complexity findings)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn programmatic_invalid_ns_prefixes_are_sanitized_consistently() {
+        // 1) Invalid declaration prefix with matching element QName cannot inject attributes
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let bad_pfx = r#"p="urn:safe" injected"#;
+        let r = doc.create_element(QName::full(bad_pfx, "urn:good", "r"));
+        doc.declare_namespace(r, Some(bad_pfx), "urn:good");
+        doc.append_child(root_id, r);
+
+        let (inc, res) = c14n_string(&doc, &default_opts());
+        assert_eq!(inc, r#"<_:r xmlns:_="urn:good"></_:r>"#);
+        assert_eq!(res.root_ns_decls, vec![("_".into(), "urn:good".into())]);
+        let reparsed = crate::parse(&inc).unwrap();
+        let rp_root = reparsed.document_element().unwrap();
+        assert_eq!(
+            reparsed.element_qname_parts(rp_root),
+            Some((Some("urn:good"), Some("_"), "r"))
+        );
+        assert!(!reparsed.has_attributes(rp_root));
+
+        let mut exc_opts = default_opts();
+        exc_opts.exclusive = true;
+        let (exc, _) = c14n_string(&doc, &exc_opts);
+        assert_eq!(exc, r#"<_:r xmlns:_="urn:good"></_:r>"#);
+
+        // 2) Multiple colliding invalid declaration prefixes disambiguate cleanly
+        let mut multi = Document::new();
+        let mroot = multi.root();
+        let mr = multi.create_element(QName::local("r"));
+        multi.declare_namespace(mr, Some("bad 1"), "urn:one");
+        multi.declare_namespace(mr, Some("bad 2"), "urn:two");
+        multi.append_child(mroot, mr);
+        let (minc, _) = c14n_string(&multi, &default_opts());
+        assert_eq!(minc, r#"<r xmlns:_="urn:one" xmlns:__1="urn:two"></r>"#);
+        assert!(crate::parse(&minc).is_ok());
+
+        // 3) Invalid prefix via `create_compact_root_element` also routes through sanitization
+        let compact_bad =
+            Document::create_compact_root_element("r", None, None, &[(bad_pfx, "urn:good")]);
+        assert!(matches!(compact_bad.storage, DocStorage::Compact(_)));
+        let (cinc, _) = c14n_string(&compact_bad, &default_opts());
+        assert_eq!(cinc, r#"<r xmlns:_="urn:good"></r>"#);
+        assert!(crate::parse(&cinc).is_ok());
+    }
+
+    #[test]
+    fn deeply_nested_compact_and_mutable_doms_do_not_overflow_stack() {
+        // 1) 8,000-level deep mutable DOM
+        let depth = 8_000usize;
+        let mut mdoc = Document::new();
+        let mut parent = mdoc.root();
+        for _ in 0..depth {
+            let el = mdoc.create_element(QName::local("a"));
+            mdoc.append_child(parent, el);
+            parent = el;
+        }
+        let mut total = 0usize;
+        mdoc.stream_c14n_chunks(&default_opts(), |chunk| -> Result<(), ()> {
+            assert!(chunk.len() <= CHUNK_CAPACITY);
+            total += chunk.len();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(total, depth * (b"<a>".len() + b"</a>".len()));
+
+        // 2) 4,000-level deep CompactTree built via repeated `import_subtree_prepend`
+        let mut cdoc = crate::parse("<a/>").unwrap();
+        let mut inner = cdoc.document_element().unwrap();
+        let unit = crate::parse("<a/>").unwrap();
+        let unit_root = unit.document_element().unwrap();
+        let cdepth = 4_000usize;
+        for _ in 1..cdepth {
+            inner = cdoc
+                .import_subtree_prepend(&unit, unit_root, inner)
+                .unwrap();
+        }
+        assert!(matches!(cdoc.storage, DocStorage::Compact(_)));
+        let mut ctotal = 0usize;
+        cdoc.stream_c14n_chunks(&default_opts(), |chunk| -> Result<(), ()> {
+            assert!(chunk.len() <= CHUNK_CAPACITY);
+            ctotal += chunk.len();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ctotal, cdepth * (b"<a>".len() + b"</a>".len()));
+    }
+
+    #[test]
+    fn programmatic_invalid_element_and_attribute_qnames_are_sanitized_and_deduped() {
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let r = doc.create_element(QName::local("bad> <evil"));
+        doc.append_child(root_id, r);
+        if let Some(elem) = doc.element_mut(r) {
+            elem.attributes.push(Attribute {
+                name: QName::local(r#"a="x" injected"#),
+                value: "v1".into(),
+            });
+            elem.attributes.push(Attribute {
+                name: QName::local("bad\tattr"),
+                value: "v2".into(),
+            });
+            elem.attributes.push(Attribute {
+                name: QName::local("z"),
+                value: "vz".into(),
+            });
+            elem.attributes.push(Attribute {
+                name: QName::local("a"),
+                value: "va".into(),
+            });
+            // Invalid local name with valid namespace must sanitize local name, keep namespace
+            elem.attributes.push(Attribute {
+                name: QName::full("p", "urn:ns", "x=\"y\" smuggle"),
+                value: "vp".into(),
+            });
+            // Colon in unprefixed local name cannot masquerade as xmlns declaration
+            elem.attributes.push(Attribute {
+                name: QName::local("xmlns:evil"),
+                value: "urn:evil".into(),
+            });
+        }
+
+        let (out, _) = c14n_string(&doc, &default_opts());
+        assert_eq!(
+            out,
+            r#"<_ xmlns:p="urn:ns" _="v1" __1="v2" __2="urn:evil" a="va" z="vz" p:_="vp"></_>"#
+        );
+        // Must re-parse cleanly as a single element with no injected attributes or elements.
+        let reparsed = crate::parse(&out).unwrap();
+        let rp_root = reparsed.document_element().unwrap();
+        assert_eq!(
+            reparsed.element_qname_parts(rp_root),
+            Some((None, None, "_"))
+        );
+        assert!(reparsed.first_child(rp_root).is_none());
+        let mut count = 0usize;
+        reparsed.for_each_attribute_full(rp_root, |_, _, _, _| count += 1);
+        assert_eq!(count, 6);
+    }
+
+    #[test]
+    fn programmatic_comments_are_sanitized_against_markup_injection() {
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let top = doc.create_comment("top --> <evil/> <!--end-");
+        let r = doc.create_element(QName::local("r"));
+        let inner = doc.create_comment("safe --> <injected/> <!--trailing\r--");
+        doc.append_child(root_id, top);
+        doc.append_child(root_id, r);
+        doc.append_child(r, inner);
+
+        let mut opts = default_opts();
+        opts.with_comments = true;
+        let (out, _) = c14n_string(&doc, &opts);
+        assert_eq!(
+            out,
+            "<!--top - -> <evil/> <!- -end- -->\n<r><!--safe - -> <injected/> <!- -trailing&#xD;- - --></r>"
+        );
+        // Must re-parse with zero injected `<evil/>` or `<injected/>` elements!
+        let reparsed = crate::parse(&out).unwrap();
+        let rp_root = reparsed.document_element().unwrap();
+        assert_eq!(
+            reparsed.element_qname_parts(rp_root),
+            Some((None, None, "r"))
+        );
+        let mut child_elems = 0usize;
+        let mut c = reparsed.first_child(rp_root);
+        while let Some(cid) = c {
+            if reparsed.node_kind_tag_of(cid) == Some(NodeKindTag::Element) {
+                child_elems += 1;
+            }
+            c = reparsed.next_sibling(cid);
+        }
+        assert_eq!(child_elems, 0);
+    }
+
+    #[test]
+    fn programmatic_pis_are_sanitized_against_markup_injection() {
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let top_xml =
+            doc.create_processing_instruction("xml", Some(Cow::Borrowed("version=\"1.0\"")));
+        let top_bad = doc.create_processing_instruction(
+            "bad?><evil/><?x",
+            Some(Cow::Borrowed("a?><injected/><?tail\rb")),
+        );
+        let r = doc.create_element(QName::local("r"));
+        let child_pi =
+            doc.create_processing_instruction("pi", Some(Cow::Borrowed("x?><smuggled/>??>\ry")));
+        doc.append_child(root_id, top_xml);
+        doc.append_child(root_id, top_bad);
+        doc.append_child(root_id, r);
+        doc.append_child(r, child_pi);
+
+        let (out, _) = c14n_string(&doc, &default_opts());
+        assert_eq!(
+            out,
+            "<?_xml version=\"1.0\"?>\n<?_ a? ><injected/><?tail&#xD;b?>\n<r><?pi x? ><smuggled/>?? >&#xD;y?></r>"
+        );
+        // Must re-parse cleanly with no injected elements!
+        let reparsed = crate::parse(&out).unwrap();
+        let rp_root = reparsed.document_element().unwrap();
+        assert_eq!(
+            reparsed.element_qname_parts(rp_root),
+            Some((None, None, "r"))
+        );
+        assert_eq!(
+            reparsed.node_kind_tag_of(reparsed.first_child(rp_root).unwrap()),
+            Some(NodeKindTag::ProcessingInstruction)
+        );
+    }
+
+    #[test]
+    fn xml_forbidden_chars_are_sanitized_in_text_attrs_ns_uris_comments_and_pis() {
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let r = doc.create_element(QName::full("p", "urn:ns\0\u{FFFE}x", "r"));
+        doc.declare_namespace(r, Some("p"), "urn:ns\0\u{FFFE}x");
+        if let Some(elem) = doc.element_mut(r) {
+            elem.attributes.push(Attribute {
+                name: QName::local("a"),
+                value: "v\0\x01\x0B\x0C\u{FFFE}\u{FFFF}ok".into(),
+            });
+        }
+        let t = doc.create_text("t\0\x08\x1F\u{FFFE}\u{FFFF}\t\n\rok");
+        let c = doc.create_comment("c\0\u{FFFE}ok");
+        let pi = doc.create_processing_instruction("p", Some(Cow::Borrowed("d\0\u{FFFF}ok")));
+        doc.append_child(root_id, r);
+        doc.append_child(r, t);
+        doc.append_child(r, c);
+        doc.append_child(r, pi);
+
+        let mut opts = default_opts();
+        opts.with_comments = true;
+        let (out, _) = c14n_string(&doc, &opts);
+        assert_eq!(
+            out,
+            concat!(
+                "<p:r xmlns:p=\"urn:ns\u{FFFD}\u{FFFD}x\" ",
+                "a=\"v\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}ok\">",
+                "t\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\t\n&#xD;ok",
+                "<!--c\u{FFFD}\u{FFFD}ok-->",
+                "<?p d\u{FFFD}\u{FFFD}ok?>",
+                "</p:r>",
+            )
+        );
+        // Every emitted character must be a valid XML 1.0 char and re-parse cleanly.
+        assert!(out.chars().all(crate::writer::is_xml_char));
+        assert!(crate::parse(&out).is_ok());
+
+        // `create_compact_root_element` with NUL in namespace URI also sanitizes.
+        let cdoc = Document::create_compact_root_element(
+            "r",
+            Some("urn:a\0b"),
+            Some("p"),
+            &[("p", "urn:a\0b")],
+        );
+        let (cout, _) = c14n_string(&cdoc, &default_opts());
+        assert_eq!(cout, "<p:r xmlns:p=\"urn:a\u{FFFD}b\"></p:r>");
+        assert!(crate::parse(&cout).is_ok());
+    }
+
+    #[test]
+    fn many_distinct_sibling_prefixes_above_64_stay_linear_and_exact() {
+        // 2,000 flat sibling elements each declaring a unique prefix (slot >= 64).
+        let n = 2_000usize;
+        let mut xml = String::with_capacity(n * 48);
+        xml.push_str("<root>");
+        for i in 0..n {
+            use std::fmt::Write;
+            let _ = write!(xml, r#"<p{i}:e xmlns:p{i}="urn:ns:{i}"/>"#);
+        }
+        xml.push_str("</root>");
+
+        let doc = crate::parse(&xml).unwrap();
+        assert!(matches!(doc.storage, DocStorage::Compact(_)));
+
+        let (inc, _) = c14n_string(&doc, &default_opts());
+        assert!(inc.starts_with(r#"<root><p0:e xmlns:p0="urn:ns:0"></p0:e>"#));
+        assert!(inc.ends_with(r#"<p1999:e xmlns:p1999="urn:ns:1999"></p1999:e></root>"#));
+
+        let mut exc_opts = default_opts();
+        exc_opts.exclusive = true;
+        let (exc, _) = c14n_string(&doc, &exc_opts);
+        assert_eq!(exc, inc);
     }
 }
