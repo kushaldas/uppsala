@@ -990,6 +990,17 @@ impl<'a> Tokenizer<'a> {
                 );
                 return self.fail(err);
             }
+            if attr_value.is_empty() {
+                let err = XmlError::namespace(
+                    format!(
+                        "Namespace prefix '{}' must not be bound to an empty URI",
+                        prefix
+                    ),
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
             if ns_decls.iter().any(|(p, _)| &**p == prefix) {
                 let err = XmlError::well_formedness(
                     format!("Duplicate attribute: {}", attr_name),
@@ -1169,16 +1180,18 @@ impl<'a> Tokenizer<'a> {
                 }
             };
             let val_start = pos + 1;
-            let (adv, needs_val) = crate::simd::scan_attr_delimiters(&bytes[val_start..], quote);
-            let val_end = val_start + adv;
-
             let ab = attr_name.as_bytes();
             let is_xmlns = ab.len() >= 5
                 && ab[0] == b'x'
                 && ab.starts_with(b"xmlns")
                 && (ab.len() == 5 || ab[5] == b':');
 
-            if val_end < bytes.len() && bytes[val_end] == quote && !needs_val {
+            // Fast path: `scan_attr_clean` only succeeds when the attribute
+            // value is pure printable ASCII (no `&`, `<`, `\t`, `\n`, `\r`,
+            // control chars, or non-ASCII), so literal whitespace always falls
+            // through to XML 1.0 §3.3.3 normalization.
+            if let Some(adv) = crate::simd::scan_attr_clean(&bytes[val_start..], quote) {
+                let val_end = val_start + adv;
                 pos = val_end + 1;
                 if is_xmlns {
                     self.cursor.pos = pos;

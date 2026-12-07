@@ -14,8 +14,13 @@ use crate::error::{XmlError, XmlResult};
 pub(crate) type EntityMap = HashMap<String, String>;
 
 /// Cache of already-validated entity expansion results.
-/// Key: entity name, Value: expanded text.
-pub(crate) type EntityCache = HashMap<String, String>;
+///
+/// Maps entity name to `(expanded_text, has_raw_lt)`, where `has_raw_lt` is
+/// `true` if the entity's replacement text (before resolving predefined
+/// entities such as `&lt;`) contains a literal `<` character, which is
+/// forbidden inside attribute values by XML 1.0 §3.1 (WFC: No `<` in
+/// Attribute Values).
+pub(crate) type EntityCache = HashMap<String, (String, bool)>;
 
 /// Default maximum element-nesting depth.
 ///
@@ -642,24 +647,116 @@ fn charge_entity_budget_at_cursor(
     }
 }
 
-/// Parse a quoted attribute value (handles both `"` and `'`).
-/// Uses lazy allocation: returns Borrowed if no entities/special chars found.
+/// Parse a quoted literal value inside an XML declaration (`version`,
+/// `encoding`, `standalone`).
+///
+/// Per XML 1.0 §2.8 (`VersionInfo`, `EncodingDecl`, `SDDecl`), XML declaration
+/// pseudo-attribute values are literal strings, not markup `AttValue`s: they
+/// must not expand character or entity references and must not apply attribute
+/// whitespace normalization.
 fn parse_quoted_value<'a>(cursor: &mut Cursor<'a>) -> XmlResult<Cow<'a, str>> {
-    // Standalone call site (no surrounding DTD entities): use a fresh budget
-    // with the default cap so well-formed values without references parse
-    // exactly as before.
-    let mut budget = DEFAULT_MAX_ENTITY_EXPANSION;
-    parse_quoted_value_with_entities(
-        cursor,
-        &EntityMap::default(),
-        &mut EntityCache::default(),
-        &mut budget,
-    )
+    let quote = match cursor.peek_byte() {
+        Some(b'"') => b'"',
+        Some(b'\'') => b'\'',
+        _ => {
+            return Err(XmlError::parse(
+                "Expected quote character",
+                cursor.line(),
+                cursor.column(),
+            ));
+        }
+    };
+    cursor.pos += 1;
+    let start = cursor.pos;
+    let bytes = cursor.input.as_bytes();
+    let Some(rel_end) = crate::simd::find_byte(&bytes[start..], quote) else {
+        return Err(XmlError::UnexpectedEof);
+    };
+    let end = start + rel_end;
+    let val = &cursor.input[start..end];
+    cursor.pos = end + 1;
+    Ok(Cow::Borrowed(val))
 }
 
-/// Parse a quoted attribute value with entity resolution.
-/// Returns Cow::Borrowed when no entity/char references are encountered,
-/// Cow::Owned when allocation is needed.
+/// Return `true` if `s` contains any literal XML whitespace character (`\t`,
+/// `\n`, `\r`) that XML 1.0 §3.3.3 requires normalizing to `#x20` (`' '`) in
+/// attribute values.
+#[inline]
+fn has_attr_ws_to_normalize(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r'))
+}
+
+/// Append literal attribute text to `out`, applying XML 1.0 §2.11 end-of-line
+/// normalization (`\r\n` and standalone `\r` -> `\n`) followed by XML 1.0
+/// §3.3.3 attribute-value normalization (`\t`, `\n`, `\r` -> `#x20`).
+///
+/// In particular, a literal `\r\n` pair normalizes to a single space `' '`.
+#[inline]
+fn push_normalized_attr_literal(chunk: &str, out: &mut String) {
+    let bytes = chunk.as_bytes();
+    let mut i = 0;
+    let mut start = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\t' | b'\n' => {
+                if i > start {
+                    out.push_str(&chunk[start..i]);
+                }
+                out.push(' ');
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                if i > start {
+                    out.push_str(&chunk[start..i]);
+                }
+                out.push(' ');
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&chunk[start..]);
+    }
+}
+
+/// Append expanded general-entity replacement text to an attribute value per
+/// XML 1.0 §3.3.3: every `#x9`, `#xA`, and `#xD` character in the replacement
+/// text becomes a space `#x20` (end-of-line normalization of the entity
+/// literal already happened during `<!ENTITY>` parsing, so an `\r\n` pair
+/// produced by `&#xD;&#xA;` in the entity value yields two spaces).
+#[inline]
+fn push_normalized_attr_entity_text(text: &str, out: &mut String) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut start = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\t' | b'\n' | b'\r') {
+            if i > start {
+                out.push_str(&text[start..i]);
+            }
+            out.push(' ');
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
+}
+
+/// Parse a quoted attribute value with XML 1.0 §3.3.3 normalization and
+/// character/entity reference resolution.
+///
+/// Returns `Cow::Borrowed` when no references or whitespace normalization are
+/// needed, and `Cow::Owned` otherwise.
 pub(crate) fn parse_quoted_value_with_entities<'a>(
     cursor: &mut Cursor<'a>,
     entities: &EntityMap,
@@ -690,7 +787,8 @@ pub(crate) fn parse_quoted_value_with_entities<'a>(
         return Err(XmlError::UnexpectedEof);
     }
     // The scan stopped at the first occurrence of quote, '&', or '<'.
-    // If it's the closing quote, return the borrowed slice directly.
+    // If it's the closing quote, validate chars and normalize any literal
+    // whitespace (\t, \n, \r\n, \r -> ' ') per XML 1.0 §3.3.3.
     if bytes[fast_end] == qb {
         let text = &cursor.input[start..fast_end];
         if has_non_ascii_or_control {
@@ -705,13 +803,31 @@ pub(crate) fn parse_quoted_value_with_entities<'a>(
             }
         }
         cursor.pos = fast_end + 1; // +1 for closing quote
-        return Ok(Cow::Borrowed(text));
+        if !has_attr_ws_to_normalize(text) {
+            return Ok(Cow::Borrowed(text));
+        }
+        let mut normalized = String::with_capacity(text.len());
+        push_normalized_attr_literal(text, &mut normalized);
+        return Ok(Cow::Owned(normalized));
     }
 
-    // Slow path: copy what we have so far, then keep using bulk scans between
-    // references. Attribute-heavy documents spend most of their time here.
+    // Slow path: validate any non-ASCII / control characters already scanned
+    // before the first `&` or `<` (XML 1.0 §2.2 Char production), then copy
+    // the normalized prefix and keep using bulk scans between references.
+    let prefix = &cursor.input[start..fast_end];
+    if has_non_ascii_or_control {
+        for c in prefix.chars() {
+            if !is_xml_char(c) {
+                return Err(XmlError::well_formedness(
+                    format!("Invalid XML character U+{:04X}", c as u32),
+                    cursor.line(),
+                    cursor.column(),
+                ));
+            }
+        }
+    }
     let mut value = String::with_capacity((fast_end - start).saturating_add(32));
-    value.push_str(&cursor.input[start..fast_end]);
+    push_normalized_attr_literal(prefix, &mut value);
     cursor.advance(fast_end - cursor.pos);
 
     loop {
@@ -736,7 +852,7 @@ pub(crate) fn parse_quoted_value_with_entities<'a>(
                     }
                 }
             }
-            value.push_str(chunk);
+            push_normalized_attr_literal(chunk, &mut value);
             cursor.advance(scan_pos - scan_start);
         }
 
@@ -747,7 +863,14 @@ pub(crate) fn parse_quoted_value_with_entities<'a>(
                 break;
             }
             Some(b'&') => {
-                parse_reference_into(cursor, entities, entity_cache, budget, &mut value)?;
+                parse_reference_into_impl(
+                    cursor,
+                    entities,
+                    entity_cache,
+                    budget,
+                    &mut value,
+                    true,
+                )?;
             }
             Some(b'<') => {
                 return Err(XmlError::well_formedness(
@@ -786,14 +909,35 @@ pub(crate) fn parse_reference_with_entities(
 }
 
 /// Parse a character or entity reference and append its replacement text into
-/// an existing buffer. This avoids per-reference `String` allocations on the
-/// hot predefined-entity and numeric-character-reference paths.
+/// an existing buffer (element-content context). This avoids per-reference
+/// `String` allocations on the hot predefined-entity and numeric-character-
+/// reference paths.
 pub(crate) fn parse_reference_into(
     cursor: &mut Cursor,
     entities: &EntityMap,
     entity_cache: &mut EntityCache,
     budget: &mut usize,
     out: &mut String,
+) -> XmlResult<()> {
+    parse_reference_into_impl(cursor, entities, entity_cache, budget, out, false)
+}
+
+/// Core reference parser shared by element content (`in_attr == false`) and
+/// attribute values (`in_attr == true`).
+///
+/// In attribute context:
+/// - Direct character references (`&#...;`) are appended verbatim without
+///   whitespace normalization (XML 1.0 §3.3.3).
+/// - Custom general entity references reject replacement text containing
+///   literal `<` (XML 1.0 §3.1 WFC: No `<` in Attribute Values) and normalize
+///   `#x9`, `#xA`, `#xD` in the expanded text to `#x20` (XML 1.0 §3.3.3).
+fn parse_reference_into_impl(
+    cursor: &mut Cursor,
+    entities: &EntityMap,
+    entity_cache: &mut EntityCache,
+    budget: &mut usize,
+    out: &mut String,
+    in_attr: bool,
 ) -> XmlResult<()> {
     let bytes = cursor.input.as_bytes();
     if bytes.get(cursor.pos) != Some(&b'&') {
@@ -923,9 +1067,20 @@ pub(crate) fn parse_reference_into(
         // Charge the cached length against the budget — this is the
         // F-02 (quadratic blow-up) defence: one large entity
         // referenced N times becomes N * len bytes.
-        if let Some(cached) = entity_cache.get(&*name) {
+        if let Some((cached, has_raw_lt)) = entity_cache.get(&*name) {
+            if in_attr && *has_raw_lt {
+                return Err(XmlError::well_formedness(
+                    "Entity replacement text in attribute value must not contain '<'",
+                    cursor.line(),
+                    cursor.column(),
+                ));
+            }
             charge_entity_budget_at_cursor(budget, cached.len(), cursor)?;
-            out.push_str(cached);
+            if in_attr {
+                push_normalized_attr_entity_text(cached, out);
+            } else {
+                out.push_str(cached);
+            }
             return Ok(());
         }
         if let Some(value) = entities.get(&*name) {
@@ -947,10 +1102,22 @@ pub(crate) fn parse_reference_into(
                 cursor.line(),
                 cursor.column(),
             )?;
+            let has_raw_lt = validation_text.contains('<');
+            if in_attr && has_raw_lt {
+                return Err(XmlError::well_formedness(
+                    "Entity replacement text in attribute value must not contain '<'",
+                    cursor.line(),
+                    cursor.column(),
+                ));
+            }
             validate_entity_as_content(&validation_text, entities, cursor.line(), cursor.column())?;
             // Cache the result for subsequent references
-            entity_cache.insert(name.to_string(), expanded.clone());
-            out.push_str(&expanded);
+            entity_cache.insert(name.to_string(), (expanded.clone(), has_raw_lt));
+            if in_attr {
+                push_normalized_attr_entity_text(&expanded, out);
+            } else {
+                out.push_str(&expanded);
+            }
             Ok(())
         } else {
             Err(XmlError::well_formedness(
@@ -1203,7 +1370,41 @@ fn validate_entity_as_content(
     }
 }
 
-/// Parse a comment (`<!-- ... -->`).
+/// Normalize XML 1.0 §2.11 end-of-line sequences (`\r\n` and standalone `\r`)
+/// to a single `\n`.
+///
+/// Returns `s` borrowed without allocating when no `\r` byte is present.
+#[inline]
+fn normalize_line_endings<'a>(s: Cow<'a, str>) -> Cow<'a, str> {
+    let bytes = s.as_bytes();
+    let Some(first_cr) = crate::simd::find_byte(bytes, b'\r') else {
+        return s;
+    };
+    let mut out = String::with_capacity(bytes.len());
+    out.push_str(&s[..first_cr]);
+    let mut i = first_cr;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push('\n');
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            if let Some(rel) = crate::simd::find_byte(&bytes[i..], b'\r') {
+                i += rel;
+                out.push_str(&s[start..i]);
+            } else {
+                out.push_str(&s[start..]);
+                break;
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Parse a comment (`<!-- ... -->`), applying XML 1.0 §2.11 line-end normalization.
 pub(crate) fn parse_comment<'a>(cursor: &mut Cursor<'a>) -> XmlResult<Cow<'a, str>> {
     cursor.expect("<!--")?;
     let content = cursor.read_until("-->")?;
@@ -1233,7 +1434,7 @@ pub(crate) fn parse_comment<'a>(cursor: &mut Cursor<'a>) -> XmlResult<Cow<'a, st
             ));
         }
     }
-    Ok(content)
+    Ok(normalize_line_endings(content))
 }
 
 /// Parse a processing instruction (`<?target data?>`).
@@ -1277,7 +1478,7 @@ pub(crate) fn parse_pi<'a>(cursor: &mut Cursor<'a>) -> XmlResult<ProcessingInstr
     }
     Ok(ProcessingInstruction {
         target,
-        data: Some(data),
+        data: Some(normalize_line_endings(data)),
     })
 }
 
@@ -2030,14 +2231,16 @@ fn parse_att_value_in_dtd(
                 // document-level `entity_budget` so a runaway internal subset
                 // (e.g. many ATTLIST defaults each referencing a near-budget
                 // entity) cannot bypass the cap by allocating fresh budgets
-                // per declaration.
-                let resolved = parse_reference_with_entities(
+                // per declaration. Enforce attribute-value rules (no raw `<`
+                // from general entities, XML 1.0 §3.1).
+                parse_reference_into_impl(
                     cursor,
                     entities,
                     &mut EntityCache::default(),
                     entity_budget,
+                    &mut value,
+                    true,
                 )?;
-                value.push_str(&resolved);
             }
             Some('<') => {
                 return Err(XmlError::well_formedness(
@@ -2226,6 +2429,15 @@ fn parse_entity_value(cursor: &mut Cursor) -> XmlResult<String> {
                     cursor.column(),
                 ));
             }
+            Some('\r') => {
+                // XML 1.0 §2.11: normalize literal CRLF and standalone CR in
+                // the entity declaration to a single LF before entity storage.
+                cursor.advance_char();
+                if cursor.peek() == Some('\n') {
+                    cursor.advance_char();
+                }
+                value.push('\n');
+            }
             Some(c) => {
                 if !is_xml_char(c) {
                     return Err(XmlError::well_formedness(
@@ -2305,7 +2517,8 @@ fn parse_notation_decl(cursor: &mut Cursor) -> XmlResult<()> {
     Ok(())
 }
 
-/// Parse a CDATA section. Returns borrowed slice (CDATA never has entity expansion).
+/// Parse a CDATA section, applying XML 1.0 §2.11 line-end normalization.
+/// Returns a borrowed slice when no `\r` normalization is needed.
 pub(crate) fn parse_cdata<'a>(cursor: &mut Cursor<'a>) -> XmlResult<Cow<'a, str>> {
     cursor.expect("<![CDATA[")?;
     let content = cursor.read_until("]]>")?;
@@ -2319,7 +2532,7 @@ pub(crate) fn parse_cdata<'a>(cursor: &mut Cursor<'a>) -> XmlResult<Cow<'a, str>
             ));
         }
     }
-    Ok(content)
+    Ok(normalize_line_endings(content))
 }
 
 #[cfg(test)]

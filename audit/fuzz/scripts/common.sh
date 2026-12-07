@@ -13,6 +13,7 @@ ALL_TARGETS=(
   fuzz_pull
   fuzz_roundtrip
   fuzz_serialize
+  fuzz_c14n
   fuzz_dom_mutate
   fuzz_xpath
   fuzz_transform
