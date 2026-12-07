@@ -5914,7 +5914,9 @@ mod tests {
 
     #[test]
     fn compact_c14n_reconciles_prefixed_qnames_with_invalid_local_start_char() {
-        // Regression test for fuzz_c14n crash-19b5cfdea2851387eb65592da01909b5c823db47:
+        // Regression test for fuzz_c14n crashes:
+        // - crash-19b5cfdea2851387eb65592da01909b5c823db47 (`<paa xml:-s='An'/>`)
+        // - crash-3852abf0b830526d0e9c5323999ab0de8f4d13cb (`<paa xml:.s='An'/>`)
         // XML 1.0 Name scanning leniently accepts prefixed names whose local part
         // starts with a NameChar that is not an NCNameStartChar (e.g. `-`, `.`,
         // `0`-`9`, U+00B7, U+0300..=U+036F, U+203F..=U+2040). Both the AVX2
@@ -5922,9 +5924,10 @@ mod tests {
         // compact and mutable C14N (and `to_xml()`) agree and reach a one-pass
         // fixpoint.
         let cases = [
-            // Exact crash pattern (single-quoted generic attr path) & double-quoted blk path
+            // Exact crash patterns (single-quoted generic attr path) & double-quoted blk path
             ("<paa xml:-s='An'/>", r#"<paa xml:_="An"></paa>"#),
             (r#"<paa xml:-s="An"/>"#, r#"<paa xml:_="An"></paa>"#),
+            ("<paa xml:.s='An'/>", r#"<paa xml:_="An"></paa>"#),
             // Prefixed attributes with ASCII and Unicode non-NCNameStartChar local starts
             (
                 r#"<r xmlns:p="urn:p" p:-a="1"/>"#,
