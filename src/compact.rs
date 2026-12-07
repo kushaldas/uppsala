@@ -2489,19 +2489,38 @@ impl<'a> CompactParser<'a> {
     }
 
     /// Clear `tree.compact_serializable` when a leniently accepted element or
-    /// attribute QName has a leading colon (`:foo`), trailing colon (`foo:`),
-    /// or multiple colons (`a:b:c`), so both `to_xml()` and C14N route through
-    /// the full NCName-sanitizing / namespace-reconciling path (ADR 0015).
+    /// attribute QName is not a valid Namespaces in XML 1.0 QName: leading
+    /// colon (`:foo`), trailing colon (`foo:`), multiple colons (`a:b:c`), or
+    /// a local part whose first character is a `NameChar` but not an
+    /// `NCNameStartChar` (e.g. `xml:-s`, `p:0`, `p:.a`, `p:·a`).
+    /// This ensures both `to_xml()` and C14N route through the full
+    /// NCName-sanitizing / namespace-reconciling path (ADR 0015).
     #[inline(always)]
     fn mark_if_anomalous_qname(&mut self, bytes: &[u8], start: usize, len: usize, colon_off: u16) {
         if colon_off == COLON_NONE {
             if len > 0 && (bytes[start] == b':' || bytes[start + len - 1] == b':') {
                 self.tree.compact_serializable = false;
             }
-        } else if crate::simd::find_byte(&bytes[start + colon_off as usize + 1..start + len], b':')
-            .is_some()
-        {
-            self.tree.compact_serializable = false;
+        } else {
+            let local_start = start + colon_off as usize + 1;
+            if local_start >= start + len {
+                self.tree.compact_serializable = false;
+                return;
+            }
+            let first = bytes[local_start];
+            let local_start_ok = if first < 0x80 {
+                (first | 0x20).wrapping_sub(b'a') < 26 || first == b'_'
+            } else {
+                self.cursor.input[local_start..]
+                    .chars()
+                    .next()
+                    .is_some_and(crate::writer::is_ncname_start_char)
+            };
+            if !local_start_ok
+                || crate::simd::find_byte(&bytes[local_start + 1..start + len], b':').is_some()
+            {
+                self.tree.compact_serializable = false;
+            }
         }
     }
 
