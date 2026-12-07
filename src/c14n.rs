@@ -5939,10 +5939,7 @@ mod tests {
                 r#"<outer><paa xml:.s="An"/></outer>"#,
                 r#"<outer><paa xml:_="An"></paa></outer>"#,
             ),
-            (
-                "<outer><xml:-e/></outer>",
-                "<outer><xml:_></xml:_></outer>",
-            ),
+            ("<outer><xml:-e/></outer>", "<outer><xml:_></xml:_></outer>"),
             (
                 r#"<outer xmlns:p="urn:p"><p:-e/><paa p:.a="1" p:0b="2"/></outer>"#,
                 r#"<outer xmlns:p="urn:p"><p:_></p:_><paa p:_="1" p:__1="2"></paa></outer>"#,
