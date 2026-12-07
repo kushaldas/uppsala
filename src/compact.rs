@@ -765,10 +765,13 @@ impl<'a> CompactTree<'a> {
             return false;
         }
         let owned = self.owned_strings.as_str();
-        let mut scope: Vec<(&str, u16)> = Vec::new();
+        let mut scope_map: crate::fasthash::FastHashMap<&str, u16> =
+            crate::fasthash::FastHashMap::default();
+        let mut scope_undo: Vec<(&str, Option<u16>)> = Vec::new();
+        let mut elem_seen_pfx: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
-        // Populate destination ancestor scope outermost-first so reverse lookup
-        // always resolves the innermost binding.
+        // Populate destination ancestor scope outermost-first so innermost
+        // bindings overwrite outer ones in `scope_map`.
         if let Some(pid) = parent_idx {
             let mut ancestors = Vec::new();
             let mut cur = pid;
@@ -782,19 +785,14 @@ impl<'a> CompactTree<'a> {
             }
             for &anc in ancestors.iter().rev() {
                 for &d in self.elem_ns_decls(anc as u32, self.nodes[anc]) {
-                    scope.push((d.prefix_in(dst_input, owned), d.ns_id));
+                    scope_map.insert(d.prefix_in(dst_input, owned), d.ns_id);
                 }
             }
         }
 
         #[inline]
-        fn resolve(scope: &[(&str, u16)], pfx: &str) -> u16 {
-            for &(p, ns) in scope.iter().rev() {
-                if p == pfx {
-                    return ns;
-                }
-            }
-            NS_NONE
+        fn resolve(scope_map: &crate::fasthash::FastHashMap<&str, u16>, pfx: &str) -> u16 {
+            scope_map.get(pfx).copied().unwrap_or(NS_NONE)
         }
 
         enum Step {
@@ -827,16 +825,31 @@ impl<'a> CompactTree<'a> {
 
         while let Some(step) = stack.pop() {
             match step {
-                Step::Exit(mark) => scope.truncate(mark),
+                Step::Exit(mark) => {
+                    while scope_undo.len() > mark {
+                        let (pfx, prev) = scope_undo.pop().unwrap();
+                        if let Some(ns) = prev {
+                            scope_map.insert(pfx, ns);
+                        } else {
+                            scope_map.remove(pfx);
+                        }
+                    }
+                }
                 Step::Enter(nid) => {
                     let n = self.nodes[nid];
                     if n.kind != KIND_ELEMENT {
                         continue;
                     }
-                    let mark = scope.len();
+                    let mark = scope_undo.len();
 
                     if (n.flags & FLAG_HAS_NS_DECLS) != 0 {
-                        for &d in self.elem_ns_decls(nid as u32, n) {
+                        let decls = self.elem_ns_decls(nid as u32, n);
+                        let use_set = decls.len() > 8;
+                        if use_set {
+                            elem_seen_pfx.clear();
+                            elem_seen_pfx.reserve(decls.len());
+                        }
+                        for &d in decls {
                             let pfx = d.prefix_in(dst_input, owned);
                             let uri = if d.ns_id == NS_NONE {
                                 ""
@@ -856,10 +869,16 @@ impl<'a> CompactTree<'a> {
                             {
                                 return true;
                             }
-                            if scope[mark..].iter().any(|&(p, _)| p == pfx) {
+                            let dup = if use_set {
+                                !elem_seen_pfx.insert(pfx)
+                            } else {
+                                scope_undo[mark..].iter().any(|&(p, _)| p == pfx)
+                            };
+                            if dup {
                                 return true;
                             }
-                            scope.push((pfx, d.ns_id));
+                            let prev = scope_map.insert(pfx, d.ns_id);
+                            scope_undo.push((pfx, prev));
                         }
                     }
 
@@ -873,7 +892,7 @@ impl<'a> CompactTree<'a> {
                         if !crate::writer::is_valid_xml_ncname(raw) {
                             return true;
                         }
-                        if n.ns_id != resolve(&scope, "") {
+                        if n.ns_id != resolve(&scope_map, "") {
                             return true;
                         }
                     } else {
@@ -892,7 +911,7 @@ impl<'a> CompactTree<'a> {
                             }
                         } else if pfx == "xmlns"
                             || n.ns_id == NS_NONE
-                            || resolve(&scope, pfx) != n.ns_id
+                            || resolve(&scope_map, pfx) != n.ns_id
                         {
                             return true;
                         }
@@ -942,7 +961,7 @@ impl<'a> CompactTree<'a> {
                                     || a_pfx == "xmlns"
                                     || !crate::writer::is_valid_xml_ncname(a_pfx)
                                     || !crate::writer::is_valid_xml_ncname(a_local)
-                                    || resolve(&scope, a_pfx) != a_ns
+                                    || resolve(&scope_map, a_pfx) != a_ns
                                 {
                                     return true;
                                 }

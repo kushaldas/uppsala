@@ -6709,4 +6709,37 @@ mod dom_tests {
         assert!(bad.is_compact());
         assert!(bad.can_have_bare_name_under_default_ns());
     }
+
+    #[test]
+    fn compact_import_many_root_namespace_decls_stays_linear() {
+        use std::fmt::Write;
+
+        let n = 10_000usize;
+        let mut src_xml = String::with_capacity(n * 32);
+        src_xml.push_str("<s");
+        for i in 0..n {
+            let _ = write!(src_xml, r#" xmlns:p{i:05}="urn:n{}""#, i % 64);
+        }
+        src_xml.push_str("><p00000:c p09999:k=\"1\"/></s>");
+
+        let src = Parser::new().parse(&src_xml).unwrap();
+        assert!(src.is_compact());
+        let src_root = src.document_element().unwrap();
+        let mut dst = Parser::new().parse("<dst/>").unwrap();
+        let dst_root = dst.document_element().unwrap();
+        dst.import_subtree_prepend(&src, src_root, dst_root)
+            .unwrap();
+        assert!(dst.is_compact());
+        assert!(!dst.can_have_bare_name_under_default_ns());
+
+        // Duplicate declarations on a compact root still invalidate compact serialization.
+        let dup = Document::create_compact_root_element(
+            "r",
+            None,
+            None,
+            &[("p", "urn:a"), ("p", "urn:b")],
+        );
+        assert!(dup.is_compact());
+        assert!(dup.can_have_bare_name_under_default_ns());
+    }
 }

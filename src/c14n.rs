@@ -112,6 +112,11 @@ pub struct C14nStreamResult {
 pub enum C14nStreamError<E> {
     /// Canonical XML 1.0 forbids relative namespace URIs (W3C C14N 1.0 §2.1, §4.7).
     RelativeNamespaceUri(String),
+    /// Canonical XML 1.0 requires DTD processing (default attributes, tokenized
+    /// attribute normalization, external subsets, and markup-producing entity
+    /// expansions) that Uppsala's non-validating parser does not preserve in
+    /// the DOM.
+    UnsupportedDtd,
     /// Error returned by the caller-supplied chunk callback.
     Callback(E),
 }
@@ -122,6 +127,12 @@ impl<E: std::fmt::Display> std::fmt::Display for C14nStreamError<E> {
             Self::RelativeNamespaceUri(uri) => {
                 write!(f, "Canonical XML 1.0 forbids relative namespace URI: {uri}")
             }
+            Self::UnsupportedDtd => {
+                write!(
+                    f,
+                    "Canonical XML 1.0 over documents with a DOCTYPE/DTD is unsupported"
+                )
+            }
             Self::Callback(err) => std::fmt::Display::fmt(err, f),
         }
     }
@@ -130,10 +141,24 @@ impl<E: std::fmt::Display> std::fmt::Display for C14nStreamError<E> {
 impl<E: std::error::Error + 'static> std::error::Error for C14nStreamError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::RelativeNamespaceUri(_) => None,
+            Self::RelativeNamespaceUri(_) | Self::UnsupportedDtd => None,
             Self::Callback(err) => Some(err),
         }
     }
+}
+
+/// Normalize an attribute/ID value by replacing XML 1.0 forbidden characters
+/// (`!writer::is_xml_char`) with U+FFFD, borrowing `s` with zero allocation
+/// when all characters are valid XML 1.0 characters.
+#[inline]
+fn sanitize_xml_value<'a>(s: &'a str) -> Cow<'a, str> {
+    if s.bytes()
+        .all(|b| (0x20..0x80).contains(&b) || b == b'\t' || b == b'\n' || b == b'\r')
+        || s.chars().all(crate::writer::is_xml_char)
+    {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(s.chars().map(crate::writer::sanitized_xml_char).collect())
 }
 
 /// Returns `true` if `uri` is a non-empty relative namespace URI (i.e. lacks an
@@ -339,14 +364,11 @@ fn sort_attrs(attrs: &mut [C14nAttr<'_>]) {
 /// Effective prefix chosen for an element or attribute on the reconciling
 /// generic walker path.
 #[derive(Clone, Copy)]
-enum ResolvedPrefix<'a> {
+enum ResolvedPrefix {
     /// Unprefixed name (either no namespace or element in default namespace).
     None,
     /// Implicit `xml:` prefix (`http://www.w3.org/XML/1998/namespace`).
     Xml,
-    /// Valid prefix borrowed directly from the DOM without a namespace URI
-    /// (e.g. non-namespace-aware documents).
-    Borrowed(&'a str),
     /// Prefix interned at the given slot index in [`PrefixTable`].
     Slot(usize),
 }
@@ -355,7 +377,7 @@ enum ResolvedPrefix<'a> {
 /// collision disambiguation and canonical sorting.
 struct MutableC14nAttr<'a> {
     ns_uri: Cow<'a, str>,
-    prefix: ResolvedPrefix<'a>,
+    prefix: ResolvedPrefix,
     local_name: Cow<'a, str>,
     value: &'a str,
     /// `true` when `local_name` was synthesized or repaired from an invalid
@@ -502,6 +524,12 @@ struct PrefixTable<'a> {
     /// programmatic URI contains XML 1.0 forbidden characters).
     sanitized_uris: Vec<String>,
     sanitized_uri_map: Option<FastHashMap<String, usize>>,
+    /// Single-entry MRU cache of `(ptr, len) -> normalized NsUri` so elements
+    /// sharing one namespace URI validate it once with zero map lookups.
+    last_norm_uri: Option<((usize, usize), NsUri<'a>)>,
+    /// Multi-URI cache keyed by stable `'a`-lived slice identity `(ptr, len)`
+    /// (lazily created when more than one distinct URI is normalized).
+    norm_uri_cache: Option<FastHashMap<(usize, usize), NsUri<'a>>>,
     no_decl_mask: u64,
     /// Sparse list of slots `>= 64` that currently need a declaration emitted.
     pending_high: Vec<usize>,
@@ -538,6 +566,8 @@ impl<'a> PrefixTable<'a> {
             rendered,
             sanitized_uris: Vec::new(),
             sanitized_uri_map: None,
+            last_norm_uri: None,
+            norm_uri_cache: None,
             no_decl_mask: u64::MAX,
             pending_high: Vec::new(),
             high_pending_pos: Vec::new(),
@@ -584,34 +614,66 @@ impl<'a> PrefixTable<'a> {
 
     /// Normalize a namespace URI by replacing XML 1.0 forbidden characters with
     /// U+FFFD before binding, collision detection, and canonical sorting.
+    ///
+    /// Results are cached by stable `'a`-lived slice identity `(ptr, len)` so
+    /// shared namespace URIs across many elements/attributes are validated once.
     #[inline]
     fn normalize_uri(&mut self, uri: &'a str) -> NsUri<'a> {
-        if uri.bytes().all(|b| (0x20..0x80).contains(&b))
+        let key = (uri.as_ptr() as usize, uri.len());
+        if let Some((last_key, last_val)) = self.last_norm_uri {
+            if last_key == key {
+                return last_val;
+            }
+        }
+        if let Some(ref map) = self.norm_uri_cache {
+            if let Some(&cached) = map.get(&key) {
+                self.last_norm_uri = Some((key, cached));
+                return cached;
+            }
+        }
+
+        let res = if uri.bytes().all(|b| (0x20..0x80).contains(&b))
             || uri.chars().all(crate::writer::is_xml_char)
         {
-            return NsUri::Borrowed(uri);
-        }
-        let sanitized: String = uri.chars().map(crate::writer::sanitized_xml_char).collect();
-        if let Some(ref map) = self.sanitized_uri_map {
-            if let Some(&idx) = map.get(&sanitized) {
-                return NsUri::Interned(idx);
-            }
-        } else if let Some(idx) = self.sanitized_uris.iter().position(|s| s == &sanitized) {
-            return NsUri::Interned(idx);
-        }
-        let idx = self.sanitized_uris.len();
-        self.sanitized_uris.push(sanitized);
-        if let Some(ref mut map) = self.sanitized_uri_map {
-            map.insert(self.sanitized_uris[idx].clone(), idx);
-        } else if self.sanitized_uris.len() > 16 {
+            NsUri::Borrowed(uri)
+        } else {
+            let sanitized: String = uri.chars().map(crate::writer::sanitized_xml_char).collect();
+            let idx = if let Some(ref map) = self.sanitized_uri_map {
+                map.get(&sanitized).copied()
+            } else {
+                self.sanitized_uris.iter().position(|s| s == &sanitized)
+            };
+            let idx = match idx {
+                Some(i) => i,
+                None => {
+                    let i = self.sanitized_uris.len();
+                    self.sanitized_uris.push(sanitized);
+                    if let Some(ref mut map) = self.sanitized_uri_map {
+                        map.insert(self.sanitized_uris[i].clone(), i);
+                    } else if self.sanitized_uris.len() > 16 {
+                        let mut map = FastHashMap::default();
+                        map.reserve(self.sanitized_uris.len());
+                        for (j, s) in self.sanitized_uris.iter().enumerate() {
+                            map.insert(s.clone(), j);
+                        }
+                        self.sanitized_uri_map = Some(map);
+                    }
+                    i
+                }
+            };
+            NsUri::Interned(idx)
+        };
+
+        if let Some(ref mut map) = self.norm_uri_cache {
+            map.insert(key, res);
+        } else if let Some((prev_key, prev_val)) = self.last_norm_uri {
             let mut map = FastHashMap::default();
-            map.reserve(self.sanitized_uris.len());
-            for (i, s) in self.sanitized_uris.iter().enumerate() {
-                map.insert(s.clone(), i);
-            }
-            self.sanitized_uri_map = Some(map);
+            map.insert(prev_key, prev_val);
+            map.insert(key, res);
+            self.norm_uri_cache = Some(map);
         }
-        NsUri::Interned(idx)
+        self.last_norm_uri = Some((key, res));
+        res
     }
 
     /// Look up the interned slot index for `prefix` (`""` -> `Some(0)`).
@@ -1476,7 +1538,10 @@ impl<'doc> Document<'doc> {
     /// bounded chunks (at most 256 KiB) without materializing `NodeKind` views
     /// or allocating a whole-document byte buffer.
     ///
-    /// Returns [`C14nStreamError::RelativeNamespaceUri`] if any canonicalized
+    /// Returns [`C14nStreamError::UnsupportedDtd`] if the document carries a
+    /// DOCTYPE/DTD declaration (whose default attributes, attribute types,
+    /// external subsets, or markup-producing entities are not preserved in the
+    /// DOM), [`C14nStreamError::RelativeNamespaceUri`] if any canonicalized
     /// element or attribute uses a relative namespace URI, or
     /// [`C14nStreamError::Callback`] if `on_chunk` returns an error.
     pub fn stream_c14n_chunks<E>(
@@ -1484,6 +1549,10 @@ impl<'doc> Document<'doc> {
         opts: &C14nStreamOptions<'_>,
         on_chunk: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<C14nStreamResult, C14nStreamError<E>> {
+        if self.doctype.is_some() {
+            return Err(C14nStreamError::UnsupportedDtd);
+        }
+
         let mut incl: Vec<&str> = Vec::with_capacity(opts.inclusive_prefixes.len());
         if opts.exclusive {
             for &p in opts.inclusive_prefixes {
@@ -1503,12 +1572,17 @@ impl<'doc> Document<'doc> {
         }
 
         let track_ids = !opts.id_attrs.is_empty();
-        let mut seen_ids: HashSet<&str> = HashSet::new();
+        let mut seen_ids: HashSet<Cow<'_, str>> = HashSet::new();
         let mut duplicate_id: Option<String> = None;
         if track_ids {
             for &id_val in opts.initial_ids {
-                if !seen_ids.insert(id_val) && duplicate_id.is_none() {
-                    duplicate_id = Some(id_val.to_owned());
+                let norm = sanitize_xml_value(id_val);
+                if seen_ids.contains(&norm) {
+                    if duplicate_id.is_none() {
+                        duplicate_id = Some(norm.into_owned());
+                    }
+                } else {
+                    seen_ids.insert(norm);
                 }
             }
         }
@@ -1520,7 +1594,10 @@ impl<'doc> Document<'doc> {
             include_top_level_misc: opts.include_top_level_misc,
             inclusive_prefixes: &incl,
             skip_node: opts.skip_node,
-            skip_idx: opts.skip_node.map_or(IDX_NONE, |n| n.0 as u32),
+            skip_idx: opts
+                .skip_node
+                .and_then(|n| u32::try_from(n.0).ok())
+                .unwrap_or(IDX_NONE),
             id_attrs: opts.id_attrs,
             track_ids,
             id_first_bytes,
@@ -1533,6 +1610,8 @@ impl<'doc> Document<'doc> {
             duplicate_id,
             ns: PrefixTable::new(),
             ns_decls_buf: Vec::with_capacity(16),
+            ns_decl_seen: Vec::new(),
+            ns_decl_epoch: 1,
             attrs_buf: Vec::with_capacity(16),
             mutable_attrs_buf: Vec::new(),
             pinned_slots_buf: Vec::new(),
@@ -1569,7 +1648,7 @@ struct CompactFrame<'a> {
 /// generic C14N walker.
 struct GenericFrame<'a> {
     next_child: Option<NodeId>,
-    effective_prefix: ResolvedPrefix<'a>,
+    effective_prefix: ResolvedPrefix,
     effective_local: Cow<'a, str>,
     inscope_mark: usize,
     rendered_mark: usize,
@@ -1590,7 +1669,7 @@ struct C14nWalker<'a, 'doc, 'p, F> {
     track_ids: bool,
     id_first_bytes: [bool; 256],
     expected_root_id: Option<&'p str>,
-    seen_ids: HashSet<&'p str>,
+    seen_ids: HashSet<Cow<'p, str>>,
     root_elem: Option<NodeId>,
     root_ns_decls: RootNsDecls,
     root_id_matched: bool,
@@ -1598,6 +1677,10 @@ struct C14nWalker<'a, 'doc, 'p, F> {
     duplicate_id: Option<String>,
     ns: PrefixTable<'a>,
     ns_decls_buf: Vec<(usize, NsUri<'a>)>,
+    /// Generation-tagged per-slot membership array for O(1) deduplication in
+    /// `maybe_add_decl_slot` during Exclusive C14N.
+    ns_decl_seen: Vec<u32>,
+    ns_decl_epoch: u32,
     attrs_buf: Vec<C14nAttr<'a>>,
     mutable_attrs_buf: Vec<MutableC14nAttr<'a>>,
     pinned_slots_buf: Vec<usize>,
@@ -1609,9 +1692,23 @@ where
     'a: 'p,
 {
     #[inline(always)]
+    fn clear_ns_decls(&mut self) {
+        self.ns_decls_buf.clear();
+        self.ns_decl_epoch = self.ns_decl_epoch.wrapping_add(1);
+        if self.ns_decl_epoch == 0 {
+            self.ns_decl_seen.fill(0);
+            self.ns_decl_epoch = 1;
+        }
+    }
+
+    #[inline(always)]
     fn maybe_add_decl_slot(&mut self, slot: usize) {
         if let Some(uri) = self.ns.needed_decl(slot) {
-            if !self.ns_decls_buf.iter().any(|&(s, _)| s == slot) {
+            if slot >= self.ns_decl_seen.len() {
+                self.ns_decl_seen.resize(self.ns.prefixes.len(), 0);
+            }
+            if self.ns_decl_seen[slot] != self.ns_decl_epoch {
+                self.ns_decl_seen[slot] = self.ns_decl_epoch;
                 self.ns_decls_buf.push((slot, uri));
             }
         }
@@ -1629,6 +1726,23 @@ where
     }
 
     #[inline(always)]
+    fn record_id_value(&mut self, value: &'a str, is_root: bool) {
+        let norm = sanitize_xml_value(value);
+        if is_root && self.expected_root_id == Some(norm.as_ref()) {
+            self.root_id_matched = true;
+        }
+        if self.track_ids {
+            if self.seen_ids.contains(&norm) {
+                if self.duplicate_id.is_none() {
+                    self.duplicate_id = Some(norm.into_owned());
+                }
+            } else {
+                self.seen_ids.insert(norm);
+            }
+        }
+    }
+
+    #[inline(always)]
     fn record_id_attr(&mut self, ns_uri: &str, attr_local: &str, value: &'a str, is_root: bool) {
         let is_id = if ns_uri.is_empty() {
             let b0 = attr_local.as_bytes().first().copied().unwrap_or(0);
@@ -1639,12 +1753,7 @@ where
             false
         };
         if is_id {
-            if is_root && self.expected_root_id == Some(value) {
-                self.root_id_matched = true;
-            }
-            if self.track_ids && !self.seen_ids.insert(value) && self.duplicate_id.is_none() {
-                self.duplicate_id = Some(value.to_owned());
-            }
+            self.record_id_value(value, is_root);
         }
     }
 
@@ -1691,15 +1800,11 @@ where
     }
 
     #[inline(always)]
-    fn write_resolved_prefix(&mut self, prefix: ResolvedPrefix<'a>) -> Result<(), F::Error> {
+    fn write_resolved_prefix(&mut self, prefix: ResolvedPrefix) -> Result<(), F::Error> {
         match prefix {
             ResolvedPrefix::None => {}
             ResolvedPrefix::Xml => {
                 self.out.push_bytes(b"xml:");
-            }
-            ResolvedPrefix::Borrowed(p) => {
-                self.out.push_name(p.as_bytes())?;
-                self.out.push_byte(b':');
             }
             ResolvedPrefix::Slot(slot) => {
                 let p = self.ns.prefixes[slot].as_ref();
@@ -1713,11 +1818,10 @@ where
     }
 
     #[inline(always)]
-    fn resolved_prefix_str(&self, prefix: ResolvedPrefix<'a>) -> &str {
+    fn resolved_prefix_str(&self, prefix: ResolvedPrefix) -> &str {
         match prefix {
             ResolvedPrefix::None => "",
             ResolvedPrefix::Xml => "xml",
-            ResolvedPrefix::Borrowed(p) => p,
             ResolvedPrefix::Slot(slot) => self.ns.prefixes[slot].as_ref(),
         }
     }
@@ -1925,7 +2029,7 @@ where
 
         if attr_len == 0 {
             // Ultra-fast path: 0 attributes (50%+ of SAML elements)
-            self.ns_decls_buf.clear();
+            self.clear_ns_decls();
             if self.exclusive {
                 self.maybe_add_decl(elem_prefix);
                 for &p in self.inclusive_prefixes {
@@ -1977,7 +2081,7 @@ where
                 self.record_id_attr(ns_uri, a_local, a_val, is_root);
             }
 
-            self.ns_decls_buf.clear();
+            self.clear_ns_decls();
             if self.exclusive {
                 self.maybe_add_decl(elem_prefix);
                 if let Some(p) = a_pfx {
@@ -2007,7 +2111,7 @@ where
             self.out.maybe_flush()?;
         } else {
             // General path: >= 2 attributes
-            self.ns_decls_buf.clear();
+            self.clear_ns_decls();
             self.attrs_buf.clear();
 
             for &a in t.elem_attrs(n) {
@@ -2458,14 +2562,14 @@ where
         let elem_prefix = raw_elem_prefix.filter(|p| !p.is_empty());
         let safe_elem_local = crate::writer::safe_xml_ncname(raw_local_name);
 
-        self.ns_decls_buf.clear();
+        self.clear_ns_decls();
         self.mutable_attrs_buf.clear();
         self.pinned_slots_buf.clear();
         let mut next_alloc_ns = 0usize;
 
         // Reconcile the element's QName with the in-scope namespace bindings
         // (matching `plan_element_namespaces` and name sanitization in `src/dom.rs`).
-        let effective_elem_prefix: ResolvedPrefix<'a> = match (elem_prefix, elem_ns) {
+        let effective_elem_prefix: ResolvedPrefix = match (elem_prefix, elem_ns) {
             (None, None) => {
                 if self.ns.inscope[0].is_some() {
                     self.ns.push_inscope("", "");
@@ -2486,7 +2590,22 @@ where
             }
             (Some(p), None) => {
                 if crate::writer::is_valid_xml_ncname(p) {
-                    ResolvedPrefix::Borrowed(p)
+                    if let Some(slot) = self
+                        .ns
+                        .lookup(p)
+                        .filter(|&slot| self.ns.inscope[slot].is_some())
+                    {
+                        self.pinned_slots_buf.push(slot);
+                        ResolvedPrefix::Slot(slot)
+                    } else {
+                        if self.ns.inscope[0].is_some() {
+                            self.ns.push_inscope("", "");
+                            if is_root {
+                                self.root_ns_decls.record("", "");
+                            }
+                        }
+                        ResolvedPrefix::None
+                    }
                 } else {
                     if self.ns.inscope[0].is_some() {
                         self.ns.push_inscope("", "");
@@ -2587,7 +2706,7 @@ where
                     let attr_ns = raw_ns_uri.filter(|u| !u.is_empty());
                     let attr_pfx = raw_prefix.filter(|p| !p.is_empty());
                     let (effective_prefix, eff_ns_uri, eff_local, repaired_name): (
-                        ResolvedPrefix<'a>,
+                        ResolvedPrefix,
                         Cow<'a, str>,
                         Cow<'a, str>,
                         bool,
@@ -2622,14 +2741,37 @@ where
                         }
                         (Some(p), None) => {
                             if crate::writer::is_valid_xml_ncname(p) {
-                                let safe = crate::writer::safe_xml_ncname(attr_local);
-                                let repaired = safe.as_ref() != attr_local;
-                                (
-                                    ResolvedPrefix::Borrowed(p),
-                                    Cow::Borrowed(""),
-                                    safe,
-                                    repaired,
-                                )
+                                if let Some((slot, bound_uri)) = self
+                                    .ns
+                                    .lookup(p)
+                                    .and_then(|slot| self.ns.inscope[slot].map(|u| (slot, u)))
+                                {
+                                    if !self.pinned_slots_buf.contains(&slot) {
+                                        self.pinned_slots_buf.push(slot);
+                                    }
+                                    let safe = crate::writer::safe_xml_ncname(attr_local);
+                                    let repaired = safe.as_ref() != attr_local;
+                                    (
+                                        ResolvedPrefix::Slot(slot),
+                                        self.ns.uri_cow(bound_uri),
+                                        safe,
+                                        repaired,
+                                    )
+                                } else if attr_local == "xmlns" {
+                                    (
+                                        ResolvedPrefix::None,
+                                        Cow::Borrowed(""),
+                                        Cow::Borrowed("xmlns_"),
+                                        true,
+                                    )
+                                } else {
+                                    (
+                                        ResolvedPrefix::None,
+                                        Cow::Borrowed(""),
+                                        crate::writer::safe_xml_ncname(attr_local),
+                                        true,
+                                    )
+                                }
                             } else if attr_local == "xmlns" {
                                 (
                                     ResolvedPrefix::None,
@@ -2797,13 +2939,7 @@ where
                     }
                 };
                 if is_id {
-                    if is_root && self.expected_root_id == Some(value) {
-                        self.root_id_matched = true;
-                    }
-                    if self.track_ids && !self.seen_ids.insert(value) && self.duplicate_id.is_none()
-                    {
-                        self.duplicate_id = Some(value.to_owned());
-                    }
+                    self.record_id_value(value, is_root);
                 }
             }
         }
@@ -2812,13 +2948,11 @@ where
             match effective_elem_prefix {
                 ResolvedPrefix::None => self.maybe_add_decl_slot(0),
                 ResolvedPrefix::Xml => {}
-                ResolvedPrefix::Borrowed(p) => self.maybe_add_decl(p),
                 ResolvedPrefix::Slot(slot) => self.maybe_add_decl_slot(slot),
             }
             for i in 0..self.mutable_attrs_buf.len() {
                 match self.mutable_attrs_buf[i].prefix {
                     ResolvedPrefix::None | ResolvedPrefix::Xml => {}
-                    ResolvedPrefix::Borrowed(p) => self.maybe_add_decl(p),
                     ResolvedPrefix::Slot(slot) => self.maybe_add_decl_slot(slot),
                 }
             }
@@ -4110,8 +4244,14 @@ mod tests {
         // spaces when included in an attribute value.
         let ent_xml = "<!DOCTYPE r [<!ENTITY ws \"x\ty\nz\r\nw&#x9;v\">]><r a=\"&ws;\"/>";
         let ent_doc = crate::parse(ent_xml).unwrap();
-        let (ent_out, _) = c14n_string(&ent_doc, &default_opts());
-        assert_eq!(ent_out, r#"<r a="x y z w v"></r>"#);
+        let ent_root = ent_doc.document_element().unwrap();
+        assert_eq!(ent_doc.get_attribute(ent_root, "a"), Some("x y z w v"));
+        assert_eq!(
+            ent_doc
+                .stream_c14n_chunks(&default_opts(), |_| -> Result<(), ()> { Ok(()) })
+                .unwrap_err(),
+            C14nStreamError::UnsupportedDtd
+        );
 
         // XML 1.0 §3.1 WFC: No `<` in Attribute Values — custom entities whose
         // replacement text contains literal `<` (directly or via char ref in
@@ -4133,8 +4273,14 @@ mod tests {
 
         let ok_lt = "<!DOCTYPE r [<!ENTITY safe \"&lt;\">]><r a=\"&lt;&#60;&safe;\"/>";
         let ok_doc = crate::parse(ok_lt).unwrap();
-        let (ok_out, _) = c14n_string(&ok_doc, &default_opts());
-        assert_eq!(ok_out, r#"<r a="&lt;&lt;&lt;"></r>"#);
+        let ok_root = ok_doc.document_element().unwrap();
+        assert_eq!(ok_doc.get_attribute(ok_root, "a"), Some("<<<"));
+        assert_eq!(
+            ok_doc
+                .stream_c14n_chunks(&default_opts(), |_| -> Result<(), ()> { Ok(()) })
+                .unwrap_err(),
+            C14nStreamError::UnsupportedDtd
+        );
     }
 
     #[test]
@@ -4613,5 +4759,285 @@ mod tests {
                 .len(),
             n + 2
         );
+    }
+
+    #[test]
+    fn dtd_dependent_documents_are_rejected_in_c14n() {
+        for xml in [
+            r#"<!DOCTYPE r [<!ATTLIST r a CDATA "v">]><r/>"#,
+            r#"<!DOCTYPE r [<!ATTLIST r a NMTOKENS #IMPLIED>]><r a="  x   y  "/>"#,
+            r#"<!DOCTYPE r [<!ENTITY e "<child/>">]><r>&e;</r>"#,
+            r#"<!DOCTYPE r SYSTEM "ext.dtd"><r/>"#,
+        ] {
+            let compact = crate::parse(xml).unwrap();
+            let mut emitted = false;
+            let res = compact.stream_c14n_chunks(&default_opts(), |_| -> Result<(), ()> {
+                emitted = true;
+                Ok(())
+            });
+            assert_eq!(
+                res.unwrap_err(),
+                C14nStreamError::UnsupportedDtd,
+                "compact C14N must reject DTD-dependent input: {xml}"
+            );
+            assert!(!emitted, "must not emit bytes before rejecting DTD: {xml}");
+
+            let mut mutable = compact.clone();
+            let _ = mutable.element_mut(mutable.document_element().unwrap());
+            let mres = mutable.stream_c14n_chunks(&default_opts(), |_| -> Result<(), ()> {
+                emitted = true;
+                Ok(())
+            });
+            assert_eq!(
+                mres.unwrap_err(),
+                C14nStreamError::UnsupportedDtd,
+                "mutable C14N must reject DTD-dependent input: {xml}"
+            );
+            assert!(!emitted);
+        }
+    }
+
+    #[test]
+    fn prefix_only_qnames_resolve_in_scope_namespace_for_sorting_ids_and_unbound() {
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let r = doc.create_element(QName::local("r"));
+        doc.append_child(root_id, r);
+        if let Some(el) = doc.element_mut(r) {
+            el.namespace_declarations.push(("p".into(), "urn:x".into()));
+            // Prefix-only attribute with `p` bound in scope (`urn:x`) must sort
+            // AFTER unqualified `z`, not as unqualified.
+            el.attributes.push(Attribute {
+                name: QName {
+                    prefix: Some("p".into()),
+                    namespace_uri: None,
+                    local_name: "a".into(),
+                },
+                value: "1".into(),
+            });
+            // Prefix-only `p:ID` resolves to `urn:x`, so it must NOT be treated
+            // as an unqualified `ID` attribute.
+            el.attributes.push(Attribute {
+                name: QName {
+                    prefix: Some("p".into()),
+                    namespace_uri: None,
+                    local_name: "ID".into(),
+                },
+                value: "not-an-id".into(),
+            });
+            el.attributes.push(Attribute {
+                name: QName::local("z"),
+                value: "2".into(),
+            });
+            // Unbound prefix-only attribute must drop the unbound prefix rather
+            // than emit unparseable XML.
+            el.attributes.push(Attribute {
+                name: QName {
+                    prefix: Some("unbound".into()),
+                    namespace_uri: None,
+                    local_name: "b".into(),
+                },
+                value: "3".into(),
+            });
+        }
+        // Bound and unbound prefix-only child elements under a default namespace.
+        let c_bound = doc.create_element(QName {
+            prefix: Some("p".into()),
+            namespace_uri: None,
+            local_name: "bound".into(),
+        });
+        let c_unbound = doc.create_element(QName {
+            prefix: Some("unbound".into()),
+            namespace_uri: None,
+            local_name: "leaf".into(),
+        });
+        doc.append_child(r, c_bound);
+        doc.append_child(r, c_unbound);
+
+        let mut opts = default_opts();
+        opts.id_attrs = &["ID"];
+        opts.expected_root_id = Some("not-an-id");
+
+        let (inc, res) = c14n_string(&doc, &opts);
+        assert_eq!(
+            inc,
+            r#"<r xmlns:p="urn:x" b="3" z="2" p:ID="not-an-id" p:a="1"><p:bound></p:bound><leaf></leaf></r>"#
+        );
+        assert!(
+            !res.root_id_matched,
+            "namespaced p:ID must not match unqualified id_attrs"
+        );
+
+        let reparsed = crate::parse(&inc).unwrap();
+        let (second, _) = c14n_string(&reparsed, &default_opts());
+        assert_eq!(inc, second, "output must be a one-pass C14N fixpoint");
+
+        // Exclusive C14N must recognize `p` as visibly utilized via prefix-only `p:a`.
+        let mut exc_opts = default_opts();
+        exc_opts.exclusive = true;
+        let (exc, _) = c14n_string(&doc, &exc_opts);
+        assert_eq!(exc, inc);
+    }
+
+    #[test]
+    fn id_values_with_forbidden_xml_chars_are_normalized_for_duplicates_and_root_match() {
+        // 1) Mutable IDs `id\0` and `id\u{FFFD}` both serialize as `id\u{FFFD}`:
+        //    duplicate detection must detect the collision, `expected_root_id`
+        //    must NOT match raw `"id\0"` (absent from output), and MUST match
+        //    the emitted `"id\u{FFFD}"`.
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let r = doc.create_element(QName::local("r"));
+        let c = doc.create_element(QName::local("c"));
+        if let Some(el) = doc.element_mut(r) {
+            el.attributes.push(Attribute {
+                name: QName::local("ID"),
+                value: "id\0".into(),
+            });
+        }
+        if let Some(el) = doc.element_mut(c) {
+            el.attributes.push(Attribute {
+                name: QName::local("ID"),
+                value: "id\u{FFFD}".into(),
+            });
+        }
+        doc.append_child(root_id, r);
+        doc.append_child(r, c);
+
+        let mut raw_opts = default_opts();
+        raw_opts.id_attrs = &["ID"];
+        raw_opts.expected_root_id = Some("id\0");
+        let (out, res_raw) = c14n_string(&doc, &raw_opts);
+        assert_eq!(out, "<r ID=\"id\u{FFFD}\"><c ID=\"id\u{FFFD}\"></c></r>");
+        assert!(
+            !res_raw.root_id_matched,
+            "root_id_matched must not match raw value absent from emitted output"
+        );
+        assert_eq!(res_raw.duplicate_id.as_deref(), Some("id\u{FFFD}"));
+
+        let mut norm_opts = default_opts();
+        norm_opts.id_attrs = &["ID"];
+        norm_opts.expected_root_id = Some("id\u{FFFD}");
+        let (_, res_norm) = c14n_string(&doc, &norm_opts);
+        assert!(res_norm.root_id_matched);
+        assert_eq!(res_norm.duplicate_id.as_deref(), Some("id\u{FFFD}"));
+
+        // 2) Seeded `initial_ids` containing a forbidden char must also collide
+        //    with the normalized ID emitted by the document.
+        let mut seed_doc = Document::new();
+        let sr = seed_doc.create_element(QName::local("r"));
+        if let Some(el) = seed_doc.element_mut(sr) {
+            el.attributes.push(Attribute {
+                name: QName::local("ID"),
+                value: "seed\u{FFFD}".into(),
+            });
+        }
+        seed_doc.append_child(seed_doc.root(), sr);
+        let mut seed_opts = default_opts();
+        seed_opts.id_attrs = &["ID"];
+        seed_opts.initial_ids = &["seed\0"];
+        let (_, seed_res) = c14n_string(&seed_doc, &seed_opts);
+        assert_eq!(seed_res.duplicate_id.as_deref(), Some("seed\u{FFFD}"));
+    }
+
+    #[test]
+    fn generic_walker_caches_shared_large_namespace_uri_validation() {
+        // 2,000 elements + attributes on the generic/mutable walker sharing one
+        // 256 KiB borrowed namespace URI (both valid and forbidden-char variants).
+        let big_valid = format!("urn:{}", "a".repeat(256 * 1024));
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let r = doc.create_element(QName::full("p", big_valid.as_str(), "r"));
+        doc.declare_namespace(r, Some("p"), big_valid.as_str());
+        doc.append_child(root_id, r);
+        for i in 0..2_000usize {
+            let e = doc.create_element(QName::full("p", big_valid.as_str(), "e"));
+            if let Some(el) = doc.element_mut(e) {
+                el.attributes.push(Attribute {
+                    name: QName::full("p", big_valid.as_str(), "k"),
+                    value: i.to_string().into(),
+                });
+            }
+            doc.append_child(r, e);
+        }
+        let (out, _) = c14n_string(&doc, &default_opts());
+        assert!(out.starts_with("<p:r xmlns:p=\"urn:aaa"));
+        assert!(out.ends_with(r#"<p:e p:k="1999"></p:e></p:r>"#));
+
+        let big_bad = format!("urn:{}\0", "b".repeat(128 * 1024));
+        let mut bad_doc = Document::new();
+        let br = bad_doc.create_element(QName::full("p", big_bad.as_str(), "r"));
+        bad_doc.declare_namespace(br, Some("p"), big_bad.as_str());
+        bad_doc.append_child(bad_doc.root(), br);
+        for _ in 0..500usize {
+            let e = bad_doc.create_element(QName::full("p", big_bad.as_str(), "e"));
+            bad_doc.append_child(br, e);
+        }
+        let (bout, _) = c14n_string(&bad_doc, &default_opts());
+        assert!(bout.contains("\u{FFFD}\"><p:e>"));
+    }
+
+    #[test]
+    fn skip_node_above_u32_max_does_not_truncate_and_exclude_compact_nodes() {
+        let compact = crate::parse("<r><child/></r>").unwrap();
+        assert!(matches!(compact.storage, DocStorage::Compact(_)));
+        let mut mutable = compact.clone();
+        let _ = mutable.element_mut(mutable.document_element().unwrap());
+        assert!(matches!(mutable.storage, DocStorage::Mutable(_)));
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            for raw in [(1usize << 32) + 1, (1usize << 32) + 2, usize::MAX] {
+                let mut opts = default_opts();
+                opts.skip_node = Some(NodeId::new(raw));
+                let (cout, _) = c14n_string(&compact, &opts);
+                let (mout, _) = c14n_string(&mutable, &opts);
+                assert_eq!(cout, "<r><child></child></r>", "compact skip_node={raw}");
+                assert_eq!(
+                    cout, mout,
+                    "compact vs mutable mismatch for skip_node={raw}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exclusive_c14n_many_required_prefixes_and_inclusive_list_stay_linear() {
+        use std::fmt::Write;
+
+        // Compact path: 5,000 declared prefixes, 500 distinct prefixed
+        // attributes (within CompactNode's 10-bit per-element attr cap), plus a
+        // 10,000-entry InclusiveNamespaces PrefixList with duplicates.
+        let n_decls = 5_000usize;
+        let n_attrs = 500usize;
+        let mut xml = String::with_capacity(n_decls * 32 + n_attrs * 20);
+        xml.push_str("<r");
+        for i in 0..n_decls {
+            let _ = write!(xml, r#" xmlns:p{i:04}="urn:n{}""#, i % 64);
+        }
+        for i in 0..n_attrs {
+            let _ = write!(xml, r#" p{i:04}:a{i:04}="1""#);
+        }
+        xml.push_str("/>");
+
+        let compact = crate::parse(&xml).unwrap();
+        assert!(matches!(compact.storage, DocStorage::Compact(_)));
+        let mut mutable = compact.clone();
+        let _ = mutable.element_mut(mutable.document_element().unwrap());
+
+        let incl_owned: Vec<String> = (0..n_decls).map(|i| format!("p{i:04}")).collect();
+        let mut incl_refs: Vec<&str> = incl_owned.iter().map(String::as_str).collect();
+        // Repeat prefixes to exercise deduplication across a large PrefixList too.
+        incl_refs.extend(incl_owned.iter().map(String::as_str));
+
+        let mut opts = default_opts();
+        opts.exclusive = true;
+        opts.inclusive_prefixes = &incl_refs;
+
+        let (cout, _) = c14n_string(&compact, &opts);
+        let (mout, _) = c14n_string(&mutable, &opts);
+        assert_eq!(cout, mout);
+        assert!(cout.starts_with(r#"<r xmlns:p0000="urn:n0""#));
+        assert!(cout.contains(r#" xmlns:p4999="urn:n7""#));
     }
 }
