@@ -2445,6 +2445,9 @@ impl<'a> Document<'a> {
         id: NodeId,
         inherit_ns: bool,
     ) -> Option<(Document<'static>, NodeId)> {
+        if !self.is_linkable_node(id) {
+            return None;
+        }
         if let DocStorage::Compact(src_t) = &self.storage {
             let extra = if inherit_ns {
                 self.inherited_ns_nearest_first(id)
@@ -2487,6 +2490,10 @@ impl<'a> Document<'a> {
     /// ancestor namespaces on the imported root and optionally appending it as
     /// the last child of `append_to`. Uses compact-to-compact flat copy when
     /// both documents are compact.
+    ///
+    /// Returns `None` without mutating or promoting `self` if `src_id` is not
+    /// an importable node or if `append_to` is not a valid container node
+    /// (document or element) in `self`.
     pub fn import_subtree_with_ns(
         &mut self,
         src: &Document<'_>,
@@ -2494,6 +2501,14 @@ impl<'a> Document<'a> {
         inherit_ns: bool,
         append_to: Option<NodeId>,
     ) -> Option<NodeId> {
+        if let Some(pid) = append_to {
+            if !self.is_valid_parent_node(pid) {
+                return None;
+            }
+        }
+        if !src.is_linkable_node(src_id) {
+            return None;
+        }
         let extra = if inherit_ns {
             src.inherited_ns_nearest_first(src_id)
         } else {
@@ -2538,12 +2553,19 @@ impl<'a> Document<'a> {
     /// Preserves any namespace declarations inherited from ancestors of
     /// `src_id` in `src` (redeclaring them on the imported root) so prefixes
     /// remain bound after prepending into `self`.
+    ///
+    /// Returns `None` without mutating or promoting `self` if `parent` is not
+    /// a valid container node (document or element) in `self` or if `src_id`
+    /// is not an importable node in `src`.
     pub fn import_subtree_prepend(
         &mut self,
         src: &Document<'_>,
         src_id: NodeId,
         parent: NodeId,
     ) -> Option<NodeId> {
+        if !self.is_valid_parent_node(parent) || !src.is_linkable_node(src_id) {
+            return None;
+        }
         let extra = src.inherited_ns_nearest_first(src_id);
         let dst_input = self.input;
         if let (DocStorage::Compact(dst_t), DocStorage::Compact(src_t)) =
@@ -2591,16 +2613,17 @@ impl<'a> Document<'a> {
             Some(pid) if self.node_kind_tag(pid) == Some(KIND_ELEMENT) => {}
             _ => return Vec::new(),
         }
-        let mut seen: Vec<&str> = Vec::new();
-        self.for_each_ns_decl(id, |p, _| seen.push(p));
+        let mut seen: FastHashSet<&str> = FastHashSet::default();
+        self.for_each_ns_decl(id, |p, _| {
+            seen.insert(p);
+        });
         let mut out: Vec<(&str, &str)> = Vec::new();
         while let Some(anc) = parent {
             if self.node_kind_tag(anc) != Some(KIND_ELEMENT) {
                 break;
             }
             self.for_each_ns_decl(anc, |p, u| {
-                if !seen.contains(&p) {
-                    seen.push(p);
+                if seen.insert(p) {
                     out.push((p, u));
                 }
             });
@@ -2635,11 +2658,15 @@ impl<'a> Document<'a> {
             return Vec::new();
         }
         let mut scope: Vec<(&str, &str)> = Vec::new();
+        let mut index: FastHashMap<&str, usize> = FastHashMap::default();
         let mut visit = |aid: NodeId| {
             self.for_each_ns_decl(aid, |p, u| {
-                match scope.iter_mut().find(|(sp, _)| *sp == p) {
-                    Some(slot) => slot.1 = u,
-                    None => scope.push((p, u)),
+                if let Some(&slot) = index.get(p) {
+                    scope[slot].1 = u;
+                } else {
+                    let slot = scope.len();
+                    scope.push((p, u));
+                    index.insert(p, slot);
                 }
             });
         };
@@ -2650,8 +2677,10 @@ impl<'a> Document<'a> {
             visit(chain[i]);
         }
         if self.has_own_ns_decls(id) {
-            let mut own: Vec<&str> = Vec::new();
-            self.for_each_ns_decl(id, |p, _| own.push(p));
+            let mut own: FastHashSet<&str> = FastHashSet::default();
+            self.for_each_ns_decl(id, |p, _| {
+                own.insert(p);
+            });
             scope.retain(|(p, _)| !own.contains(p));
         }
         scope
@@ -3659,6 +3688,13 @@ impl<'a> Document<'a> {
 
     fn valid_node_id(&self, id: NodeId) -> bool {
         id.0 < self.node_count()
+    }
+
+    /// True when `id` denotes a valid container node (`Document` or `Element`)
+    /// that can accept imported child subtrees.
+    #[inline]
+    fn is_valid_parent_node(&self, id: NodeId) -> bool {
+        matches!(self.node_kind_tag(id), Some(KIND_DOCUMENT | KIND_ELEMENT))
     }
 
     /// True when `id` denotes a node that participates in the sibling-linked
@@ -6741,5 +6777,180 @@ mod dom_tests {
         );
         assert!(dup.is_compact());
         assert!(dup.can_have_bare_name_under_default_ns());
+    }
+
+    #[test]
+    fn import_subtree_rejects_invalid_parent_without_mutating_or_promoting() {
+        // Regression for PR #80 round 8: an invalid `parent` (out-of-range,
+        // leaf node, or virtual attribute node) must return `None` without
+        // mutating the destination or promoting a compact tree to `Mutable`.
+        let src_compact = Parser::new()
+            .parse(r#"<src xmlns:p="urn:p"><p:item/></src>"#)
+            .unwrap();
+        let src_item = src_compact
+            .first_child(src_compact.document_element().unwrap())
+            .unwrap();
+
+        let mut src_mut = Document::new();
+        let sm_root = src_mut.create_element(QName::local("m"));
+        src_mut.append_child(src_mut.root(), sm_root);
+
+        let mut dst = Parser::new().parse(r#"<dst a="1">hello</dst>"#).unwrap();
+        assert!(dst.is_compact());
+        let before_xml = dst.to_xml();
+        let before_count = dst.node_count();
+        let dst_root = dst.document_element().unwrap();
+        let dst_text = dst.first_child(dst_root).unwrap();
+        let bad_parent = NodeId(999_999);
+
+        // Out-of-range parent on compact destination (compact source & mutable source).
+        assert_eq!(
+            dst.import_subtree_prepend(&src_compact, src_item, bad_parent),
+            None
+        );
+        assert!(dst.is_compact());
+        assert_eq!(dst.node_count(), before_count);
+        assert_eq!(dst.to_xml(), before_xml);
+
+        assert_eq!(
+            dst.import_subtree_prepend(&src_mut, sm_root, bad_parent),
+            None
+        );
+        assert!(dst.is_compact());
+        assert_eq!(dst.node_count(), before_count);
+        assert_eq!(dst.to_xml(), before_xml);
+
+        assert_eq!(
+            dst.import_subtree_with_ns(&src_compact, src_item, true, Some(bad_parent)),
+            None
+        );
+        assert!(dst.is_compact());
+        assert_eq!(dst.node_count(), before_count);
+        assert_eq!(dst.to_xml(), before_xml);
+
+        // Leaf text node as parent must also be rejected without promotion.
+        assert_eq!(
+            dst.import_subtree_prepend(&src_compact, src_item, dst_text),
+            None
+        );
+        assert!(dst.is_compact());
+        assert_eq!(dst.node_count(), before_count);
+        assert_eq!(dst.to_xml(), before_xml);
+
+        assert_eq!(
+            dst.import_subtree_with_ns(&src_compact, src_item, false, Some(dst_text)),
+            None
+        );
+        assert!(dst.is_compact());
+        assert_eq!(dst.node_count(), before_count);
+        assert_eq!(dst.to_xml(), before_xml);
+
+        // Invalid `src_id` (out-of-range or Document root) must not promote `dst`.
+        assert_eq!(
+            dst.import_subtree_prepend(&src_compact, NodeId(999_999), dst_root),
+            None
+        );
+        assert_eq!(
+            dst.import_subtree_prepend(&src_compact, src_compact.root(), dst_root),
+            None
+        );
+        assert!(dst.is_compact());
+        assert_eq!(dst.node_count(), before_count);
+        assert_eq!(dst.to_xml(), before_xml);
+
+        // Virtual XPath attribute node as parent must be rejected without mutating `dst`.
+        dst.prepare_xpath();
+        let attr_id = dst.get_attribute_nodes(dst_root)[0];
+        let after_xpath_count = dst.node_count();
+        assert!(dst.is_compact());
+        assert_eq!(
+            dst.import_subtree_prepend(&src_compact, src_item, attr_id),
+            None
+        );
+        assert_eq!(
+            dst.import_subtree_with_ns(&src_compact, src_item, true, Some(attr_id)),
+            None
+        );
+        assert!(dst.is_compact());
+        assert_eq!(dst.node_count(), after_xpath_count);
+        assert_eq!(dst.to_xml(), before_xml);
+
+        // Mutable destination with out-of-range parent must not leak orphan nodes.
+        let mut dst_mut = Document::new();
+        let dm_root = dst_mut.create_element(QName::local("dm"));
+        dst_mut.append_child(dst_mut.root(), dm_root);
+        let dm_count = dst_mut.node_count();
+        assert_eq!(
+            dst_mut.import_subtree_prepend(&src_compact, src_item, bad_parent),
+            None
+        );
+        assert_eq!(
+            dst_mut.import_subtree_with_ns(&src_compact, src_item, true, Some(bad_parent)),
+            None
+        );
+        assert_eq!(dst_mut.node_count(), dm_count);
+    }
+
+    #[test]
+    fn import_subtree_prepend_many_inherited_namespaces_stays_linear() {
+        // Regression for PR #80 round 8: `inherited_ns_nearest_first` (and
+        // `inherited_ns_outermost_first`) previously used O(N^2) linear Vec
+        // scans when an ancestor declared thousands of distinct prefixes.
+        use std::fmt::Write;
+
+        let n = 10_000usize;
+        let mut src_xml = String::with_capacity(n * 32 + 128);
+        src_xml.push_str("<outer");
+        for i in 0..n {
+            let _ = write!(src_xml, r#" xmlns:p{i:05}="urn:outer:{}""#, i % 64);
+        }
+        src_xml.push_str(
+            r#"><mid xmlns:p00001="urn:inner:override"><child xmlns:p00002="urn:own:keep"/></mid></outer>"#,
+        );
+
+        let src = Parser::new().parse(&src_xml).unwrap();
+        assert!(src.is_compact());
+        let outer = src.document_element().unwrap();
+        let mid = src.first_child(outer).unwrap();
+        let child = src.first_child(mid).unwrap();
+
+        // Check `inherited_ns_nearest_first` order & deduplication directly.
+        let nearest = src.inherited_ns_nearest_first(child);
+        assert_eq!(nearest.len(), n - 1); // excludes `p00002` declared on `child` itself
+        assert_eq!(nearest[0], ("p00001", "urn:inner:override"));
+        assert!(!nearest.iter().any(|(p, _)| *p == "p00002"));
+
+        // Check `inherited_ns_outermost_first` order & override directly.
+        let outermost = src.inherited_ns_outermost_first(child);
+        assert_eq!(outermost.len(), n - 1);
+        assert_eq!(outermost[0], ("p00000", "urn:outer:0"));
+        assert_eq!(outermost[1], ("p00001", "urn:inner:override"));
+        assert!(!outermost.iter().any(|(p, _)| *p == "p00002"));
+
+        // Prepend `child` into a compact destination and confirm it stays compact
+        // with the inherited declarations intact.
+        let mut dst = Parser::new().parse("<dst><tail/></dst>").unwrap();
+        let dst_root = dst.document_element().unwrap();
+        let imported = dst.import_subtree_prepend(&src, child, dst_root).unwrap();
+        assert!(dst.is_compact());
+        assert_eq!(dst.first_child(dst_root), Some(imported));
+
+        let mut decl_count = 0usize;
+        let mut p00001_uri = None;
+        let mut p00002_uri = None;
+        let mut p09999_uri = None;
+        dst.for_each_ns_decl(imported, |p, u| {
+            decl_count += 1;
+            match p {
+                "p00001" => p00001_uri = Some(u.to_owned()),
+                "p00002" => p00002_uri = Some(u.to_owned()),
+                "p09999" => p09999_uri = Some(u.to_owned()),
+                _ => {}
+            }
+        });
+        assert_eq!(decl_count, n);
+        assert_eq!(p00001_uri.as_deref(), Some("urn:inner:override"));
+        assert_eq!(p00002_uri.as_deref(), Some("urn:own:keep"));
+        assert_eq!(p09999_uri.as_deref(), Some("urn:outer:15"));
     }
 }

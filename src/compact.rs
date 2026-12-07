@@ -1079,7 +1079,7 @@ impl<'a> CompactTree<'a> {
             return None;
         }
         if let Some(pid) = append_to {
-            if pid >= dst_base {
+            if pid >= dst_base || !matches!(self.nodes[pid].kind, KIND_DOCUMENT | KIND_ELEMENT) {
                 return None;
             }
         }
