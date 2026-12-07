@@ -10,15 +10,16 @@ regex engine are built from scratch.
 
 - **XML 1.0 (Fifth Edition)** parsing and well-formedness checking
 - **Namespaces in XML 1.0 (Third Edition)** with prefix resolution and scoping
-- **Pull parser** (`PullParser`) — a streaming event API over the same
-  scanner and well-formedness checks as the DOM parser (the DOM parser is
-  layered on it), with the same hardening switches
+- **Pull parser** (`PullParser`) — a streaming event API sharing the same
+  well-formedness checks, namespace semantics, and hardening switches as the
+  DOM parser
 - **Arena-based DOM** with tree mutation (insert, remove, replace)
 - **XPath 1.0** evaluation (all axes, functions, predicates, operators)
 - **XSD 1.1 validation** (structures + datatypes, 40+ built-in types)
 - **XSD regex engine** (custom NFA matcher for pattern facets)
-- **Accelerated parsing** (SSE2 on x86_64, one-pass scalar delimiter scanning
-  elsewhere)
+- **Accelerated parsing & C14N** (compact-arena DOM with runtime-dispatched
+  64-byte AVX2/BMI1/BMI2 structural bitmask parsing and SSE2 scanners on
+  x86_64; scalar fallback elsewhere)
 - **Serialization** with round-trip fidelity, pretty-printing, and streaming output
 - **XmlWriter** for imperative XML construction without a DOM
 - **UTF-16 auto-detection** (LE/BE with or without BOM)
@@ -53,43 +54,50 @@ cargo test --test w3c_xsts -- --nocapture
 
 ## Performance
 
-Uppsala uses accelerated byte scanning for text content and attribute values:
-SSE2 on x86_64 and one-pass scalar delimiter scanning elsewhere. Performance
-depends heavily on the document shape: long plain-text spans are favorable,
-while very small documents are dominated by fixed parser overhead.
+Uppsala parses directly into a flat compact-arena DOM using a runtime-dispatched
+64-byte AVX2/BMI1/BMI2 structural bitmask scanner on x86_64 (with SSE2 and
+scalar fallbacks elsewhere). Performance depends heavily on the document shape:
+long plain-text spans and ASCII-heavy XML favor the bulk scanners, while very
+small documents are dominated by fixed parser overhead.
 
-The table below compares release builds (`cargo run --release`) of Uppsala
-0.7.0 against a local checkout of roxmltree 0.21.1 using roxmltree's benchmark
-input files. Results are median parse times from 101 samples on x86_64 (the
-SSE2 scanner path); values above 1.0 mean Uppsala parsed faster than roxmltree.
+The tables below compare release builds (`RUSTFLAGS='-C target-cpu=native'`) of
+Uppsala 0.12.2 (`5c7e1c15`) against a local static release build of libxml2
+2.16.0 (`c8eaf223`, `-O3 -DNDEBUG -fno-semantic-interposition -march=native`),
+called directly through `xmlReadMemory` on an AMD EPYC 7551 server (4 vCPU VM,
+Debian 13, pinned with `taskset -c 0`). Results are median in-memory parse times
+(301 samples); values above `1.0` mean Uppsala parsed faster than libxml2.
 
-| File | Size | Uppsala | roxmltree | Ratio |
-|------|------|---------|-----------|-------|
-| fonts.conf | 429 B | 2.9 us | 4.0 us | 1.38x |
-| medium.svg | 155 KB | 306 us | 489 us | 1.60x |
-| large.plist | 321 KB | 1.72 ms | 2.39 ms | 1.39x |
-| huge.xml | 835 KB | 3.69 ms | 4.80 ms | 1.30x |
-| gigantic.svg | 1.34 MB | 411 us | 1.94 ms | 4.73x |
-| cdata.xml | 102 KB | 215 us | 252 us | 1.17x |
-| text.xml | 129 KB | 650 us | 5.96 ms | 9.17x |
-| attributes.xml | 271 KB | 1.48 ms | 5.24 ms | 3.55x |
+| Input | Size | Uppsala ns | Uppsala no-ns | libxml2 | Ratio ns | Ratio no-ns |
+|---|---:|---:|---:|---:|---:|---:|
+| SAML small | 3.4 KB | 10.6 us | 8.8 us | 121.9 us | 11.50x | 13.82x |
+| SAML medium | 8.9 KB | 23.8 us | 19.2 us | 184.6 us | 7.77x | 9.62x |
+| SAML large | 27.2 KB | 31.0 us | 26.4 us | 336.5 us | 10.85x | 12.73x |
+| SAML metadata aggregate | 666.3 KB | 840.1 us | 613.7 us | 8.901 ms | 10.60x | 14.50x |
+| Atom feed archive | 848.2 KB | 773.1 us | 734.4 us | 12.064 ms | 15.60x | 16.43x |
+| SOAP invoice batch | 715.2 KB | 877.8 us | 626.5 us | 10.526 ms | 11.99x | 16.80x |
+| pyFF sample metadata | 3.5 KB | 7.0 us | 4.9 us | 63.6 us | 9.13x | 12.92x |
+| libxml2 `nvdcve_0.xml` | 287.4 KB | 599.6 us | 487.3 us | 4.739 ms | 7.90x | 9.72x |
+| libxml2 `comps_0.xml` | 607.9 KB | 994.1 us | 1.002 ms | 9.445 ms | 9.50x | 9.43x |
 
-The main production target is SAML: namespace-heavy documents in the 3-30 KB
-range with signed assertions. On generated SAML-shaped inputs, default
-namespace-aware parsing is consistently faster than roxmltree:
+The main production target is SAML: namespace-heavy assertions, requests, and
+federation metadata aggregates. On real-world SAML files on the same server
+(1001 samples; SWAMID 31 samples; eduGAIN 5 samples):
 
-| File | Size | Uppsala | roxmltree | Ratio |
-|------|------|---------|-----------|-------|
-| SAML small | 3.5 KB | 7.7 us | 13.3 us | 1.74x |
-| SAML medium | 9.1 KB | 25.1 us | 29.0 us | 1.16x |
-| SAML large | 27.8 KB | 62.7 us | 92.1 us | 1.47x |
+| Input | Size | Uppsala ns | Uppsala no-ns | libxml2 | Ratio ns | Ratio no-ns |
+|---|---:|---:|---:|---:|---:|---:|
+| `saml-authn-request.xml` | 3.6 KB | 2.95 us | 2.50 us | 26.39 us | 8.95x | 10.56x |
+| `saml-metadata.xml` | 5.1 KB | 4.30 us | 3.53 us | 36.68 us | 8.53x | 10.39x |
+| `saml-response.xml` | 11.2 KB | 10.65 us | 9.18 us | 94.33 us | 8.86x | 10.28x |
+| `swamid-2.0-test.xml` | 6.78 MB | 7.040 ms | 5.006 ms | 76.695 ms | 10.90x | 15.32x |
+| `edugain-v2.xml` (eduGAIN aggregate) | 90.06 MB | 108.5 ms | 74.4 ms | 906.6 ms | 8.36x | 12.19x |
 
 Disabling namespace resolution improves some ordinary XML inputs further, but
-SAML users should usually keep namespace-aware parsing enabled.
+SAML users should keep namespace-aware parsing enabled.
 
 These numbers come from the in-repo `performance-harness`. See
-[`docs/performance.md`](docs/performance.md) for the full results and the exact
-commands used to reproduce them.
+[`docs/performance.md`](docs/performance.md) for Pull parser timings, server
+Criterion microbenchmarks, laptop measurements, and the exact commands used to
+reproduce them.
 
 ## Usage
 

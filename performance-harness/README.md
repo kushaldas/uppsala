@@ -130,9 +130,10 @@ parsed faster. `uppsala_ns_us` is the namespace-aware DOM parser,
 the pull event stream without materializing a DOM, and `uppsala_pull_dom_us`
 builds a DOM from the pull event stream via `document_from_pull`. That last
 column is the explicit event-to-DOM path kept for differential testing; it is
-expected to be slower than `uppsala_ns_us`, which builds the arena directly
-from the shared tokenizer (ADR 0019).
+expected to be slower than `uppsala_ns_us`, which builds the compact arena
+directly (ADR 0019, ADR 0021).
 
-On x86_64, this harness exercises Uppsala's SSE2 scanners. For server
+On x86_64, this harness exercises Uppsala's runtime-dispatched AVX2/BMI1/BMI2
+and SSE2 scanners (falling back to scalar on non-x86_64). For server
 deployment benchmarking, prefer `RUSTFLAGS='-C target-cpu=native'` so LLVM can
 use the host CPU's scheduling model and baseline extensions where applicable.

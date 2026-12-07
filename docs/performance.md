@@ -1,10 +1,13 @@
 # Performance
 
-Uppsala uses accelerated byte scanning for parser hot loops:
+Uppsala combines a flat compact-arena DOM with SIMD-accelerated byte scanning
+for parser, serialization, and Canonical XML (C14N) hot loops:
 
-- SSE2 delimiter scanning on x86_64 for text content and attribute values.
-- SSE2 ASCII XML-name continuation scanning for element and attribute names.
-- SSE2 single-byte search for reference parsing.
+- Streaming 64-byte AVX2/BMI1/BMI2 structural bitmask parsing (`Block64`) into a
+  compact arena on x86_64, dispatched at runtime (with SSE2 and scalar
+  fallbacks; see [ADR 0021](adr/0021-compact-arena-dom-and-streaming-avx2-bitmask-parser.md)).
+- SSE2/AVX2 delimiter, ASCII XML-name continuation, reference, and escaping
+  scanners on x86_64 for parsing, serialization, and streaming C14N.
 - Scalar reference implementations on non-x86_64 and for SIMD tail bytes.
 
 Parsing throughput depends heavily on document shape. Long plain-text spans,
@@ -17,16 +20,19 @@ The tables below compare Uppsala against a local sibling checkout of libxml2,
 called directly through `xmlReadMemory`. The harness reports median parse time
 from in-memory strings; file I/O and process startup are not included.
 
-Measured 2026-10-08 after ADR 0019 restored direct DOM construction (the
-0.9.0 to 0.12.0 releases routed `Parser::parse` through pull events and were
-roughly 2x slower on node-dense inputs; see the ADR for the before/after).
+Measured 2026-12-07 on `main` (commit `5c7e1c15`, Uppsala `0.12.2`) after
+[ADR 0021](adr/0021-compact-arena-dom-and-streaming-avx2-bitmask-parser.md)
+introduced the flat compact-arena DOM and streaming 64-byte AVX2/BMI1/BMI2
+structural bitmask parser, along with the subsequent compact-parser, namespace,
+and C14N hardening fixes.
 
 Build setup used for these numbers:
 
-- Uppsala: `RUSTFLAGS='-C target-cpu=native' cargo build --release`
-- libxml2: static release library from `../libxml2` (commit `c8eaf223`,
+- Uppsala: `RUSTFLAGS='-C target-cpu=native' cargo build --release` (`rustc 1.97.0`
+  on the server)
+- libxml2: `2.16.0` static release library from `../libxml2` (commit `c8eaf223`,
   2026-07-02), built with `-O3 -DNDEBUG -fno-semantic-interposition -march=native`
-- CPU pinning: `taskset -c <core>`
+- CPU pinning: `taskset -c 0`
 
 The `Ratio` columns are `libxml2 / Uppsala`; values above `1.0` mean Uppsala
 parsed faster. `Uppsala ns` is the stable namespace-aware `Parser::parse`,
@@ -39,41 +45,75 @@ slower than `Parser::parse`).
 
 | Input | Size | Uppsala ns | Uppsala no-ns | Pull scan | Pull DOM | libxml2 | Ratio ns | Ratio no-ns |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| SAML small | 3.4 KB | 17.2 us | 16.1 us | 20.0 us | 24.9 us | 55.2 us | 3.21x | 3.43x |
-| SAML medium | 8.9 KB | 39.3 us | 35.9 us | 42.7 us | 55.6 us | 119.0 us | 3.03x | 3.32x |
-| SAML large | 27.2 KB | 113.1 us | 104.4 us | 123.9 us | 159.4 us | 341.6 us | 3.02x | 3.27x |
-| SAML metadata aggregate | 666.3 KB | 3.985 ms | 3.666 ms | 4.117 ms | 5.439 ms | 8.999 ms | 2.26x | 2.45x |
-| Atom feed archive | 848.2 KB | 6.808 ms | 6.936 ms | 6.400 ms | 9.517 ms | 13.431 ms | 1.97x | 1.94x |
-| SOAP invoice batch | 715.2 KB | 5.870 ms | 5.564 ms | 6.573 ms | 9.560 ms | 11.734 ms | 2.00x | 2.11x |
-| pyFF sample metadata | 3.5 KB | 23.5 us | 17.9 us | 21.3 us | 33.8 us | 66.7 us | 2.84x | 3.73x |
-| libxml2 `nvdcve_0.xml` | 287.4 KB | 2.705 ms | 2.706 ms | 2.465 ms | 3.392 ms | 4.905 ms | 1.81x | 1.81x |
-| libxml2 `comps_0.xml` | 607.9 KB | 5.472 ms | 5.784 ms | 5.117 ms | 8.796 ms | 10.489 ms | 1.92x | 1.81x |
+| SAML small | 3.4 KB | 10.6 us | 8.8 us | 27.0 us | 35.3 us | 121.9 us | 11.50x | 13.82x |
+| SAML medium | 8.9 KB | 23.8 us | 19.2 us | 45.9 us | 54.7 us | 184.6 us | 7.77x | 9.62x |
+| SAML large | 27.2 KB | 31.0 us | 26.4 us | 78.9 us | 100.3 us | 336.5 us | 10.85x | 12.73x |
+| SAML metadata aggregate | 666.3 KB | 840.1 us | 613.7 us | 2.438 ms | 3.373 ms | 8.901 ms | 10.60x | 14.50x |
+| Atom feed archive | 848.2 KB | 773.1 us | 734.4 us | 4.722 ms | 5.816 ms | 12.064 ms | 15.60x | 16.43x |
+| SOAP invoice batch | 715.2 KB | 877.8 us | 626.5 us | 3.953 ms | 5.558 ms | 10.526 ms | 11.99x | 16.80x |
+| pyFF sample metadata | 3.5 KB | 7.0 us | 4.9 us | 16.4 us | 19.0 us | 63.6 us | 9.13x | 12.92x |
+| libxml2 `nvdcve_0.xml` | 287.4 KB | 599.6 us | 487.3 us | 1.382 ms | 2.367 ms | 4.739 ms | 7.90x | 9.72x |
+| libxml2 `comps_0.xml` | 607.9 KB | 994.1 us | 1.002 ms | 3.927 ms | 5.770 ms | 9.445 ms | 9.50x | 9.43x |
 
 This VM is shared; timings for inputs under 30 KB vary by up to 2x between
-runs (libxml2 included), so the large rows are the reliable ones.
+runs (libxml2 included — e.g. with a warm CPU, SAML small drops to 4.7 us vs
+54.4 us, 11.63x), so the large rows are the reliable ones.
+
+Real SAML files on the same server (1001 samples; SWAMID 31 samples; eduGAIN 5 samples):
+
+| Input | Size | Uppsala ns | Uppsala no-ns | libxml2 | Ratio ns | Ratio no-ns |
+|---|---:|---:|---:|---:|---:|---:|
+| `saml-authn-request.xml` | 3.6 KB | 2.95 us | 2.50 us | 26.39 us | 8.95x | 10.56x |
+| `saml-metadata.xml` | 5.1 KB | 4.30 us | 3.53 us | 36.68 us | 8.53x | 10.39x |
+| `saml-response.xml` | 11.2 KB | 10.65 us | 9.18 us | 94.33 us | 8.86x | 10.28x |
+| `swamid-2.0-test.xml` | 6.78 MB | 7.040 ms | 5.006 ms | 76.695 ms | 10.90x | 15.32x |
+| `edugain-v2.xml` (eduGAIN aggregate) | 90.06 MB | 108.5 ms | 74.4 ms | 906.6 ms | 8.36x | 12.19x |
+
+### Server Criterion microbenchmarks: AMD EPYC 7551
+
+Measured on the same server (`taskset -c 0`, `RUSTFLAGS='-C target-cpu=native'`,
+`cargo bench --bench uppsala -- --warm-up-time 1 --measurement-time 2 --sample-size 30 --noplot`,
+reporting `median.point_estimate`):
+
+| Benchmark | Median | Throughput |
+|---|---:|---:|
+| `parse/saml` (29,955 B) | 29.26 us | 976.3 MiB/s |
+| `parse/attr_heavy` (62,883 B) | 114.20 us | 525.1 MiB/s |
+| `parse/text_heavy` (96,701 B) | 43.88 us | 2.05 GiB/s |
+| `traverse/children_root` | 31.9 ns | — |
+| `traverse/descendants` | 3.05 us | — |
+| `xpath/oneshot_axis` | 11.90 us | — |
+| `xpath/repeat_axis` | 9.42 us | — |
+| `xpath/repeat_cheap` | 121.1 ns | — |
+| `xpath/repeat_position` | 10.10 us | — |
+| `xpath_shapes/child_all` | 7.23 us | — |
+| `xpath_shapes/child_no_match` | 15.16 us | — |
+| `xpath_shapes/attributes` | 44.48 us | — |
+| `xpath_shapes/predicates` | 170.28 us | — |
+| `xpath_shapes/unprepared_children` | 7.60 us | — |
+| `prepare/attribute_nodes_attr_heavy` | 37.84 us | — |
+| `serialize/saml` (29,955 B) | 52.55 us | 543.6 MiB/s |
+| `serialize/text_heavy` (96,701 B) | 31.63 us | 2.85 GiB/s |
+| `pull/scan_saml` | 116.53 us | — |
+| `pull/to_dom_saml` | 138.99 us | — |
 
 ### Laptop: Intel Core Ultra 7 155H, 101 samples
 
 | Input | Size | Uppsala ns | Uppsala no-ns | Pull scan | Pull DOM | libxml2 | Ratio ns | Ratio no-ns |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| SAML small | 3.4 KB | 17.0 us | 15.3 us | 18.6 us | 26.5 us | 64.0 us | 3.77x | 4.19x |
-| SAML medium | 8.9 KB | 39.1 us | 35.6 us | 40.5 us | 62.6 us | 133.5 us | 3.42x | 3.75x |
-| SAML large | 27.2 KB | 121.1 us | 103.5 us | 116.5 us | 181.3 us | 350.0 us | 2.89x | 3.38x |
-| SAML metadata aggregate | 666.3 KB | 3.601 ms | 3.439 ms | 3.779 ms | 5.673 ms | 8.502 ms | 2.36x | 2.47x |
-| Atom feed archive | 848.2 KB | 6.238 ms | 6.108 ms | 7.323 ms | 12.288 ms | 11.818 ms | 1.89x | 1.93x |
-| SOAP invoice batch | 715.2 KB | 6.197 ms | 5.983 ms | 6.905 ms | 11.205 ms | 10.608 ms | 1.71x | 1.77x |
-| pyFF sample metadata | 3.5 KB | 23.4 us | 21.8 us | 25.3 us | 38.2 us | 73.4 us | 3.14x | 3.37x |
-| libxml2 `nvdcve_0.xml` | 287.4 KB | 2.778 ms | 2.739 ms | 2.555 ms | 4.040 ms | 5.024 ms | 1.81x | 1.83x |
-| libxml2 `comps_0.xml` | 607.9 KB | 5.861 ms | 5.802 ms | 6.623 ms | 11.422 ms | 10.660 ms | 1.82x | 1.84x |
+| SAML small | 3.4 KB | 5.0 us | 4.1 us | 13.1 us | 18.4 us | 64.1 us | 12.83x | 15.68x |
+| SAML medium | 8.9 KB | 10.9 us | 8.7 us | 26.4 us | 39.9 us | 132.0 us | 12.13x | 15.25x |
+| SAML large | 27.2 KB | 29.4 us | 23.0 us | 76.4 us | 114.6 us | 353.0 us | 12.00x | 15.36x |
+| SAML metadata aggregate | 666.3 KB | 803.4 us | 587.7 us | 2.456 ms | 3.501 ms | 8.572 ms | 10.67x | 14.59x |
+| Atom feed archive | 848.2 KB | 897.8 us | 865.5 us | 5.069 ms | 7.841 ms | 11.987 ms | 13.35x | 13.85x |
+| SOAP invoice batch | 715.2 KB | 997.6 us | 752.5 us | 4.921 ms | 7.592 ms | 10.978 ms | 11.00x | 14.59x |
+| pyFF sample metadata | 3.5 KB | 6.8 us | 5.0 us | 17.2 us | 26.1 us | 74.3 us | 10.94x | 15.02x |
+| libxml2 `nvdcve_0.xml` | 287.4 KB | 505.3 us | 502.1 us | 1.797 ms | 2.575 ms | 5.038 ms | 9.97x | 10.03x |
+| libxml2 `comps_0.xml` | 607.9 KB | 1.277 ms | 1.180 ms | 4.684 ms | 7.369 ms | 10.883 ms | 8.52x | 9.22x |
 
-Real SAML files on the same laptop (1001 samples; eduGAIN 5 samples):
-
-| Input | Size | Uppsala ns | libxml2 | Ratio |
-|---|---:|---:|---:|---:|
-| saml-authn-request.xml | 3.7 KB | 10.1 us | 35.4 us | 3.50x |
-| saml-metadata.xml | 5.2 KB | 14.8 us | 48.2 us | 3.26x |
-| saml-response.xml | 11.5 KB | 38.4 us | 126.0 us | 3.28x |
-| eduGAIN aggregate | 91.9 MB | 711 ms | 1060 ms | 1.49x |
+On the same laptop, a 90.46 MB eduGAIN aggregate (`edugain-v2.xml`, 5 samples)
+parsed in **166.8 ms** (no-ns **141.7 ms**) vs **1,201.4 ms** for libxml2
+(**7.21x** ns / **8.48x** no-ns).
 
 These are local measurements, not a universal claim. Re-run the harness on the
 target server class before making capacity decisions, and re-run it after any
