@@ -2145,10 +2145,6 @@ where
                     None
                 };
 
-                if check_ids {
-                    self.record_id_attr(ns_uri, a_local, a_val, is_root);
-                }
-
                 self.attrs_buf.push(C14nAttr {
                     ns_uri,
                     prefix: a_pfx,
@@ -2174,6 +2170,15 @@ where
             }
 
             sort_attrs(&mut self.attrs_buf);
+
+            // Check ID attributes in canonical sorted order so `duplicate_id`
+            // is deterministic across attribute permutations and reparsing.
+            if check_ids {
+                for i in 0..self.attrs_buf.len() {
+                    let attr = self.attrs_buf[i];
+                    self.record_id_attr(attr.ns_uri, attr.local_name, attr.value, is_root);
+                }
+            }
 
             self.out.push_byte(b'<');
             self.out.push_name(raw_name.as_bytes())?;
@@ -2923,29 +2928,6 @@ where
 
         self.disambiguate_mutable_attrs();
 
-        // Check ID attributes after disambiguation so renamed duplicate
-        // attributes (e.g. `ID` -> `ID_1`) are not misclassified as IDs.
-        if check_ids {
-            for i in 0..self.mutable_attrs_buf.len() {
-                let ns_uri = self.mutable_attrs_buf[i].ns_uri.as_ref();
-                let value = self.mutable_attrs_buf[i].value;
-                let is_id = {
-                    let eff_local_str = self.mutable_attrs_buf[i].local_name.as_ref();
-                    if ns_uri.is_empty() {
-                        let b0 = eff_local_str.as_bytes().first().copied().unwrap_or(0);
-                        self.id_first_bytes[b0 as usize] && self.id_attrs.contains(&eff_local_str)
-                    } else if ns_uri == XML_NS {
-                        eff_local_str == "id"
-                    } else {
-                        false
-                    }
-                };
-                if is_id {
-                    self.record_id_value(value, is_root);
-                }
-            }
-        }
-
         if self.exclusive {
             match effective_elem_prefix {
                 ResolvedPrefix::None => self.maybe_add_decl_slot(0),
@@ -2966,6 +2948,31 @@ where
         }
 
         sort_mutable_attrs(&mut self.mutable_attrs_buf);
+
+        // Check ID attributes after disambiguation and canonical sorting so
+        // renamed duplicate attributes (e.g. `ID` -> `ID_1`) are not
+        // misclassified as IDs and `duplicate_id` is deterministic across
+        // attribute permutations and reparsing.
+        if check_ids {
+            for i in 0..self.mutable_attrs_buf.len() {
+                let ns_uri = self.mutable_attrs_buf[i].ns_uri.as_ref();
+                let value = self.mutable_attrs_buf[i].value;
+                let is_id = {
+                    let eff_local_str = self.mutable_attrs_buf[i].local_name.as_ref();
+                    if ns_uri.is_empty() {
+                        let b0 = eff_local_str.as_bytes().first().copied().unwrap_or(0);
+                        self.id_first_bytes[b0 as usize] && self.id_attrs.contains(&eff_local_str)
+                    } else if ns_uri == XML_NS {
+                        eff_local_str == "id"
+                    } else {
+                        false
+                    }
+                };
+                if is_id {
+                    self.record_id_value(value, is_root);
+                }
+            }
+        }
 
         // Emit start tag
         self.out.push_byte(b'<');
@@ -5066,5 +5073,145 @@ mod tests {
         let reparsed = crate::parse(&out).unwrap();
         let (second, _) = c14n_string(&reparsed, &default_opts());
         assert_eq!(out, second);
+    }
+
+    #[test]
+    fn duplicate_id_recorded_in_canonical_attribute_order_compact_and_mutable() {
+        // Found by `fuzz_c14n`: checking ID attributes before canonical sorting
+        // made `duplicate_id` depend on raw input attribute order, breaking
+        // one-pass fixpoint parity after reparsing the canonical output.
+
+        // 1) Parsed XML (compact and promoted mutable) with unqualified `id`
+        //    before `ID` (canonical order puts `ID` < `id`).
+        let compact = crate::parse(r#"<r id="v" ID="a"/>"#).unwrap();
+        assert!(matches!(compact.storage, DocStorage::Compact(_)));
+        let mut mutable = compact.clone();
+        let _ = mutable.element_mut(mutable.document_element().unwrap());
+        assert!(matches!(mutable.storage, DocStorage::Mutable(_)));
+
+        let mut opts = default_opts();
+        opts.id_attrs = &["id", "ID"];
+        opts.initial_ids = &["v", "a"];
+
+        let (cout, cres) = c14n_string(&compact, &opts);
+        let (mout, mres) = c14n_string(&mutable, &opts);
+        assert_eq!(cout, r#"<r ID="a" id="v"></r>"#);
+        assert_eq!(cout, mout);
+        assert_eq!(cres.duplicate_id.as_deref(), Some("a"));
+        assert_eq!(mres.duplicate_id.as_deref(), Some("a"));
+
+        let reparsed = crate::parse(&cout).unwrap();
+        let (rout, rres) = c14n_string(&reparsed, &opts);
+        assert_eq!(rout, cout);
+        assert_eq!(rres.duplicate_id, cres.duplicate_id);
+
+        // 2) `xml:id` appearing before an unqualified ID attribute in input
+        //    order: canonical order places unqualified attributes (empty NS)
+        //    before `xml:*` attributes (`XML_NS`).
+        let xml_id_compact = crate::parse(r#"<r xml:id="x" id="y"/>"#).unwrap();
+        let mut xml_id_mutable = xml_id_compact.clone();
+        let _ = xml_id_mutable.element_mut(xml_id_mutable.document_element().unwrap());
+
+        let mut xml_id_opts = default_opts();
+        xml_id_opts.id_attrs = &["id"];
+        xml_id_opts.initial_ids = &["x", "y"];
+
+        let (xc_out, xc_res) = c14n_string(&xml_id_compact, &xml_id_opts);
+        let (xm_out, xm_res) = c14n_string(&xml_id_mutable, &xml_id_opts);
+        assert_eq!(xc_out, r#"<r id="y" xml:id="x"></r>"#);
+        assert_eq!(xc_out, xm_out);
+        assert_eq!(xc_res.duplicate_id.as_deref(), Some("y"));
+        assert_eq!(xm_res.duplicate_id.as_deref(), Some("y"));
+
+        let x_reparsed = crate::parse(&xc_out).unwrap();
+        let (xr_out, xr_res) = c14n_string(&x_reparsed, &xml_id_opts);
+        assert_eq!(xr_out, xc_out);
+        assert_eq!(xr_res.duplicate_id, xc_res.duplicate_id);
+    }
+
+    #[test]
+    fn duplicate_id_programmatic_mutable_unsorted_and_sanitized_fixpoint() {
+        // Regression for `fuzz_c14n` crashes where programmatic mutable DOMs
+        // had ID attributes in non-canonical order (including colliding
+        // sanitized values and disambiguated duplicate attributes).
+
+        // Case A: Child element has `id="v"` before `ID="a--b-"` while parent
+        // already defined `ID="a--b-"` and `initial_ids` contains `"v"`.
+        let mut doc = Document::new();
+        let r = doc.create_element(QName::local("r"));
+        if let Some(el) = doc.element_mut(r) {
+            el.attributes.push(Attribute {
+                name: QName::local("ID"),
+                value: "a--b-".into(),
+            });
+        }
+        let c = doc.create_element(QName::local("c"));
+        if let Some(el) = doc.element_mut(c) {
+            el.attributes.push(Attribute {
+                name: QName::local("id"),
+                value: "v".into(),
+            });
+            el.attributes.push(Attribute {
+                name: QName::local("ID"),
+                value: "a--b-".into(),
+            });
+        }
+        doc.append_child(doc.root(), r);
+        doc.append_child(r, c);
+
+        let mut opts = default_opts();
+        opts.id_attrs = &["id", "ID"];
+        opts.initial_ids = &["v"];
+
+        let (out1, res1) = c14n_string(&doc, &opts);
+        assert_eq!(out1, r#"<r ID="a--b-"><c ID="a--b-" id="v"></c></r>"#);
+        assert_eq!(res1.duplicate_id.as_deref(), Some("a--b-"));
+
+        let reparsed = crate::parse(&out1).unwrap();
+        let (out2, res2) = c14n_string(&reparsed, &opts);
+        assert_eq!(out1, out2);
+        assert_eq!(res1.duplicate_id, res2.duplicate_id);
+
+        // Case B: `xml:id="id\0"` and `id="id\u{FFFE}"` (both normalizing to
+        // `"id\u{FFFD}"`) plus a duplicate `id` disambiguated to `id_1`, all
+        // placed before `ID=""` with `initial_ids = &[""]`. Canonical order is
+        // `ID` < `id` < `id_1` < `xml:id`, so `ID=""` must trigger first.
+        let mut doc2 = Document::new();
+        let r2 = doc2.create_element(QName::local("_"));
+        if let Some(el) = doc2.element_mut(r2) {
+            el.attributes.push(Attribute {
+                name: QName::full("xml", XML_NS, "id"),
+                value: "id\0".into(),
+            });
+            el.attributes.push(Attribute {
+                name: QName::local("id"),
+                value: "id\u{FFFE}".into(),
+            });
+            el.attributes.push(Attribute {
+                name: QName::local("id"),
+                value: "renamed".into(),
+            });
+            el.attributes.push(Attribute {
+                name: QName::local("ID"),
+                value: "".into(),
+            });
+        }
+        doc2.append_child(doc2.root(), r2);
+
+        let mut opts2 = default_opts();
+        opts2.id_attrs = &["id", "ID"];
+        opts2.initial_ids = &[""];
+
+        let (out2a, res2a) = c14n_string(&doc2, &opts2);
+        assert_eq!(
+            out2a,
+            "<_ ID=\"\" id=\"id\u{FFFD}\" id_1=\"renamed\" xml:id=\"id\u{FFFD}\"></_>"
+        );
+        assert_eq!(res2a.duplicate_id.as_deref(), Some(""));
+
+        let reparsed2 = crate::parse(&out2a).unwrap();
+        let (out2b, res2b) = c14n_string(&reparsed2, &opts2);
+        assert_eq!(out2a, out2b);
+        assert_eq!(res2a.duplicate_id, res2b.duplicate_id);
     }
 }
