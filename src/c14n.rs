@@ -5911,4 +5911,121 @@ mod tests {
         let reparsed_exc = crate::parse(&exc_pref).unwrap();
         assert_eq!(c14n_string(&reparsed_exc, &exc_opts).0, exc_pref);
     }
+
+    #[test]
+    fn compact_c14n_reconciles_prefixed_qnames_with_invalid_local_start_char() {
+        // Regression test for fuzz_c14n crash-19b5cfdea2851387eb65592da01909b5c823db47:
+        // XML 1.0 Name scanning leniently accepts prefixed names whose local part
+        // starts with a NameChar that is not an NCNameStartChar (e.g. `-`, `.`,
+        // `0`-`9`, U+00B7, U+0300..=U+036F, U+203F..=U+2040). Both the AVX2
+        // block scanner and generic scanner must clear `compact_serializable` so
+        // compact and mutable C14N (and `to_xml()`) agree and reach a one-pass
+        // fixpoint.
+        let cases = [
+            // Exact crash pattern (single-quoted generic attr path) & double-quoted blk path
+            ("<paa xml:-s='An'/>", r#"<paa xml:_="An"></paa>"#),
+            (r#"<paa xml:-s="An"/>"#, r#"<paa xml:_="An"></paa>"#),
+            // Prefixed attributes with ASCII and Unicode non-NCNameStartChar local starts
+            (
+                r#"<r xmlns:p="urn:p" p:-a="1"/>"#,
+                r#"<r xmlns:p="urn:p" p:_="1"></r>"#,
+            ),
+            (
+                r#"<r xmlns:p="urn:p" p:.a="1"/>"#,
+                r#"<r xmlns:p="urn:p" p:_="1"></r>"#,
+            ),
+            (
+                r#"<r xmlns:p="urn:p" p:0a="1"/>"#,
+                r#"<r xmlns:p="urn:p" p:_="1"></r>"#,
+            ),
+            (
+                "<r xmlns:p=\"urn:p\" p:\u{00B7}a=\"1\"/>",
+                r#"<r xmlns:p="urn:p" p:_="1"></r>"#,
+            ),
+            (
+                "<r xmlns:p=\"urn:p\" p:\u{0300}a=\"1\"/>",
+                r#"<r xmlns:p="urn:p" p:_="1"></r>"#,
+            ),
+            (
+                "<r xmlns:p=\"urn:p\" p:\u{203F}a=\"1\"/>",
+                r#"<r xmlns:p="urn:p" p:_="1"></r>"#,
+            ),
+            // Prefixed elements with ASCII and Unicode non-NCNameStartChar local starts
+            ("<xml:-e/>", "<xml:_></xml:_>"),
+            (
+                r#"<p:-e xmlns:p="urn:p"/>"#,
+                r#"<p:_ xmlns:p="urn:p"></p:_>"#,
+            ),
+            (
+                r#"<p:0e xmlns:p="urn:p"/>"#,
+                r#"<p:_ xmlns:p="urn:p"></p:_>"#,
+            ),
+            (
+                r#"<p:.e xmlns:p="urn:p"/>"#,
+                r#"<p:_ xmlns:p="urn:p"></p:_>"#,
+            ),
+            (
+                "<p:\u{00B7}e xmlns:p=\"urn:p\"/>",
+                r#"<p:_ xmlns:p="urn:p"></p:_>"#,
+            ),
+            (
+                "<p:\u{0300}e xmlns:p=\"urn:p\"/>",
+                r#"<p:_ xmlns:p="urn:p"></p:_>"#,
+            ),
+            // Colliding sanitized attribute name alongside an existing `xml:_`
+            // preserves the valid `xml:_` and disambiguates the sanitized one.
+            (
+                r#"<paa xml:-s="1" xml:_="2"/>"#,
+                r#"<paa xml:_="2" xml:__1="1"></paa>"#,
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let doc = crate::parse(input).unwrap();
+            assert!(matches!(doc.storage, DocStorage::Compact(_)));
+
+            let mut mutable = doc.clone();
+            let _ = mutable.element_mut(mutable.document_element().unwrap());
+            assert!(matches!(mutable.storage, DocStorage::Mutable(_)));
+
+            // `to_xml()` parity between compact and mutable.
+            assert_eq!(
+                doc.to_xml(),
+                mutable.to_xml(),
+                "compact vs mutable to_xml() divergence for {input:?}"
+            );
+
+            // Inclusive and Exclusive C14N parity + one-pass fixpoint.
+            for exclusive in [false, true] {
+                let opts = C14nStreamOptions {
+                    exclusive,
+                    ..default_opts()
+                };
+                let (compact_out, compact_res) = c14n_string(&doc, &opts);
+                let (mutable_out, mutable_res) = c14n_string(&mutable, &opts);
+                assert_eq!(
+                    compact_out, mutable_out,
+                    "compact vs mutable C14N (exclusive={exclusive}) divergence for {input:?}"
+                );
+                assert_eq!(compact_res.root_ns_decls, mutable_res.root_ns_decls);
+                assert_eq!(
+                    compact_res.root_has_xml_attrs,
+                    mutable_res.root_has_xml_attrs
+                );
+                if !exclusive {
+                    assert_eq!(
+                        compact_out, expected,
+                        "unexpected inclusive C14N output for {input:?}"
+                    );
+                }
+
+                let reparsed = crate::parse(&compact_out).unwrap();
+                let (second_out, _) = c14n_string(&reparsed, &opts);
+                assert_eq!(
+                    compact_out, second_out,
+                    "C14N output is not a one-pass fixpoint (exclusive={exclusive}) for {input:?}"
+                );
+            }
+        }
+    }
 }

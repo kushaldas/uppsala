@@ -660,7 +660,7 @@ pub(crate) fn is_valid_xml_ncname(s: &str) -> bool {
 /// parser round-trip through serialization without being sanitized to `_`
 /// (e.g. `<é/>`). Sanitization only exists to neutralize *invalid*
 /// programmatic names, not to reject valid non-ASCII ones.
-fn is_ncname_start_char(c: char) -> bool {
+pub(crate) fn is_ncname_start_char(c: char) -> bool {
     matches!(c,
         'A'..='Z' | '_' | 'a'..='z' |
         '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' |
