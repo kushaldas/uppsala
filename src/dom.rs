@@ -5353,6 +5353,7 @@ fn plan_element_namespaces<'e>(
                 && !(p.as_ref() == "xml" && u.as_ref() != xml_ns)
                 && !(u.as_ref() == xml_ns && p.as_ref() != "xml")
                 && u.as_ref() != xmlns_ns
+                && !(!p.is_empty() && u.is_empty())
         })
         .map(|(p, u)| (Cow::Borrowed(p.as_ref()), Cow::Borrowed(u.as_ref())))
         .collect();

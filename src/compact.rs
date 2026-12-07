@@ -2453,6 +2453,23 @@ impl<'a> CompactParser<'a> {
         Err(FastErr::Xml)
     }
 
+    /// Clear `tree.compact_serializable` when a leniently accepted element or
+    /// attribute QName has a leading colon (`:foo`), trailing colon (`foo:`),
+    /// or multiple colons (`a:b:c`), so both `to_xml()` and C14N route through
+    /// the full NCName-sanitizing / namespace-reconciling path (ADR 0015).
+    #[inline(always)]
+    fn mark_if_anomalous_qname(&mut self, bytes: &[u8], start: usize, len: usize, colon_off: u16) {
+        if colon_off == COLON_NONE {
+            if len > 0 && (bytes[start] == b':' || bytes[start + len - 1] == b':') {
+                self.tree.compact_serializable = false;
+            }
+        } else if crate::simd::find_byte(&bytes[start + colon_off as usize + 1..start + len], b':')
+            .is_some()
+        {
+            self.tree.compact_serializable = false;
+        }
+    }
+
     #[inline(always)]
     fn current_parent(&self) -> u32 {
         self.cur_parent
@@ -2528,6 +2545,10 @@ impl<'a> CompactParser<'a> {
             return Ok(id);
         }
         if pb == b"xmlns" {
+            // An element or attribute with the reserved `xmlns:` prefix must
+            // go through namespace reconciliation (ADR 0015 / ADR 0017) rather
+            // than the raw compact serialization / C14N fast path.
+            self.tree.compact_serializable = false;
             let id = self
                 .tree
                 .intern_namespace(Cow::Borrowed(XMLNS_NAMESPACE))
@@ -2673,6 +2694,17 @@ impl<'a> CompactParser<'a> {
                 );
                 return self.fail(err);
             }
+            if attr_value.is_empty() {
+                let err = XmlError::namespace(
+                    format!(
+                        "Namespace prefix '{}' must not be bound to an empty URI",
+                        prefix
+                    ),
+                    self.cursor.line(),
+                    self.cursor.column(),
+                );
+                return self.fail(err);
+            }
             for d in &self.tree.ns_decls[ns_decl_start..] {
                 if d.prefix(input) == prefix {
                     let err = XmlError::well_formedness(
@@ -2683,13 +2715,10 @@ impl<'a> CompactParser<'a> {
                     return self.fail(err);
                 }
             }
-            let ns_id = if attr_value.is_empty() {
-                NS_NONE
-            } else {
-                self.tree
-                    .intern_namespace(attr_value)
-                    .ok_or(FastErr::Overflow)?
-            };
+            let ns_id = self
+                .tree
+                .intern_namespace(attr_value)
+                .ok_or(FastErr::Overflow)?;
             if self.tree.ns_decls.capacity() == 0 {
                 self.tree
                     .ns_decls
@@ -3228,7 +3257,16 @@ impl<'a> CompactParser<'a> {
         let end = self.cursor.pos;
         let base = self.cursor.input.as_ptr() as usize;
         let tl = match pi.target {
-            Cow::Borrowed(s) => s.len() as u32,
+            Cow::Borrowed(s) => {
+                // Per Namespaces in XML 1.0 §6, PI targets must be NCNames
+                // (no `:`). If a colon-bearing target was leniently accepted,
+                // force the reconciling serializer / C14N path so target
+                // sanitization stays consistent across compact and mutable DOMs.
+                if crate::simd::find_byte(s.as_bytes(), b':').is_some() {
+                    self.tree.compact_serializable = false;
+                }
+                s.len() as u32
+            }
             Cow::Owned(_) => return Err(FastErr::Overflow),
         };
         let (flags, a1) = match pi.data {
@@ -3239,7 +3277,19 @@ impl<'a> CompactParser<'a> {
                     .push(((s.as_ptr() as usize - base) as u32, s.len() as u32));
                 (FLAG_PI_HAS_DATA, idx)
             }
-            Some(Cow::Owned(_)) => return Err(FastErr::Overflow),
+            Some(Cow::Owned(s)) => {
+                self.tree.ensure_owned_capacity(256);
+                let off = self.tree.owned_strings.len();
+                if off.saturating_add(s.len()) >= (PI_DATA_OWNED_BIT as usize) {
+                    return Err(FastErr::Overflow);
+                }
+                self.tree.owned_strings.push_str(&s);
+                let idx = self.tree.pi_data.len() as u32;
+                self.tree
+                    .pi_data
+                    .push(((off as u32) | PI_DATA_OWNED_BIT, s.len() as u32));
+                (FLAG_PI_HAS_DATA, idx)
+            }
             None => (0u8, 0u32),
         };
         let parent = self.current_parent();
@@ -3493,6 +3543,7 @@ macro_rules! impl_compact_hot_paths {
                     return Err(FastErr::Overflow);
                 }
                 let tag_colon_u16 = if self.ns_aware {
+                    self.mark_if_anomalous_qname(bytes, name_start, name_len, raw_tag_colon_u16);
                     raw_tag_colon_u16
                 } else {
                     COLON_NONE
@@ -3838,8 +3889,22 @@ macro_rules! impl_compact_hot_paths {
                         return Err(FastErr::Overflow);
                     }
                     let attr_colon_u8 = if !self.ns_aware || attr_colon_u16 == COLON_NONE {
+                        if self.ns_aware {
+                            self.mark_if_anomalous_qname(
+                                bytes,
+                                attr_name_start,
+                                attr_name_len,
+                                COLON_NONE,
+                            );
+                        }
                         ATTR_COLON_NONE
                     } else if (attr_colon_u16 as usize) < (ATTR_COLON_NONE as usize) {
+                        self.mark_if_anomalous_qname(
+                            bytes,
+                            attr_name_start,
+                            attr_name_len,
+                            attr_colon_u16,
+                        );
                         attr_colon_u16 as u8
                     } else {
                         return Err(FastErr::Overflow);
@@ -4636,8 +4701,17 @@ impl<'a> CompactParser<'a> {
                                 || cont_colon == COLON_NONE
                                 || (cont_colon as usize + 1 == an_len - 1)
                             {
+                                if self.ns_aware && (b == b':' || cont_colon != COLON_NONE) {
+                                    self.tree.compact_serializable = false;
+                                }
                                 ATTR_COLON_NONE
                             } else if ((cont_colon as usize) + 1) < (ATTR_COLON_NONE as usize) {
+                                self.mark_if_anomalous_qname(
+                                    bytes,
+                                    attr_name_start,
+                                    an_len,
+                                    cont_colon + 1,
+                                );
                                 any_prefixed_attr = true;
                                 (cont_colon + 1) as u8
                             } else {
@@ -5090,8 +5164,12 @@ impl<'a> CompactParser<'a> {
                 || cont_colon == COLON_NONE
                 || (cont_colon as usize + 1 == name_len - 1)
             {
+                if self.ns_aware && (next_b == b':' || cont_colon != COLON_NONE) {
+                    self.tree.compact_serializable = false;
+                }
                 COLON_NONE
             } else {
+                self.mark_if_anomalous_qname(bytes, name_start, name_len, cont_colon + 1);
                 cont_colon + 1
             };
 
@@ -5457,7 +5535,9 @@ pub(crate) fn parse_compact<'a>(
         Ok(()) => {
             parser.tree.tree_node_len = parser.tree.nodes.len() as u32;
             parser.tree.namespace_aware = namespace_aware;
-            parser.tree.compact_serializable = namespace_aware;
+            if !namespace_aware {
+                parser.tree.compact_serializable = false;
+            }
             let doc =
                 Document::from_compact(input, parser.tree, parser.xml_declaration, parser.doctype);
             if doc.document_element().is_none() {
