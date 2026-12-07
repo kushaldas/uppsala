@@ -103,7 +103,7 @@ pub struct C14nStreamResult {
     pub root_id_matched: bool,
     /// Whether the document element carried any `xml:*` attributes.
     pub root_has_xml_attrs: bool,
-    /// First duplicate ID value encountered, if any.
+    /// First duplicate ID value encountered in canonical attribute order, if any.
     pub duplicate_id: Option<String>,
 }
 
@@ -491,6 +491,48 @@ fn push_escaped_attr_vec(out: &mut Vec<u8>, s: &str) {
             }
             pos += clen;
         }
+    }
+}
+
+/// Generation-tagged per-slot membership set with O(1) clear, insert, and lookup.
+struct SlotSet {
+    seen: Vec<u32>,
+    epoch: u32,
+}
+
+impl SlotSet {
+    fn new() -> Self {
+        Self {
+            seen: Vec::new(),
+            epoch: 1,
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.seen.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    /// Mark `slot` present in the current epoch. Returns `true` if newly added.
+    #[inline(always)]
+    fn insert(&mut self, slot: usize) -> bool {
+        if slot >= self.seen.len() {
+            self.seen.resize(slot + 1, 0);
+        }
+        if self.seen[slot] == self.epoch {
+            return false;
+        }
+        self.seen[slot] = self.epoch;
+        true
+    }
+
+    #[inline(always)]
+    fn contains(&self, slot: usize) -> bool {
+        self.seen.get(slot).copied() == Some(self.epoch)
     }
 }
 
@@ -882,23 +924,14 @@ impl<'a> PrefixTable<'a> {
 
     /// Allocate a fresh `nsN` prefix slot that is neither currently bound in
     /// scope nor already declared/pinned on the current element.
-    fn alloc_ns_prefix(
-        &mut self,
-        inscope_mark: usize,
-        pinned_slots: &[usize],
-        next_alloc_ns: &mut usize,
-    ) -> usize {
+    fn alloc_ns_prefix(&mut self, pinned_slots: &SlotSet, next_alloc_ns: &mut usize) -> usize {
         loop {
             let n = *next_alloc_ns;
             *next_alloc_ns += 1;
             let cand = format!("ns{}", n);
-            let taken = self.lookup(&cand).is_some_and(|slot| {
-                self.inscope[slot].is_some()
-                    || self.inscope_undo[inscope_mark..]
-                        .iter()
-                        .any(|&(s, _, _)| s == slot)
-                    || pinned_slots.contains(&slot)
-            });
+            let taken = self
+                .lookup(&cand)
+                .is_some_and(|slot| self.inscope[slot].is_some() || pinned_slots.contains(slot));
             if !taken {
                 return self.intern_owned(cand);
             }
@@ -909,8 +942,7 @@ impl<'a> PrefixTable<'a> {
     /// non-conflicting `nsN` prefix and bind it on the current element.
     fn prefix_for_or_alloc(
         &mut self,
-        inscope_mark: usize,
-        pinned_slots: &[usize],
+        pinned_slots: &mut SlotSet,
         next_alloc_ns: &mut usize,
         uri: NsUri<'a>,
         is_root: bool,
@@ -919,8 +951,9 @@ impl<'a> PrefixTable<'a> {
         if let Some(slot) = self.prefix_for_uri(uri) {
             return slot;
         }
-        let slot = self.alloc_ns_prefix(inscope_mark, pinned_slots, next_alloc_ns);
+        let slot = self.alloc_ns_prefix(pinned_slots, next_alloc_ns);
         self.push_inscope_slot(slot, uri);
+        pinned_slots.insert(slot);
         if is_root {
             root_ns_decls.record(self.prefixes[slot].as_ref(), self.uri_str(uri));
         }
@@ -934,8 +967,7 @@ impl<'a> PrefixTable<'a> {
     #[allow(clippy::too_many_arguments)]
     fn ensure_binding(
         &mut self,
-        inscope_mark: usize,
-        pinned_slots: &[usize],
+        pinned_slots: &mut SlotSet,
         next_alloc_ns: &mut usize,
         desired_prefix: &'a str,
         uri: NsUri<'a>,
@@ -946,13 +978,8 @@ impl<'a> PrefixTable<'a> {
             if self.uri_eq(self.inscope[slot], Some(uri)) {
                 return slot;
             }
-            let conflict = self.inscope_undo[inscope_mark..]
-                .iter()
-                .any(|&(s, _, _)| s == slot)
-                || pinned_slots.contains(&slot);
-            if conflict {
+            if pinned_slots.contains(slot) {
                 return self.prefix_for_or_alloc(
-                    inscope_mark,
                     pinned_slots,
                     next_alloc_ns,
                     uri,
@@ -961,6 +988,7 @@ impl<'a> PrefixTable<'a> {
                 );
             }
             self.push_inscope_slot(slot, uri);
+            pinned_slots.insert(slot);
             if is_root {
                 root_ns_decls.record(desired_prefix, self.uri_str(uri));
             }
@@ -968,6 +996,7 @@ impl<'a> PrefixTable<'a> {
         }
         let slot = self.intern(desired_prefix);
         self.push_inscope_slot(slot, uri);
+        pinned_slots.insert(slot);
         if is_root {
             root_ns_decls.record(desired_prefix, self.uri_str(uri));
         }
@@ -1610,11 +1639,10 @@ impl<'doc> Document<'doc> {
             duplicate_id,
             ns: PrefixTable::new(),
             ns_decls_buf: Vec::with_capacity(16),
-            ns_decl_seen: Vec::new(),
-            ns_decl_epoch: 1,
+            ns_decl_seen: SlotSet::new(),
             attrs_buf: Vec::with_capacity(16),
             mutable_attrs_buf: Vec::new(),
-            pinned_slots_buf: Vec::new(),
+            pinned_slots: SlotSet::new(),
             out: ChunkBuf::new(FnChunkSink(on_chunk, std::marker::PhantomData)),
         };
 
@@ -1677,13 +1705,14 @@ struct C14nWalker<'a, 'doc, 'p, F> {
     duplicate_id: Option<String>,
     ns: PrefixTable<'a>,
     ns_decls_buf: Vec<(usize, NsUri<'a>)>,
-    /// Generation-tagged per-slot membership array for O(1) deduplication in
+    /// Generation-tagged per-slot membership set for O(1) deduplication in
     /// `maybe_add_decl_slot` during Exclusive C14N.
-    ns_decl_seen: Vec<u32>,
-    ns_decl_epoch: u32,
+    ns_decl_seen: SlotSet,
     attrs_buf: Vec<C14nAttr<'a>>,
     mutable_attrs_buf: Vec<MutableC14nAttr<'a>>,
-    pinned_slots_buf: Vec<usize>,
+    /// Generation-tagged per-slot membership set tracking all slots declared,
+    /// bound, or pinned on the current element in `enter_generic_element`.
+    pinned_slots: SlotSet,
     out: ChunkBuf<F>,
 }
 
@@ -1694,21 +1723,13 @@ where
     #[inline(always)]
     fn clear_ns_decls(&mut self) {
         self.ns_decls_buf.clear();
-        self.ns_decl_epoch = self.ns_decl_epoch.wrapping_add(1);
-        if self.ns_decl_epoch == 0 {
-            self.ns_decl_seen.fill(0);
-            self.ns_decl_epoch = 1;
-        }
+        self.ns_decl_seen.clear();
     }
 
     #[inline(always)]
     fn maybe_add_decl_slot(&mut self, slot: usize) {
         if let Some(uri) = self.ns.needed_decl(slot) {
-            if slot >= self.ns_decl_seen.len() {
-                self.ns_decl_seen.resize(self.ns.prefixes.len(), 0);
-            }
-            if self.ns_decl_seen[slot] != self.ns_decl_epoch {
-                self.ns_decl_seen[slot] = self.ns_decl_epoch;
+            if self.ns_decl_seen.insert(slot) {
                 self.ns_decls_buf.push((slot, uri));
             }
         }
@@ -2493,13 +2514,12 @@ where
         stack: &mut Vec<GenericFrame<'a>>,
     ) -> Result<(), F::Error> {
         let inscope_mark = self.ns.inscope_undo.len();
+        self.pinned_slots.clear();
         let mut rel_uri_err: Option<String> = None;
         if self.doc.has_own_ns_decls(id) {
-            // Lazily populated only if an invalid declaration prefix is seen on
-            // this element; tracks all slots declared on this element and a
-            // monotonically advancing `__N` suffix counter so sanitizing large
-            // declaration lists stays O(n) instead of O(n^3).
-            let mut declared_slots: Option<HashSet<usize>> = None;
+            // `self.pinned_slots` tracks all slots declared on this element in
+            // O(1) while a monotonically advancing `__N` suffix counter keeps
+            // sanitizing large invalid declaration lists O(n).
             let mut next_sanitized_suffix = 1usize;
             self.doc.for_each_ns_decl(id, |pfx, uri| {
                 if rel_uri_err.is_some() || is_reserved_invalid_ns_decl(pfx, uri) {
@@ -2515,32 +2535,28 @@ where
                         self.root_ns_decls.record(pfx, self.ns.uri_str(norm_uri));
                     }
                     if let Some(slot) = self.ns.push_inscope_uri(pfx, norm_uri) {
-                        if let Some(ref mut set) = declared_slots {
-                            set.insert(slot);
-                        }
+                        self.pinned_slots.insert(slot);
                     }
                 } else {
                     // Programmatic invalid declaration prefix: sanitize to a
                     // valid XML NCName (`_`, disambiguating collisions on this
                     // element with `__1`, `__2`, ...) before interning.
-                    let set = declared_slots.get_or_insert_with(|| {
-                        self.ns.inscope_undo[inscope_mark..]
-                            .iter()
-                            .map(|&(s, _, _)| s)
-                            .collect()
-                    });
                     let base = crate::writer::safe_xml_ncname(pfx);
                     let cand = if !self
                         .ns
                         .lookup(base.as_ref())
-                        .is_some_and(|s| set.contains(&s))
+                        .is_some_and(|s| self.pinned_slots.contains(s))
                     {
                         base.into_owned()
                     } else {
                         loop {
                             let candidate = format!("__{next_sanitized_suffix}");
                             next_sanitized_suffix += 1;
-                            if !self.ns.lookup(&candidate).is_some_and(|s| set.contains(&s)) {
+                            if !self
+                                .ns
+                                .lookup(&candidate)
+                                .is_some_and(|s| self.pinned_slots.contains(s))
+                            {
                                 break candidate;
                             }
                         }
@@ -2550,7 +2566,7 @@ where
                     }
                     let slot = self.ns.intern_owned(cand);
                     self.ns.push_inscope_slot(slot, norm_uri);
-                    set.insert(slot);
+                    self.pinned_slots.insert(slot);
                 }
             });
         }
@@ -2571,7 +2587,6 @@ where
 
         self.clear_ns_decls();
         self.mutable_attrs_buf.clear();
-        self.pinned_slots_buf.clear();
         let mut next_alloc_ns = 0usize;
 
         // Reconcile the element's QName with the in-scope namespace bindings
@@ -2580,6 +2595,7 @@ where
             (None, None) => {
                 if self.ns.inscope[0].is_some() {
                     self.ns.push_inscope("", "");
+                    self.pinned_slots.insert(0);
                     if is_root {
                         self.root_ns_decls.record("", "");
                     }
@@ -2589,6 +2605,7 @@ where
             (Some("xml"), None) | (Some("xmlns"), None) => {
                 if self.ns.inscope[0].is_some() {
                     self.ns.push_inscope("", "");
+                    self.pinned_slots.insert(0);
                     if is_root {
                         self.root_ns_decls.record("", "");
                     }
@@ -2602,11 +2619,12 @@ where
                         .lookup(p)
                         .filter(|&slot| self.ns.inscope[slot].is_some())
                     {
-                        self.pinned_slots_buf.push(slot);
+                        self.pinned_slots.insert(slot);
                         ResolvedPrefix::Slot(slot)
                     } else {
                         if self.ns.inscope[0].is_some() {
                             self.ns.push_inscope("", "");
+                            self.pinned_slots.insert(0);
                             if is_root {
                                 self.root_ns_decls.record("", "");
                             }
@@ -2616,6 +2634,7 @@ where
                 } else {
                     if self.ns.inscope[0].is_some() {
                         self.ns.push_inscope("", "");
+                        self.pinned_slots.insert(0);
                         if is_root {
                             self.root_ns_decls.record("", "");
                         }
@@ -2627,6 +2646,7 @@ where
             (_, Some(u)) if u == XMLNS_NS => {
                 if self.ns.inscope[0].is_some() {
                     self.ns.push_inscope("", "");
+                    self.pinned_slots.insert(0);
                     if is_root {
                         self.root_ns_decls.record("", "");
                     }
@@ -2640,14 +2660,13 @@ where
                 }
                 let norm_u = self.ns.normalize_uri(u);
                 let slot = self.ns.prefix_for_or_alloc(
-                    inscope_mark,
-                    &self.pinned_slots_buf,
+                    &mut self.pinned_slots,
                     &mut next_alloc_ns,
                     norm_u,
                     is_root,
                     &mut self.root_ns_decls,
                 );
-                self.pinned_slots_buf.push(slot);
+                self.pinned_slots.insert(slot);
                 ResolvedPrefix::Slot(slot)
             }
             (Some(p), Some(u)) => {
@@ -2658,8 +2677,7 @@ where
                 let norm_u = self.ns.normalize_uri(u);
                 let slot = if crate::writer::is_valid_xml_ncname(p) {
                     self.ns.ensure_binding(
-                        inscope_mark,
-                        &self.pinned_slots_buf,
+                        &mut self.pinned_slots,
                         &mut next_alloc_ns,
                         p,
                         norm_u,
@@ -2668,15 +2686,14 @@ where
                     )
                 } else {
                     self.ns.prefix_for_or_alloc(
-                        inscope_mark,
-                        &self.pinned_slots_buf,
+                        &mut self.pinned_slots,
                         &mut next_alloc_ns,
                         norm_u,
                         is_root,
                         &mut self.root_ns_decls,
                     )
                 };
-                self.pinned_slots_buf.push(slot);
+                self.pinned_slots.insert(slot);
                 ResolvedPrefix::Slot(slot)
             }
             (None, Some(u)) => {
@@ -2686,8 +2703,7 @@ where
                 }
                 let norm_u = self.ns.normalize_uri(u);
                 let slot = self.ns.ensure_binding(
-                    inscope_mark,
-                    &self.pinned_slots_buf,
+                    &mut self.pinned_slots,
                     &mut next_alloc_ns,
                     "",
                     norm_u,
@@ -2697,7 +2713,7 @@ where
                 if slot == 0 {
                     ResolvedPrefix::None
                 } else {
-                    self.pinned_slots_buf.push(slot);
+                    self.pinned_slots.insert(slot);
                     ResolvedPrefix::Slot(slot)
                 }
             }
@@ -2753,9 +2769,7 @@ where
                                     .lookup(p)
                                     .and_then(|slot| self.ns.inscope[slot].map(|u| (slot, u)))
                                 {
-                                    if !self.pinned_slots_buf.contains(&slot) {
-                                        self.pinned_slots_buf.push(slot);
-                                    }
+                                    self.pinned_slots.insert(slot);
                                     let safe = crate::writer::safe_xml_ncname(attr_local);
                                     let repaired = safe.as_ref() != attr_local;
                                     (
@@ -2827,16 +2841,13 @@ where
                             }
                             let norm_u = self.ns.normalize_uri(u);
                             let slot = self.ns.prefix_for_or_alloc(
-                                inscope_mark,
-                                &self.pinned_slots_buf,
+                                &mut self.pinned_slots,
                                 &mut next_alloc_ns,
                                 norm_u,
                                 is_root,
                                 &mut self.root_ns_decls,
                             );
-                            if !self.pinned_slots_buf.contains(&slot) {
-                                self.pinned_slots_buf.push(slot);
-                            }
+                            self.pinned_slots.insert(slot);
                             let safe = crate::writer::safe_xml_ncname(attr_local);
                             let repaired = safe.as_ref() != attr_local;
                             (
@@ -2854,8 +2865,7 @@ where
                             let norm_u = self.ns.normalize_uri(u);
                             let slot = if crate::writer::is_valid_xml_ncname(p) {
                                 self.ns.ensure_binding(
-                                    inscope_mark,
-                                    &self.pinned_slots_buf,
+                                    &mut self.pinned_slots,
                                     &mut next_alloc_ns,
                                     p,
                                     norm_u,
@@ -2864,17 +2874,14 @@ where
                                 )
                             } else {
                                 self.ns.prefix_for_or_alloc(
-                                    inscope_mark,
-                                    &self.pinned_slots_buf,
+                                    &mut self.pinned_slots,
                                     &mut next_alloc_ns,
                                     norm_u,
                                     is_root,
                                     &mut self.root_ns_decls,
                                 )
                             };
-                            if !self.pinned_slots_buf.contains(&slot) {
-                                self.pinned_slots_buf.push(slot);
-                            }
+                            self.pinned_slots.insert(slot);
                             let safe = crate::writer::safe_xml_ncname(attr_local);
                             let repaired = safe.as_ref() != attr_local;
                             (
@@ -2891,16 +2898,13 @@ where
                             }
                             let norm_u = self.ns.normalize_uri(u);
                             let slot = self.ns.prefix_for_or_alloc(
-                                inscope_mark,
-                                &self.pinned_slots_buf,
+                                &mut self.pinned_slots,
                                 &mut next_alloc_ns,
                                 norm_u,
                                 is_root,
                                 &mut self.root_ns_decls,
                             );
-                            if !self.pinned_slots_buf.contains(&slot) {
-                                self.pinned_slots_buf.push(slot);
-                            }
+                            self.pinned_slots.insert(slot);
                             let safe = crate::writer::safe_xml_ncname(attr_local);
                             let repaired = safe.as_ref() != attr_local;
                             (
@@ -5213,5 +5217,46 @@ mod tests {
         let (out2b, res2b) = c14n_string(&reparsed2, &opts2);
         assert_eq!(out2a, out2b);
         assert_eq!(res2a.duplicate_id, res2b.duplicate_id);
+    }
+
+    #[test]
+    fn mutable_many_distinct_attribute_prefixes_stay_linear() {
+        // Regression for PR #80 round 7: mutable elements with N distinct
+        // declared attribute prefixes previously performed O(N^2) linear
+        // membership scans over `pinned_slots_buf` and `inscope_undo`.
+        let n = 5_000usize;
+        let mut doc = Document::new();
+        let r = doc.create_element(QName::local("r"));
+        if let Some(el) = doc.element_mut(r) {
+            for i in 0..n {
+                let pfx = format!("p{i:04}");
+                let uri = format!("urn:u{i:04}");
+                el.namespace_declarations
+                    .push((pfx.clone().into(), uri.clone().into()));
+                el.attributes.push(Attribute {
+                    name: QName::full(pfx, uri, format!("a{i:04}")),
+                    value: "1".into(),
+                });
+            }
+            // Add a conflicting prefix binding reusing `p0000` with a new URI
+            // so `ensure_binding` + `alloc_ns_prefix` exercise `SlotSet` lookups.
+            el.attributes.push(Attribute {
+                name: QName::full("p0000", "urn:conflict", "extra"),
+                value: "2".into(),
+            });
+        }
+        doc.append_child(doc.root(), r);
+
+        let (out, res) = c14n_string(&doc, &default_opts());
+        assert_eq!(res.root_ns_decls.len(), n + 1);
+        assert!(out.contains(r#"xmlns:ns0="urn:conflict""#));
+        assert!(out.contains(r#"ns0:extra="2""#));
+        assert!(out.contains(r#"p4999:a4999="1""#));
+
+        // Verify Exclusive C14N and one-pass fixpoint as well.
+        let mut exc_opts = default_opts();
+        exc_opts.exclusive = true;
+        let (exc_out, _) = c14n_string(&doc, &exc_opts);
+        assert_eq!(exc_out, out);
     }
 }
