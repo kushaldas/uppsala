@@ -2282,6 +2282,7 @@ where
                                     self.out.push_bytes(b"<?");
                                     self.out.push_bytes_streaming(target.as_bytes())?;
                                     if let Some(v) = data {
+                                        let v = v.trim_start_matches([' ', '\t', '\n']);
                                         if !v.is_empty() {
                                             self.out.push_byte(b' ');
                                             self.out.push_sanitized_pi_data(v)?;
@@ -2318,6 +2319,7 @@ where
                         self.out.push_bytes(b"<?");
                         self.out.push_bytes_streaming(target.as_bytes())?;
                         if let Some(v) = data {
+                            let v = v.trim_start_matches([' ', '\t', '\n']);
                             if !v.is_empty() {
                                 self.out.push_byte(b' ');
                                 self.out.push_sanitized_pi_data(v)?;
@@ -5039,5 +5041,30 @@ mod tests {
         assert_eq!(cout, mout);
         assert!(cout.starts_with(r#"<r xmlns:p0000="urn:n0""#));
         assert!(cout.contains(r#" xmlns:p4999="urn:n7""#));
+    }
+
+    #[test]
+    fn programmatic_pi_leading_whitespace_trims_to_one_pass_fixpoint() {
+        // Found by `fuzz_c14n`: XML 1.0 `S` after `PITarget` is greedy, so
+        // programmatic PI data containing only or leading `' '`/`'\t'`/`'\n'`
+        // would be swallowed on reparse unless trimmed before emission.
+        let mut doc = Document::new();
+        let root_id = doc.root();
+        let top_ws = doc.create_processing_instruction("p", Some(Cow::Borrowed(" \t\n")));
+        let r = doc.create_element(QName::local("r"));
+        let in_ws = doc.create_processing_instruction("p", Some(Cow::Borrowed("\n")));
+        let in_lead = doc.create_processing_instruction("p", Some(Cow::Borrowed(" \t\nhello")));
+        let in_cr = doc.create_processing_instruction("p", Some(Cow::Borrowed("\rhello")));
+        doc.append_child(root_id, top_ws);
+        doc.append_child(root_id, r);
+        doc.append_child(r, in_ws);
+        doc.append_child(r, in_lead);
+        doc.append_child(r, in_cr);
+
+        let (out, _) = c14n_string(&doc, &default_opts());
+        assert_eq!(out, "<?p?>\n<r><?p?><?p hello?><?p &#xD;hello?></r>");
+        let reparsed = crate::parse(&out).unwrap();
+        let (second, _) = c14n_string(&reparsed, &default_opts());
+        assert_eq!(out, second);
     }
 }

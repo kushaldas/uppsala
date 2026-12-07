@@ -80,6 +80,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fuzz_c14n"
+path = "fuzz_targets/fuzz_c14n.rs"
+test = false
+doc = false
+bench = false
+
 # --- DOM mutation / prepare_xpath arena recycling + attribute-node guards ---
 [[bin]]
 name = "fuzz_dom_mutate"
