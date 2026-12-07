@@ -5924,10 +5924,29 @@ mod tests {
         // compact and mutable C14N (and `to_xml()`) agree and reach a one-pass
         // fixpoint.
         let cases = [
-            // Exact crash patterns (single-quoted generic attr path) & double-quoted blk path
+            // Exact crash patterns (root elements always parse via generic scanner)
             ("<paa xml:-s='An'/>", r#"<paa xml:_="An"></paa>"#),
             (r#"<paa xml:-s="An"/>"#, r#"<paa xml:_="An"></paa>"#),
             ("<paa xml:.s='An'/>", r#"<paa xml:_="An"></paa>"#),
+            // Nested elements and double-quoted attributes under a valid root so
+            // the AVX2 block scanner (`run_content_avx2` / `scan_start_element_attrs_blk`)
+            // exercises the local-start check on supported CPUs.
+            (
+                r#"<outer><paa xml:-s="An"/></outer>"#,
+                r#"<outer><paa xml:_="An"></paa></outer>"#,
+            ),
+            (
+                r#"<outer><paa xml:.s="An"/></outer>"#,
+                r#"<outer><paa xml:_="An"></paa></outer>"#,
+            ),
+            (
+                "<outer><xml:-e/></outer>",
+                "<outer><xml:_></xml:_></outer>",
+            ),
+            (
+                r#"<outer xmlns:p="urn:p"><p:-e/><paa p:.a="1" p:0b="2"/></outer>"#,
+                r#"<outer xmlns:p="urn:p"><p:_></p:_><paa p:_="1" p:__1="2"></paa></outer>"#,
+            ),
             // Prefixed attributes with ASCII and Unicode non-NCNameStartChar local starts
             (
                 r#"<r xmlns:p="urn:p" p:-a="1"/>"#,
