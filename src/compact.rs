@@ -461,6 +461,99 @@ impl<'a> CompactTree<'a> {
         }
     }
 
+    /// Intern a namespace URI from `&str` using an optional caller-owned hash
+    /// cache for O(1) lookups during bulk multi-document imports.
+    #[inline]
+    pub(crate) fn intern_namespace_str_cached(
+        &mut self,
+        uri: &str,
+        cache: &mut Option<&mut crate::fasthash::FastHashMap<String, u16>>,
+    ) -> Option<u16> {
+        if let Some(map) = cache.as_deref_mut() {
+            if let Some(&id) = map.get(uri) {
+                if (id as usize) < self.namespaces.len()
+                    && self.namespaces[id as usize].as_ref() == uri
+                {
+                    return Some(id);
+                }
+            }
+            let id = self.intern_namespace_str(uri)?;
+            map.insert(uri.to_string(), id);
+            return Some(id);
+        }
+        self.intern_namespace_str(uri)
+    }
+
+    /// Return the in-scope default namespace ID (`xmlns="..."`) active on `pid`
+    /// (walking up element ancestors), or `NS_NONE` if none is bound or it was
+    /// reset with `xmlns=""`.
+    #[inline]
+    fn active_default_ns(&self, pid: usize) -> u16 {
+        let mut cur = pid;
+        while cur < self.nodes.len() && self.nodes[cur].kind == KIND_ELEMENT {
+            let n = self.nodes[cur];
+            if (n.flags & FLAG_HAS_NS_DECLS) != 0 {
+                for &d in self.elem_ns_decls(cur as u32, n) {
+                    if d.prefix_len == 0 {
+                        return d.ns_id;
+                    }
+                }
+            }
+            if n.parent == IDX_NONE {
+                break;
+            }
+            cur = n.parent as usize;
+        }
+        NS_NONE
+    }
+
+    /// Return an O(1) `(nodes, attrs, ns_decls, ns_ranges, owned_bytes)` size
+    /// estimate for importing `src_id` into another `CompactTree`.
+    #[inline]
+    pub(crate) fn subtree_import_size_hint(
+        &self,
+        src_input: &str,
+        src_id: usize,
+    ) -> Option<(usize, usize, usize, usize, usize)> {
+        let end = self.subtree_end(src_id)?;
+        let count = end - src_id;
+        if count == 0 {
+            return None;
+        }
+        let src_root = self.nodes[src_id];
+        if src_id == 1 && end == self.nodes.len() && self.tree_node_len as usize == self.nodes.len()
+        {
+            let owned_bytes = if self.has_source_ranges
+                && src_root.kind == KIND_ELEMENT
+                && (src_root.flags & FLAG_NAME_OWNED) == 0
+                && (src_root.byte_end_pos as usize) >= (src_root.byte_pos as usize)
+                && (src_root.byte_end_pos as usize) <= src_input.len()
+            {
+                (src_root.byte_end_pos - src_root.byte_pos) as usize
+            } else {
+                self.owned_strings.len()
+            };
+            return Some((
+                count,
+                self.attrs.len(),
+                self.ns_decls.len(),
+                self.ns_decl_ranges.len(),
+                owned_bytes,
+            ));
+        }
+        let owned_bytes = if self.has_source_ranges
+            && src_root.kind == KIND_ELEMENT
+            && (src_root.flags & FLAG_NAME_OWNED) == 0
+            && (src_root.byte_end_pos as usize) >= (src_root.byte_pos as usize)
+            && (src_root.byte_end_pos as usize) <= src_input.len()
+        {
+            (src_root.byte_end_pos - src_root.byte_pos) as usize
+        } else {
+            count * 24
+        };
+        Some((count, count, 2, 1, owned_bytes))
+    }
+
     /// Intern a namespace URI from `&str`, allocating an owned `String` ONLY
     /// on a miss. Eliminates thousands of throwaway heap allocations during
     /// cross-document `import_subtree_from` calls.
@@ -659,6 +752,174 @@ impl<'a> CompactTree<'a> {
             }
             cur = n.parent;
         }
+    }
+
+    /// Set or update an unnamespaced attribute on compact element `id` without
+    /// promoting the tree to `Mutable`. Returns `Err(())` if the attribute
+    /// requires mutable fallback (namespaced, invalid NCName, `xmlns`,
+    /// forbidden XML chars, virtual XPath attrs present, or compact overflow).
+    pub(crate) fn set_attribute_compact(
+        &mut self,
+        id: usize,
+        input: &str,
+        local_name: &str,
+        namespace_uri: Option<&str>,
+        prefix: Option<&str>,
+        value: &str,
+    ) -> Result<Option<String>, ()> {
+        if namespace_uri.is_some()
+            || prefix.is_some()
+            || self.tree_node_len as usize != self.nodes.len()
+            || id >= self.nodes.len()
+            || self.nodes[id].kind != KIND_ELEMENT
+        {
+            return Err(());
+        }
+        if local_name.is_empty()
+            || local_name.len() > 0xFFF
+            || local_name == "xmlns"
+            || !crate::writer::is_valid_xml_ncname(local_name)
+        {
+            return Err(());
+        }
+        // Keep compact_serializable airtight: reject forbidden XML chars here
+        // so they route through the mutable/sanitizing path.
+        if !value.is_ascii() {
+            if !value.chars().all(crate::writer::is_xml_char) {
+                return Err(());
+            }
+        } else if value
+            .as_bytes()
+            .iter()
+            .any(|&b| b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r')
+        {
+            return Err(());
+        }
+
+        let node = self.nodes[id];
+        let attr_start = node.elem_attr_start();
+        let attr_len = node.elem_attr_len();
+
+        // Update existing matching unnamespaced attribute in place.
+        for pos in attr_start..attr_start + attr_len {
+            let a = self.attrs[pos];
+            if a.ns_id() == NS_NONE
+                && a.colon_off() == ATTR_COLON_NONE
+                && a.raw_name_in(input, &self.owned_strings) == local_name
+            {
+                let old = a.value_str(input, &self.owned_strings).to_string();
+                let voff = self.owned_strings.len();
+                if voff
+                    .checked_add(value.len())
+                    .is_none_or(|e| e >= VAL_OWNED_BIT as usize)
+                {
+                    return Err(());
+                }
+                self.owned_strings.push_str(value);
+                self.attrs[pos].val_start = voff as u32;
+                self.attrs[pos].val_len = (value.len() as u32) | VAL_OWNED_BIT;
+                self.has_source_ranges = false;
+                self.view_cache = OnceLock::new();
+                return Ok(Some(old));
+            }
+        }
+
+        // Append a brand-new attribute to `id`.
+        let new_len = attr_len + 1;
+        if new_len > ELEM_ATTR_LEN_MAX {
+            return Err(());
+        }
+        let needed_str = local_name.len().checked_add(value.len()).ok_or(())?;
+        if self
+            .owned_strings
+            .len()
+            .checked_add(needed_str)
+            .is_none_or(|e| e >= VAL_OWNED_BIT as usize)
+        {
+            return Err(());
+        }
+        let at_tail = attr_start + attr_len == self.attrs.len();
+        let new_start = if at_tail {
+            attr_start
+        } else {
+            self.attrs.len()
+        };
+        if new_start > ELEM_ATTR_START_MAX {
+            return Err(());
+        }
+
+        let noff = self.owned_strings.len() as u32;
+        self.owned_strings.push_str(local_name);
+        let voff = self.owned_strings.len() as u32;
+        self.owned_strings.push_str(value);
+
+        if !at_tail {
+            self.attrs.reserve(new_len);
+            for i in 0..attr_len {
+                let existing = self.attrs[attr_start + i];
+                self.attrs.push(existing);
+            }
+        }
+        self.attrs.push(CompactAttr::new(
+            noff | ATTR_NAME_OWNED_BIT,
+            local_name.len(),
+            ATTR_COLON_NONE,
+            voff,
+            (value.len() as u32) | VAL_OWNED_BIT,
+            NS_NONE,
+        ));
+        self.nodes[id].aux1 = CompactNode::pack_elem_attrs(new_start, new_len);
+        self.has_source_ranges = false;
+        self.view_cache = OnceLock::new();
+        Ok(None)
+    }
+
+    /// Remove an attribute from compact element `id` without promoting to
+    /// `Mutable`. Returns `Err(())` only if virtual XPath attrs are present or
+    /// `id` is not an element.
+    pub(crate) fn remove_attribute_compact(
+        &mut self,
+        id: usize,
+        input: &str,
+        local_name: &str,
+        namespace_uri: Option<&str>,
+    ) -> Result<Option<String>, ()> {
+        if self.tree_node_len as usize != self.nodes.len()
+            || id >= self.nodes.len()
+            || self.nodes[id].kind != KIND_ELEMENT
+        {
+            return Err(());
+        }
+        let node = self.nodes[id];
+        let attr_start = node.elem_attr_start();
+        let attr_len = node.elem_attr_len();
+        let mut found_pos = None;
+        for pos in attr_start..attr_start + attr_len {
+            let a = self.attrs[pos];
+            let a_ns = a.ns_id();
+            let ns_matches = match namespace_uri {
+                None => a_ns == NS_NONE,
+                Some(want) => a_ns != NS_NONE && self.namespaces[a_ns as usize].as_ref() == want,
+            };
+            if ns_matches && a.local_name_in(input, &self.owned_strings) == local_name {
+                found_pos = Some(pos);
+                break;
+            }
+        }
+        let Some(pos) = found_pos else {
+            return Ok(None);
+        };
+        let old = self.attrs[pos]
+            .value_str(input, &self.owned_strings)
+            .to_string();
+        let end = attr_start + attr_len;
+        for i in pos..end - 1 {
+            self.attrs[i] = self.attrs[i + 1];
+        }
+        self.nodes[id].aux1 = CompactNode::pack_elem_attrs(attr_start, attr_len - 1);
+        self.has_source_ranges = false;
+        self.view_cache = OnceLock::new();
+        Ok(Some(old))
     }
 
     /// Create a compact tree containing a single root element attached to the
@@ -1024,6 +1285,32 @@ impl<'a> CompactTree<'a> {
         prepend: bool,
         dst_input: &str,
     ) -> Option<usize> {
+        self.import_subtree_from_mode_cached(
+            src,
+            src_input,
+            src_id,
+            extra_root_ns,
+            link_parent,
+            prepend,
+            dst_input,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_subtree_from_mode_cached(
+        &mut self,
+        src: &CompactTree<'_>,
+        src_input: &str,
+        src_id: usize,
+        extra_root_ns: &[(&str, &str)],
+        link_parent: Option<usize>,
+        prepend: bool,
+        dst_input: &str,
+        ns_cache: Option<&mut crate::fasthash::FastHashMap<String, u16>>,
+        trusted_inherited_clone: bool,
+    ) -> Option<usize> {
         let saved_nodes = self.nodes.len();
         let saved_attrs = self.attrs.len();
         let saved_ns_decls = self.ns_decls.len();
@@ -1038,6 +1325,8 @@ impl<'a> CompactTree<'a> {
             link_parent,
             prepend,
             dst_input,
+            ns_cache,
+            trusted_inherited_clone,
         );
         if res.is_none() {
             self.nodes.truncate(saved_nodes);
@@ -1060,6 +1349,8 @@ impl<'a> CompactTree<'a> {
         append_to: Option<usize>,
         prepend: bool,
         dst_input: &str,
+        mut ns_cache: Option<&mut crate::fasthash::FastHashMap<String, u16>>,
+        trusted_inherited_clone: bool,
     ) -> Option<usize> {
         // Virtual XPath attribute nodes sit at the tail of `self.nodes`.
         if self.tree_node_len as usize != self.nodes.len() {
@@ -1090,13 +1381,13 @@ impl<'a> CompactTree<'a> {
         let ns_count = src.namespaces.len();
         let ns_map: &[u16] = if ns_count <= ns_map_arr.len() {
             for (i, uri) in src.namespaces.iter().enumerate() {
-                ns_map_arr[i] = self.intern_namespace_str(uri.as_ref())?;
+                ns_map_arr[i] = self.intern_namespace_str_cached(uri.as_ref(), &mut ns_cache)?;
             }
             &ns_map_arr[..ns_count]
         } else {
             ns_map_vec.reserve(ns_count);
             for uri in &src.namespaces {
-                ns_map_vec.push(self.intern_namespace_str(uri.as_ref())?);
+                ns_map_vec.push(self.intern_namespace_str_cached(uri.as_ref(), &mut ns_cache)?);
             }
             &ns_map_vec
         };
@@ -1155,19 +1446,28 @@ impl<'a> CompactTree<'a> {
         };
 
         // Count attributes and accumulate misc-kind bitmask from copied nodes only.
-        let mut total_attrs = 0usize;
-        let mut copied_misc_kinds: u8 = 0;
-        for sn in &src.nodes[src_id..end] {
-            match sn.kind {
-                KIND_ELEMENT => {
-                    total_attrs += sn.elem_attr_len();
+        // O(1) when importing an entire standalone compact document root (`1..nodes.len()`).
+        let (total_attrs, copied_misc_kinds) = if src_id == 1
+            && end == src.nodes.len()
+            && src.tree_node_len as usize == src.nodes.len()
+        {
+            (src.attrs.len(), src.present_misc_kinds)
+        } else {
+            let mut ta = 0usize;
+            let mut cm: u8 = 0;
+            for sn in &src.nodes[src_id..end] {
+                match sn.kind {
+                    KIND_ELEMENT => {
+                        ta += sn.elem_attr_len();
+                    }
+                    KIND_COMMENT => cm |= 1,
+                    KIND_CDATA => cm |= 2,
+                    KIND_PI => cm |= 4,
+                    _ => {}
                 }
-                KIND_COMMENT => copied_misc_kinds |= 1,
-                KIND_CDATA => copied_misc_kinds |= 2,
-                KIND_PI => copied_misc_kinds |= 4,
-                _ => {}
             }
-        }
+            (ta, cm)
+        };
         if self.attrs.len().checked_add(total_attrs)? > ELEM_ATTR_START_MAX {
             return None;
         }
@@ -1900,7 +2200,34 @@ impl<'a> CompactTree<'a> {
             let is_whole_root_clone = src_id == 1
                 && extra_root_ns.is_empty()
                 && append_to.is_none_or(|pid| self.nodes[pid].kind != KIND_ELEMENT);
-            if !is_whole_root_clone && self.subtree_needs_ns_repair(dst_base, append_to, dst_input)
+            // Importing a self-contained namespace-aware document element
+            // (`src_id == 1`, `src.nodes[1].parent == 0`, `extra_root_ns.is_empty()`)
+            // under an element `pid` cannot introduce any namespace conflict if
+            // either (a) the imported root itself declares a default namespace
+            // (`xmlns="..."` or `xmlns=""`), shadowing any ancestor default NS,
+            // or (b) `pid` has no active default namespace. Prefixed ancestor
+            // bindings on `pid` are always shadowed by declarations inside `src`.
+            let self_contained_no_default_conflict = !is_whole_root_clone
+                && src.namespace_aware
+                && src_id == 1
+                && (src.nodes[1].parent == 0 || src.nodes[1].parent == IDX_NONE)
+                && extra_root_ns.is_empty()
+                && append_to.is_some_and(|pid| {
+                    let dst_root = self.nodes[dst_base];
+                    if (dst_root.flags & FLAG_HAS_NS_DECLS) != 0
+                        && self
+                            .elem_ns_decls(dst_base as u32, dst_root)
+                            .iter()
+                            .any(|d| d.prefix_len == 0)
+                    {
+                        return true;
+                    }
+                    self.active_default_ns(pid) == NS_NONE
+                });
+            if !trusted_inherited_clone
+                && !is_whole_root_clone
+                && !self_contained_no_default_conflict
+                && self.subtree_needs_ns_repair(dst_base, append_to, dst_input)
             {
                 self.compact_serializable = false;
             }

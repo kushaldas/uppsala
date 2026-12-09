@@ -15,6 +15,28 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+/// Reusable O(1) namespace interning cache for bulk compact subtree imports
+/// into a single destination [`Document`].
+#[derive(Debug, Default)]
+pub struct CompactImportCache {
+    ns_map: FastHashMap<String, u16>,
+}
+
+impl CompactImportCache {
+    /// Create a new empty import cache.
+    pub fn new() -> Self {
+        Self {
+            ns_map: FastHashMap::default(),
+        }
+    }
+}
+
+/// Minimum direct children on the root element before parallelizing compact
+/// byte serialization across worker threads.
+const PARALLEL_SERIALIZE_MIN_CHILDREN: usize = 64;
+/// Minimum total arena nodes before parallelizing compact byte serialization.
+const PARALLEL_SERIALIZE_MIN_NODES: usize = 2048;
+
 /// A unique identifier for a node within a [`Document`].
 ///
 /// Node IDs are lightweight handles (just a `usize` index into the document's
@@ -2354,6 +2376,44 @@ impl<'a> Document<'a> {
         }
     }
 
+    /// Set or update an attribute on `id` in place while staying in compact
+    /// storage whenever possible (unnamespaced valid-NCName non-`xmlns`
+    /// attributes without forbidden XML chars). Returns `Err(())` if `self` is
+    /// not compact or requires mutable fallback.
+    pub fn set_attribute_compact(
+        &mut self,
+        id: NodeId,
+        local_name: &str,
+        namespace_uri: Option<&str>,
+        prefix: Option<&str>,
+        value: &str,
+    ) -> Result<Option<String>, ()> {
+        let input = self.input;
+        let DocStorage::Compact(t) = &mut self.storage else {
+            return Err(());
+        };
+        let res = t.set_attribute_compact(id.0, input, local_name, namespace_uri, prefix, value)?;
+        self.invalidate_xpath_caches();
+        Ok(res)
+    }
+
+    /// Remove an attribute on `id` in place while staying in compact storage.
+    /// Returns `Err(())` if `self` is not compact or `id` is not an element.
+    pub fn remove_attribute_compact(
+        &mut self,
+        id: NodeId,
+        local_name: &str,
+        namespace_uri: Option<&str>,
+    ) -> Result<Option<String>, ()> {
+        let input = self.input;
+        let DocStorage::Compact(t) = &mut self.storage else {
+            return Err(());
+        };
+        let res = t.remove_attribute_compact(id.0, input, local_name, namespace_uri)?;
+        self.invalidate_xpath_caches();
+        Ok(res)
+    }
+
     /// Create a compact-backed document with a single root element attached to
     /// the document node. Falls back to mutable storage on compact overflow.
     pub fn create_compact_root_element(
@@ -2463,9 +2523,18 @@ impl<'a> Document<'a> {
             dst_t.has_source_ranges = false;
             dst_t.namespace_aware = src_t.namespace_aware;
             dst_t.compact_serializable = src_t.compact_serializable;
-            if let Some(new_idx) =
-                dst_t.import_subtree_from(src_t, self.input, id.0, &extra, None, "")
-            {
+            let trusted_clone = inherit_ns && src_t.compact_serializable && src_t.namespace_aware;
+            if let Some(new_idx) = dst_t.import_subtree_from_mode_cached(
+                src_t,
+                self.input,
+                id.0,
+                &extra,
+                None,
+                false,
+                "",
+                None,
+                trusted_clone,
+            ) {
                 let doc = Document {
                     storage: DocStorage::Compact(dst_t),
                     root: NodeId(0),
@@ -2490,6 +2559,102 @@ impl<'a> Document<'a> {
     /// ancestor namespaces on the imported root and optionally appending it as
     /// the last child of `append_to`. Uses compact-to-compact flat copy when
     /// both documents are compact.
+    ///
+    /// Returns `None` without mutating or promoting `self` if `src_id` is not
+    /// Pre-reserve compact arena storage for a batch of upcoming
+    /// `import_subtree_with_ns` calls from compact sources, avoiding repeated
+    /// reallocations of `nodes`, `attrs`, `ns_decls`, and `owned_strings`.
+    pub fn reserve_for_compact_imports(
+        &mut self,
+        extra_nodes: usize,
+        extra_attrs: usize,
+        extra_ns_decls: usize,
+        extra_ns_ranges: usize,
+        extra_owned_bytes: usize,
+    ) {
+        if let DocStorage::Compact(dst_t) = &mut self.storage {
+            dst_t.nodes.reserve(extra_nodes);
+            dst_t.attrs.reserve(extra_attrs);
+            dst_t.ns_decls.reserve(extra_ns_decls);
+            dst_t.ns_decl_ranges.reserve(extra_ns_ranges);
+            dst_t.owned_strings.reserve(extra_owned_bytes);
+        }
+    }
+
+    /// Return an O(1) `(nodes, attrs, ns_decls, ns_ranges, owned_bytes)` size
+    /// estimate for importing `id` from a compact document.
+    pub fn compact_import_size_hint(
+        &self,
+        id: NodeId,
+    ) -> Option<(usize, usize, usize, usize, usize)> {
+        let DocStorage::Compact(t) = &self.storage else {
+            return None;
+        };
+        t.subtree_import_size_hint(self.input, id.0)
+    }
+
+    /// Like [`import_subtree_with_ns`](Self::import_subtree_with_ns), using a
+    /// caller-owned [`CompactImportCache`] for O(1) namespace interning across
+    /// large batches of imports into the same destination document.
+    pub fn import_subtree_with_ns_cached(
+        &mut self,
+        src: &Document<'_>,
+        src_id: NodeId,
+        inherit_ns: bool,
+        append_to: Option<NodeId>,
+        cache: &mut CompactImportCache,
+    ) -> Option<NodeId> {
+        if let Some(pid) = append_to {
+            if !self.is_valid_parent_node(pid) {
+                return None;
+            }
+        }
+        if !src.is_linkable_node(src_id) {
+            return None;
+        }
+        let extra = if inherit_ns {
+            src.inherited_ns_nearest_first(src_id)
+        } else {
+            Vec::new()
+        };
+        let dst_input = self.input;
+        if let (DocStorage::Compact(dst_t), DocStorage::Compact(src_t)) =
+            (&mut self.storage, &src.storage)
+        {
+            if let Some(new_idx) = dst_t.import_subtree_from_mode_cached(
+                src_t,
+                src.input,
+                src_id.0,
+                &extra,
+                append_to.map(|p| p.0),
+                false,
+                dst_input,
+                Some(&mut cache.ns_map),
+                false,
+            ) {
+                self.invalidate_xpath_caches();
+                return Some(NodeId(new_idx));
+            }
+        }
+        let new_id = self.import_subtree(src, src_id)?;
+        if !extra.is_empty() {
+            let owned_extra: Vec<(Cow<'static, str>, Cow<'static, str>)> = extra
+                .into_iter()
+                .map(|(p, u)| (Cow::Owned(p.to_string()), Cow::Owned(u.to_string())))
+                .collect();
+            if let Some(el) = self.element_mut(new_id) {
+                el.namespace_declarations.extend(owned_extra);
+            }
+        }
+        if let Some(pid) = append_to {
+            self.append_child(pid, new_id);
+        }
+        Some(new_id)
+    }
+
+    /// Deep-copy `src_id` from `src` into `self` (staying in compact storage
+    /// whenever both documents are compact), optionally appending it to
+    /// `append_to` and inheriting ancestor namespaces from `src`.
     ///
     /// Returns `None` without mutating or promoting `self` if `src_id` is not
     /// an importable node or if `append_to` is not a valid container node
@@ -3953,14 +4118,27 @@ impl<'a> Document<'a> {
         if let DocStorage::Compact(t) = &self.storage {
             if t.compact_serializable && id.0 < t.nodes.len() {
                 if opts.indent.is_none() && t.namespace_aware {
-                    self.write_compact_subtree_bytes_fast(
-                        t,
-                        id.0 as u32,
-                        out,
-                        opts,
-                        &missing,
-                        ascii_charrefs,
-                    );
+                    if let Some(children) = self.collect_parallel_children(t, id.0 as u32) {
+                        self.write_compact_subtree_bytes_parallel(
+                            t,
+                            id.0 as u32,
+                            &children,
+                            out,
+                            opts,
+                            &missing,
+                            ascii_charrefs,
+                            hint,
+                        );
+                    } else {
+                        self.write_compact_subtree_bytes_fast(
+                            t,
+                            id.0 as u32,
+                            out,
+                            opts,
+                            &missing,
+                            ascii_charrefs,
+                        );
+                    }
                 } else {
                     self.write_compact_node_to_bytes(
                         t,
@@ -4000,6 +4178,374 @@ impl<'a> Document<'a> {
         } else {
             out.extend_from_slice(text.as_bytes());
         }
+    }
+
+    /// Stream standalone node serialization directly into any `std::io::Write`
+    /// sink. For large compact documents without indentation, serializes
+    /// child subtrees in parallel waves into small bounded buffers so peak
+    /// extra memory stays low while utilizing multiple CPU cores.
+    pub fn write_node_standalone_to_writer<W: std::io::Write>(
+        &self,
+        id: NodeId,
+        opts: &XmlWriteOptions,
+        ascii_charrefs: bool,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        if let DocStorage::Compact(t) = &self.storage {
+            if t.compact_serializable
+                && id.0 < t.nodes.len()
+                && opts.indent.is_none()
+                && t.namespace_aware
+            {
+                if let Some(children) = self.collect_parallel_children(t, id.0 as u32) {
+                    let missing = self.inherited_ns_outermost_first(id);
+                    return self.write_compact_subtree_parallel_to_writer(
+                        t,
+                        id.0 as u32,
+                        &children,
+                        opts,
+                        &missing,
+                        ascii_charrefs,
+                        writer,
+                    );
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        self.write_node_standalone_bytes(id, opts, ascii_charrefs, &mut buf);
+        writer.write_all(&buf)
+    }
+
+    /// Return the direct children of `idx` if `idx` qualifies for parallel
+    /// compact serialization (large compact tree, fast-writable non-empty root
+    /// element with at least `PARALLEL_SERIALIZE_MIN_CHILDREN` direct children,
+    /// and more than 1 available CPU core).
+    fn collect_parallel_children(&self, t: &CompactTree<'a>, idx: u32) -> Option<Vec<u32>> {
+        if t.nodes.len() < PARALLEL_SERIALIZE_MIN_NODES {
+            return None;
+        }
+        let n = t.nodes[idx as usize];
+        if n.kind != KIND_ELEMENT
+            || n.first_child == IDX_NONE
+            || !compact_elem_can_fast_write(t, n, self.input)
+        {
+            return None;
+        }
+        let threads = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .clamp(1, 4);
+        if threads <= 1 {
+            return None;
+        }
+        let mut children = Vec::with_capacity(128);
+        let mut c = n.first_child;
+        while c != IDX_NONE {
+            children.push(c);
+            c = t.nodes[c as usize].next_sibling;
+        }
+        if children.len() < PARALLEL_SERIALIZE_MIN_CHILDREN {
+            return None;
+        }
+        Some(children)
+    }
+
+    /// Write the opening start tag `<name xmlns... attrs... extra_root_ns...>`
+    /// (with trailing `>`) of a fast-writable non-empty compact element.
+    fn write_compact_root_open_tag(
+        &self,
+        t: &CompactTree<'a>,
+        idx: u32,
+        extra_root_ns: &[(&str, &str)],
+        ascii_charrefs: bool,
+        out: &mut Vec<u8>,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                if ascii_charrefs {
+                    // SAFETY: AVX2 availability verified above.
+                    unsafe {
+                        self.write_compact_root_open_tag_avx2::<true>(t, idx, extra_root_ns, out);
+                    }
+                } else {
+                    unsafe {
+                        self.write_compact_root_open_tag_avx2::<false>(t, idx, extra_root_ns, out);
+                    }
+                }
+                return;
+            }
+        }
+        if ascii_charrefs {
+            unsafe {
+                self.write_compact_root_open_tag_impl::<true, false>(t, idx, extra_root_ns, out);
+            }
+        } else {
+            unsafe {
+                self.write_compact_root_open_tag_impl::<false, false>(t, idx, extra_root_ns, out);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn write_compact_root_open_tag_avx2<const ASCII: bool>(
+        &self,
+        t: &CompactTree<'a>,
+        idx: u32,
+        extra_root_ns: &[(&str, &str)],
+        out: &mut Vec<u8>,
+    ) {
+        self.write_compact_root_open_tag_impl::<ASCII, true>(t, idx, extra_root_ns, out);
+    }
+
+    #[inline(always)]
+    unsafe fn write_compact_root_open_tag_impl<const ASCII: bool, const USE_AVX2: bool>(
+        &self,
+        t: &CompactTree<'a>,
+        idx: u32,
+        extra_root_ns: &[(&str, &str)],
+        out: &mut Vec<u8>,
+    ) {
+        let input = self.input;
+        let owned = &t.owned_strings;
+        let n = *t.nodes.get_unchecked(idx as usize);
+        let mut fb = FastBuf::new(out);
+        let raw_name = t.elem_raw_name(n, input);
+        let rb = raw_name.as_bytes();
+        if !ASCII || rb.is_ascii() {
+            fb.ensure(rb.len() + 2);
+            fb.put_byte(b'<');
+            fb.put_bytes(rb);
+        } else {
+            fb.ensure(2);
+            fb.put_byte(b'<');
+            fb.write_ascii_charrefs(raw_name);
+        }
+        if (n.flags & FLAG_HAS_NS_DECLS) != 0 {
+            for &d in t.elem_ns_decls(idx, n) {
+                let pfx = d.prefix_in(input, owned);
+                let uri = if d.ns_id == NS_NONE {
+                    ""
+                } else {
+                    t.namespaces[d.ns_id as usize].as_ref()
+                };
+                if pfx.is_empty() {
+                    fb.ensure(8);
+                    fb.put_bytes(b" xmlns=\"");
+                } else {
+                    let pb = pfx.as_bytes();
+                    if !ASCII || pb.is_ascii() {
+                        fb.ensure(pb.len() + 9);
+                        fb.put_bytes(b" xmlns:");
+                        fb.put_bytes(pb);
+                        fb.put_bytes(b"=\"");
+                    } else {
+                        fb.ensure(9);
+                        fb.put_bytes(b" xmlns:");
+                        fb.write_ascii_charrefs(pfx);
+                        fb.ensure(2);
+                        fb.put_bytes(b"=\"");
+                    }
+                }
+                fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(uri);
+                fb.ensure(1);
+                fb.put_byte(b'"');
+            }
+        }
+        for &a in t.elem_attrs(n) {
+            let a_raw = a.raw_name_in(input, owned);
+            let ab = a_raw.as_bytes();
+            if !ASCII || ab.is_ascii() {
+                fb.ensure(ab.len() + 3);
+                fb.put_byte(b' ');
+                fb.put_bytes(ab);
+                fb.put_bytes(b"=\"");
+            } else {
+                fb.ensure(1);
+                fb.put_byte(b' ');
+                fb.write_ascii_charrefs(a_raw);
+                fb.ensure(2);
+                fb.put_bytes(b"=\"");
+            }
+            fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(a.value_str(input, owned));
+            fb.ensure(1);
+            fb.put_byte(b'"');
+        }
+        for &(pfx, uri) in extra_root_ns {
+            if pfx.is_empty() {
+                fb.ensure(8);
+                fb.put_bytes(b" xmlns=\"");
+            } else {
+                let pb = pfx.as_bytes();
+                if !ASCII || pb.is_ascii() {
+                    fb.ensure(pb.len() + 9);
+                    fb.put_bytes(b" xmlns:");
+                    fb.put_bytes(pb);
+                    fb.put_bytes(b"=\"");
+                } else {
+                    fb.ensure(7);
+                    fb.put_bytes(b" xmlns:");
+                    fb.write_ascii_charrefs(pfx);
+                    fb.ensure(2);
+                    fb.put_bytes(b"=\"");
+                }
+            }
+            fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(uri);
+            fb.ensure(1);
+            fb.put_byte(b'"');
+        }
+        fb.ensure(1);
+        fb.put_byte(b'>');
+    }
+
+    /// Write the closing tag `</name>` of a compact element.
+    fn write_compact_root_close_tag(
+        &self,
+        t: &CompactTree<'a>,
+        idx: u32,
+        ascii_charrefs: bool,
+        out: &mut Vec<u8>,
+    ) {
+        let n = t.nodes[idx as usize];
+        let raw_name = t.elem_raw_name(n, self.input);
+        let rb = raw_name.as_bytes();
+        let mut fb = FastBuf::new(out);
+        if !ascii_charrefs || rb.is_ascii() {
+            fb.ensure(rb.len() + 3);
+            // SAFETY: `ensure(rb.len() + 3)` just reserved enough capacity.
+            unsafe {
+                fb.put_bytes(b"</");
+                fb.put_bytes(rb);
+                fb.put_byte(b'>');
+            }
+        } else {
+            fb.ensure(2);
+            // SAFETY: `ensure` called before each write.
+            unsafe {
+                fb.put_bytes(b"</");
+                fb.write_ascii_charrefs(raw_name);
+                fb.ensure(1);
+                fb.put_byte(b'>');
+            }
+        }
+    }
+
+    /// Serialize `idx` in parallel into `out` (byte-identical to serial
+    /// `write_compact_subtree_bytes_fast`).
+    #[allow(clippy::too_many_arguments)]
+    fn write_compact_subtree_bytes_parallel(
+        &self,
+        t: &CompactTree<'a>,
+        idx: u32,
+        children: &[u32],
+        out: &mut Vec<u8>,
+        opts: &XmlWriteOptions,
+        extra_root_ns: &[(&str, &str)],
+        ascii_charrefs: bool,
+        size_hint: usize,
+    ) {
+        let num_threads = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+            .min(children.len());
+        let chunk_size = children.len().div_ceil(num_threads);
+        let per_chunk_cap = (size_hint / num_threads).saturating_add(4096);
+
+        self.write_compact_root_open_tag(t, idx, extra_root_ns, ascii_charrefs, out);
+        let chunks: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(num_threads);
+            for chunk in children.chunks(chunk_size) {
+                handles.push(s.spawn(move || {
+                    let mut buf = Vec::with_capacity(per_chunk_cap);
+                    for &cid in chunk {
+                        self.write_compact_subtree_bytes_fast(
+                            t,
+                            cid,
+                            &mut buf,
+                            opts,
+                            &[],
+                            ascii_charrefs,
+                        );
+                    }
+                    buf
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("compact serializer worker panicked"))
+                .collect()
+        });
+        for chunk in chunks {
+            out.extend_from_slice(&chunk);
+        }
+        self.write_compact_root_close_tag(t, idx, ascii_charrefs, out);
+    }
+
+    /// Stream `idx` in bounded parallel waves directly into `writer`, keeping
+    /// peak extra buffer memory small even for 100+ MB aggregates.
+    #[allow(clippy::too_many_arguments)]
+    fn write_compact_subtree_parallel_to_writer<W: std::io::Write>(
+        &self,
+        t: &CompactTree<'a>,
+        idx: u32,
+        children: &[u32],
+        opts: &XmlWriteOptions,
+        extra_root_ns: &[(&str, &str)],
+        ascii_charrefs: bool,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        let num_threads = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+            .min(children.len());
+
+        let mut tag_buf = Vec::with_capacity(256);
+        self.write_compact_root_open_tag(t, idx, extra_root_ns, ascii_charrefs, &mut tag_buf);
+        writer.write_all(&tag_buf)?;
+
+        // Process in waves of up to 256 children per worker so peak extra
+        // memory stays around ~10-16 MiB even on 100+ MiB feeds while
+        // saturating all worker cores.
+        let wave_size = (num_threads * 256).min(children.len());
+        let mut bufs: Vec<Vec<u8>> = (0..num_threads).map(|_| Vec::new()).collect();
+        for wave in children.chunks(wave_size) {
+            let sub_size = wave.len().div_ceil(num_threads);
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(num_threads);
+                for (chunk, buf) in wave.chunks(sub_size).zip(bufs.iter_mut()) {
+                    handles.push(s.spawn(move || {
+                        buf.clear();
+                        for &cid in chunk {
+                            self.write_compact_subtree_bytes_fast(
+                                t,
+                                cid,
+                                buf,
+                                opts,
+                                &[],
+                                ascii_charrefs,
+                            );
+                        }
+                    }));
+                }
+                for h in handles {
+                    h.join()
+                        .expect("compact streaming serializer worker panicked");
+                }
+            });
+            let active = wave.len().div_ceil(sub_size);
+            for buf in &bufs[..active] {
+                if !buf.is_empty() {
+                    writer.write_all(buf)?;
+                }
+            }
+        }
+
+        tag_buf.clear();
+        self.write_compact_root_close_tag(t, idx, ascii_charrefs, &mut tag_buf);
+        writer.write_all(&tag_buf)
     }
 
     /// Serialize a single node (and its subtree) into any `fmt::Write` sink
@@ -6952,5 +7498,167 @@ mod dom_tests {
         assert_eq!(p00001_uri.as_deref(), Some("urn:inner:override"));
         assert_eq!(p00002_uri.as_deref(), Some("urn:own:keep"));
         assert_eq!(p09999_uri.as_deref(), Some("urn:outer:15"));
+    }
+
+    #[test]
+    fn parallel_compact_serialization_matches_serial_byte_for_byte() {
+        // Build a large compact document (>2048 nodes, >64 direct children)
+        // with namespaces, attributes, text, comments, PIs, CDATA, and UTF-8.
+        let mut xml = String::from(
+            r#"<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" Name="test">"#,
+        );
+        for i in 0..160 {
+            xml.push_str(&format!(
+                r#"<md:EntityDescriptor xmlns:ds="http://www.w3.org/2000/09/xmldsig#" entityID="https://idp{i}.example.org/shibboleth"><!-- c{i} --><?pi data{i}?><md:Organization><md:OrganizationName xml:lang="sv">Universitet ÅÄÖ {i} &amp; &lt;test&gt;</md:OrganizationName><md:OrganizationURL>https://idp{i}.example.org</md:OrganizationURL></md:Organization><md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"><md:KeyDescriptor use="signing"><ds:KeyInfo><ds:X509Data><ds:X509Certificate>QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor><md:AssertionConsumerService Binding="urn:b" Location="https://idp{i}.example.org/acs" index="1"/></md:SPSSODescriptor><md:Extensions><![CDATA[raw <data> {i}]]></md:Extensions></md:EntityDescriptor>"#
+            ));
+        }
+        xml.push_str("</md:EntitiesDescriptor>");
+
+        let doc = Parser::new().parse(&xml).unwrap();
+        let root = doc.document_element().unwrap();
+        let DocStorage::Compact(t) = &doc.storage else {
+            panic!("expected compact storage");
+        };
+        assert!(t.nodes.len() >= PARALLEL_SERIALIZE_MIN_NODES);
+
+        for ascii_charrefs in [false, true] {
+            for expand_empty in [false, true] {
+                let mut opts = XmlWriteOptions::compact();
+                opts.expand_empty_elements = expand_empty;
+
+                let mut serial = Vec::new();
+                doc.write_compact_subtree_bytes_fast(
+                    t,
+                    root.0 as u32,
+                    &mut serial,
+                    &opts,
+                    &[],
+                    ascii_charrefs,
+                );
+
+                let mut parallel = Vec::new();
+                doc.write_node_standalone_bytes(root, &opts, ascii_charrefs, &mut parallel);
+                assert_eq!(
+                    parallel, serial,
+                    "bytes mismatch ascii={ascii_charrefs} expand={expand_empty}"
+                );
+
+                let mut streamed = Vec::new();
+                doc.write_node_standalone_to_writer(root, &opts, ascii_charrefs, &mut streamed)
+                    .unwrap();
+                assert_eq!(
+                    streamed, serial,
+                    "writer mismatch ascii={ascii_charrefs} expand={expand_empty}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batch_cached_compact_import_preserves_compact_serializable() {
+        let mut dst = Document::create_compact_root_element(
+            "EntitiesDescriptor",
+            Some("urn:oasis:names:tc:SAML:2.0:metadata"),
+            Some("md"),
+            &[("md", "urn:oasis:names:tc:SAML:2.0:metadata")],
+        );
+        let dst_root = dst.document_element().unwrap();
+
+        let srcs: Vec<(Document<'static>, NodeId)> = (0..10)
+            .map(|i| {
+                let s = format!(
+                    r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" entityID="https://e{i}.example.org"><ds:Signature/></md:EntityDescriptor>"#
+                );
+                let d = Parser::new().parse(&s).unwrap();
+                d.clone_subtree_as_document(d.document_element().unwrap(), true)
+                    .unwrap()
+            })
+            .collect();
+
+        let (mut n, mut a, mut nd, mut nr, mut ob) = (0, 0, 0, 0, 0);
+        for (d, r) in &srcs {
+            let (dn, da, dnd, dnr, dob) = d.compact_import_size_hint(*r).unwrap();
+            n += dn;
+            a += da;
+            nd += dnd;
+            nr += dnr;
+            ob += dob;
+        }
+        dst.reserve_for_compact_imports(n, a, nd, nr, ob);
+
+        let mut cache = CompactImportCache::new();
+        for (d, r) in &srcs {
+            dst.import_subtree_with_ns_cached(d, *r, true, Some(dst_root), &mut cache)
+                .unwrap();
+        }
+        assert!(dst.is_compact());
+        assert!(!dst.can_have_bare_name_under_default_ns());
+        let out = dst.to_xml();
+        let reparsed = Parser::new().parse(&out).unwrap();
+        assert_eq!(
+            reparsed
+                .children(reparsed.document_element().unwrap())
+                .len(),
+            10
+        );
+    }
+
+    #[test]
+    fn compact_set_and_remove_attribute_preserves_compact_storage() {
+        let mut doc = Document::create_compact_root_element(
+            "EntitiesDescriptor",
+            Some("urn:oasis:names:tc:SAML:2.0:metadata"),
+            Some("md"),
+            &[("md", "urn:oasis:names:tc:SAML:2.0:metadata")],
+        );
+        let root = doc.document_element().unwrap();
+        assert_eq!(
+            doc.set_attribute_compact(root, "Name", None, None, "initial"),
+            Ok(None)
+        );
+        assert!(doc.is_compact());
+        assert!(!doc.can_have_bare_name_under_default_ns());
+
+        // Import a child so root's attrs are no longer at the tail of `t.attrs`.
+        let child_doc = Parser::new()
+            .parse(r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://e1.example.org"/>"#)
+            .unwrap();
+        doc.import_subtree_with_ns(
+            &child_doc,
+            child_doc.document_element().unwrap(),
+            true,
+            Some(root),
+        )
+        .unwrap();
+
+        // Update existing attribute and add new ones (finalize + sign pattern).
+        assert_eq!(
+            doc.set_attribute_compact(root, "Name", None, None, "https://mds.example.org/edugain"),
+            Ok(Some("initial".to_string()))
+        );
+        assert_eq!(
+            doc.set_attribute_compact(root, "cacheDuration", None, None, "PT5H"),
+            Ok(None)
+        );
+        assert_eq!(
+            doc.set_attribute_compact(root, "ID", None, None, "_20261209T120000Z"),
+            Ok(None)
+        );
+        assert!(doc.is_compact());
+        assert!(!doc.can_have_bare_name_under_default_ns());
+
+        let xml = doc.to_xml();
+        assert!(xml.contains(r#"Name="https://mds.example.org/edugain""#));
+        assert!(xml.contains(r#"cacheDuration="PT5H""#));
+        assert!(xml.contains(r#"ID="_20261209T120000Z""#));
+        assert!(xml.contains(r#"entityID="https://e1.example.org""#));
+
+        // Remove attribute in place.
+        assert_eq!(
+            doc.remove_attribute_compact(root, "cacheDuration", None),
+            Ok(Some("PT5H".to_string()))
+        );
+        assert!(doc.is_compact());
+        assert!(!doc.to_xml().contains("cacheDuration"));
     }
 }

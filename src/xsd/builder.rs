@@ -200,6 +200,13 @@ impl XsdValidator {
             enforce_qname_length_facets: true,
             substitution_groups: HashMap::new(),
             lenient: false,
+            elements_vec: Vec::new(),
+            elements_by_local: HashMap::new(),
+            types_vec: Vec::new(),
+            types_by_local: HashMap::new(),
+            global_attrs_vec: Vec::new(),
+            global_attrs_by_local: HashMap::new(),
+            subst_by_local: HashMap::new(),
         };
 
         let schema_elem = schema_doc
@@ -553,6 +560,10 @@ impl XsdValidator {
                     )?;
                 }
             }
+
+            // Precompute per-complex-type inheritance caches and zero-alloc
+            // local-name lookup indices once for the compiled schema.
+            validator.finalize_validation_caches();
         }
 
         Ok(validator)

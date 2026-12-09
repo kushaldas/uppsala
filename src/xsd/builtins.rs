@@ -4,6 +4,7 @@
 //! decimal, float, double, integer variants, date/time types, binary types,
 //! name types, etc.), whitespace normalization, and facet enforcement.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use crate::dom::{Document, NodeId};
@@ -427,38 +428,174 @@ pub(crate) fn whitespace_for_type(bt: &BuiltInType) -> WhiteSpaceHandling {
     }
 }
 
+/// Lookup table for single-pass zero-allocation `xs:base64Binary` validation:
+/// 0 = invalid, 1 = base64 data char (`A-Z`, `a-z`, `0-9`, `+`, `/`),
+/// 2 = ASCII whitespace (` `, `\t`, `\n`, `\r`, `\x0B`, `\x0C`),
+/// 3 = padding (`=`), 4 = non-ASCII (defer to `char` fallback).
+const BASE64_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = if i >= 0x80 {
+            4
+        } else {
+            match i as u8 {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => 1,
+                b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C => 2,
+                b'=' => 3,
+                _ => 0,
+            }
+        };
+        i += 1;
+    }
+    t
+};
+
+/// Zero-allocation single-pass `xs:base64Binary` validator.
+#[inline]
+fn is_valid_base64_binary(text: &str) -> bool {
+    let mut non_ws = 0usize;
+    let mut pad_count = 0u8;
+    for &b in text.as_bytes() {
+        match BASE64_LUT[b as usize] {
+            1 => {
+                if pad_count > 0 {
+                    return false;
+                }
+                non_ws += 1;
+            }
+            2 => {}
+            3 => {
+                pad_count = pad_count.saturating_add(1);
+                if pad_count > 2 {
+                    return false;
+                }
+                non_ws += 1;
+            }
+            4 => {
+                // Rare non-ASCII path: mirror `c.is_whitespace()` filtering.
+                return is_valid_base64_binary_unicode(text);
+            }
+            _ => return false,
+        }
+    }
+    non_ws == 0 || (non_ws.is_multiple_of(4) && pad_count <= 2)
+}
+
+#[cold]
+fn is_valid_base64_binary_unicode(text: &str) -> bool {
+    let mut non_ws = 0usize;
+    let mut pad_count = 0u8;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if c == '=' {
+            pad_count = pad_count.saturating_add(1);
+            if pad_count > 2 {
+                return false;
+            }
+            non_ws += 1;
+        } else if c.is_ascii_alphanumeric() || c == '+' || c == '/' {
+            if pad_count > 0 {
+                return false;
+            }
+            non_ws += 1;
+        } else {
+            return false;
+        }
+    }
+    non_ws == 0 || (non_ws.is_multiple_of(4) && pad_count <= 2)
+}
+
+/// Zero-allocation single-pass `xs:hexBinary` validator.
+#[inline]
+fn is_valid_hex_binary(text: &str) -> bool {
+    let mut non_ws = 0usize;
+    for &b in text.as_bytes() {
+        if b.is_ascii_hexdigit() {
+            non_ws += 1;
+        } else if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
+            continue;
+        } else if b >= 0x80 {
+            let mut count = 0usize;
+            for c in text.chars() {
+                if c.is_whitespace() {
+                    continue;
+                }
+                if !c.is_ascii_hexdigit() {
+                    return false;
+                }
+                count += 1;
+            }
+            return count.is_multiple_of(2);
+        } else {
+            return false;
+        }
+    }
+    non_ws.is_multiple_of(2)
+}
+
 /// Apply XSD whiteSpace normalization to a string value.
-/// - Preserve: return as-is
-/// - Replace: replace CR, LF, TAB with space
-/// - Collapse: replace CR/LF/TAB with space, collapse runs of spaces, strip leading/trailing
-pub(crate) fn apply_whitespace_normalization(text: &str, mode: &WhiteSpaceHandling) -> String {
+/// - Preserve: return as-is (zero allocation)
+/// - Replace: replace CR, LF, TAB with space (zero allocation when clean)
+/// - Collapse: replace CR/LF/TAB with space, collapse runs of spaces, strip
+///   leading/trailing (zero allocation when already collapsed)
+pub(crate) fn apply_whitespace_normalization<'a>(
+    text: &'a str,
+    mode: &WhiteSpaceHandling,
+) -> Cow<'a, str> {
     match mode {
-        WhiteSpaceHandling::Preserve => text.to_string(),
-        WhiteSpaceHandling::Replace => text
-            .chars()
-            .map(|c| {
-                if c == '\r' || c == '\n' || c == '\t' {
+        WhiteSpaceHandling::Preserve => Cow::Borrowed(text),
+        WhiteSpaceHandling::Replace => {
+            if !text
+                .as_bytes()
+                .iter()
+                .any(|&b| b == b'\r' || b == b'\n' || b == b'\t')
+            {
+                return Cow::Borrowed(text);
+            }
+            let mut out = String::with_capacity(text.len());
+            for c in text.chars() {
+                out.push(if c == '\r' || c == '\n' || c == '\t' {
                     ' '
                 } else {
                     c
-                }
-            })
-            .collect(),
+                });
+            }
+            Cow::Owned(out)
+        }
         WhiteSpaceHandling::Collapse => {
-            let replaced: String = text
-                .chars()
-                .map(|c| {
-                    if c == '\r' || c == '\n' || c == '\t' {
-                        ' '
-                    } else {
-                        c
+            let bytes = text.as_bytes();
+            if bytes.is_empty() {
+                return Cow::Borrowed(text);
+            }
+            let mut already_collapsed = bytes[0] != b' ' && bytes[bytes.len() - 1] != b' ';
+            if already_collapsed {
+                let mut prev_space = false;
+                for &b in bytes {
+                    if b == b'\r' || b == b'\n' || b == b'\t' {
+                        already_collapsed = false;
+                        break;
                     }
-                })
-                .collect();
-            let mut result = String::with_capacity(replaced.len());
+                    if b == b' ' {
+                        if prev_space {
+                            already_collapsed = false;
+                            break;
+                        }
+                        prev_space = true;
+                    } else {
+                        prev_space = false;
+                    }
+                }
+            }
+            if already_collapsed {
+                return Cow::Borrowed(text);
+            }
+            let mut result = String::with_capacity(text.len());
             let mut prev_space = true; // true to strip leading spaces
-            for c in replaced.chars() {
-                if c == ' ' {
+            for c in text.chars() {
+                if c == ' ' || c == '\r' || c == '\n' || c == '\t' {
                     if !prev_space {
                         result.push(' ');
                     }
@@ -472,7 +609,7 @@ pub(crate) fn apply_whitespace_normalization(text: &str, mode: &WhiteSpaceHandli
             if result.ends_with(' ') {
                 result.pop();
             }
-            result
+            Cow::Owned(result)
         }
     }
 }
@@ -485,32 +622,54 @@ pub(crate) fn validate_builtin_value(
     errors: &mut Vec<ValidationError>,
     lenient: bool,
 ) {
+    // Fast paths that never allocate or mutate `text`:
+    match bt {
+        BuiltInType::String
+        | BuiltInType::AnyType
+        | BuiltInType::AnySimpleType
+        | BuiltInType::NormalizedString
+        | BuiltInType::Token => return,
+        BuiltInType::AnyURI if lenient => return,
+        BuiltInType::Base64Binary => {
+            if !is_valid_base64_binary(text) {
+                let normalized =
+                    apply_whitespace_normalization(text, &WhiteSpaceHandling::Collapse);
+                errors.push(ValidationError {
+                    message: format!("'{}' is not valid base64Binary", normalized),
+                    line: Some(doc.node_line(node)),
+                    column: Some(doc.node_column(node)),
+                });
+            }
+            return;
+        }
+        BuiltInType::HexBinary => {
+            if !is_valid_hex_binary(text) {
+                let normalized =
+                    apply_whitespace_normalization(text, &WhiteSpaceHandling::Collapse);
+                errors.push(ValidationError {
+                    message: format!("'{}' is not valid hexBinary", normalized),
+                    line: Some(doc.node_line(node)),
+                    column: Some(doc.node_column(node)),
+                });
+            }
+            return;
+        }
+        _ => {}
+    }
+
     // Apply XSD whiteSpace normalization before any validation.
     // Per XSD Part 2, whiteSpace is a pre-processing step applied to the
     // ·lexical representation· before all other facet checks and type validation.
     let ws_mode = whitespace_for_type(bt);
     let normalized = apply_whitespace_normalization(text, &ws_mode);
-    let text = &normalized;
+    let text: &str = normalized.as_ref();
 
     match bt {
-        BuiltInType::String | BuiltInType::AnyType | BuiltInType::AnySimpleType => {
-            // Any string is valid
-        }
-        BuiltInType::NormalizedString => {
-            // After replace normalization, CR/LF/TAB should already be gone.
-            // This check is for safety.
-            if text.contains('\r') || text.contains('\n') || text.contains('\t') {
-                errors.push(ValidationError {
-                    message: "normalizedString must not contain CR, LF, or TAB".to_string(),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::Token => {
-            // After collapse normalization, text is already collapsed.
-            // Nothing further to check for plain xs:token.
-        }
+        BuiltInType::String
+        | BuiltInType::AnyType
+        | BuiltInType::AnySimpleType
+        | BuiltInType::NormalizedString
+        | BuiltInType::Token => {}
         BuiltInType::Boolean => {
             let v = text.trim();
             if !matches!(v, "true" | "false" | "1" | "0") {
@@ -754,44 +913,7 @@ pub(crate) fn validate_builtin_value(
                 });
             }
         }
-        // MS test: hexBinary003 — strip internal whitespace before validation
-        BuiltInType::HexBinary => {
-            let v: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-            if !v.len().is_multiple_of(2) || !v.chars().all(|c| c.is_ascii_hexdigit()) {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not valid hexBinary", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::Base64Binary => {
-            let v: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-            let is_valid = if v.is_empty() {
-                true
-            } else if !v.len().is_multiple_of(4) {
-                false
-            } else {
-                let pad_count = v.chars().rev().take_while(|&c| c == '=').count();
-                if pad_count > 2 {
-                    false
-                } else {
-                    let data_part = &v[..v.len() - pad_count];
-                    let pad_part = &v[v.len() - pad_count..];
-                    data_part
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/')
-                        && pad_part.chars().all(|c| c == '=')
-                }
-            };
-            if !is_valid {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not valid base64Binary", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
+        BuiltInType::HexBinary | BuiltInType::Base64Binary => unreachable!(),
         BuiltInType::AnyURI => {
             // `anyURI` validation here is intentionally minimal: after XSD whitespace normalization,
             // strict mode rejects values containing a space (and thus any collapsed whitespace).
@@ -1136,13 +1258,24 @@ pub(crate) fn type_aware_length(
             trimmed.len() / 2
         }
         BuiltInType::Base64Binary => {
-            // Count decoded octets from base64
-            let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-            if stripped.is_empty() {
+            // Count decoded octets from base64 without allocating.
+            let mut non_ws = 0usize;
+            let mut trailing_pad = 0usize;
+            for c in text.chars() {
+                if c.is_whitespace() {
+                    continue;
+                }
+                non_ws += 1;
+                if c == '=' {
+                    trailing_pad += 1;
+                } else {
+                    trailing_pad = 0;
+                }
+            }
+            if non_ws == 0 {
                 return 0;
             }
-            let padding = stripped.chars().rev().take_while(|&c| c == '=').count();
-            let non_padding = stripped.len() - padding;
+            let non_padding = non_ws - trailing_pad;
             // Each 4 base64 chars = 3 bytes, minus padding bytes
             (non_padding * 3) / 4
         }

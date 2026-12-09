@@ -52,6 +52,16 @@ pub struct XsdValidator {
     /// accepts values containing spaces). Default `false` (strict, spec-faithful).
     /// See [`XsdValidator::set_lenient`].
     pub(super) lenient: bool,
+    /// Pre-indexed zero-allocation lookup tables populated once at the end of
+    /// schema construction (`state.depth == 0`).
+    pub(super) elements_vec: Vec<((Option<String>, String), ElementDecl)>,
+    pub(super) elements_by_local: HashMap<String, Vec<usize>>,
+    pub(super) types_vec: Vec<((Option<String>, String), TypeDef)>,
+    pub(super) types_by_local: HashMap<String, Vec<usize>>,
+    pub(super) global_attrs_vec: Vec<((Option<String>, String), AttributeDecl)>,
+    pub(super) global_attrs_by_local: HashMap<String, Vec<usize>>,
+    pub(super) subst_by_local:
+        HashMap<String, Vec<((Option<String>, String), Vec<(Option<String>, String)>)>>,
 }
 
 /// An element declaration parsed from the schema.
@@ -281,6 +291,18 @@ pub(crate) struct ModelGroupDef {
     pub(super) content: ContentModel,
 }
 
+/// Precomputed per-`ComplexTypeDef` validation metadata built once at schema
+/// finalization time so validation never re-walks inheritance chains or clones
+/// attribute/particle vectors per element instance.
+#[derive(Debug, Clone)]
+pub(crate) struct ComplexTypeCache {
+    pub(super) has_cycle: bool,
+    pub(super) effective_attributes: Vec<AttributeDecl>,
+    pub(super) has_required_attr: bool,
+    pub(super) effective_wildcard: Option<AttributeWildcard>,
+    pub(super) effective_particles: Option<Vec<Particle>>,
+}
+
 /// A complex type definition.
 ///
 /// Represents an XSD complex type with its content model, attributes,
@@ -306,6 +328,8 @@ pub(crate) struct ComplexTypeDef {
     /// Unresolved attribute group references (namespace, local_name) from xs:attributeGroup ref.
     /// Used to re-resolve after xs:redefine updates the attribute group definition.
     pub(super) attribute_group_refs: Vec<(Option<String>, String)>,
+    /// Precomputed inheritance-resolved validation cache (populated at build time).
+    pub(super) cache: Option<Box<ComplexTypeCache>>,
 }
 
 /// Content model for a complex type.
