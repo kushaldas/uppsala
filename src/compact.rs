@@ -703,8 +703,11 @@ impl<'a> CompactTree<'a> {
 
     #[inline(always)]
     pub(crate) fn elem_attrs(&self, node: CompactNode) -> &[CompactAttr] {
-        let start = node.elem_attr_start();
         let len = node.elem_attr_len();
+        if len == 0 {
+            return &[];
+        }
+        let start = node.elem_attr_start();
         &self.attrs[start..start + len]
     }
 
@@ -818,7 +821,6 @@ impl<'a> CompactTree<'a> {
                 self.owned_strings.push_str(value);
                 self.attrs[pos].val_start = voff as u32;
                 self.attrs[pos].val_len = (value.len() as u32) | VAL_OWNED_BIT;
-                self.has_source_ranges = false;
                 self.view_cache = OnceLock::new();
                 return Ok(Some(old));
             }
@@ -838,7 +840,7 @@ impl<'a> CompactTree<'a> {
         {
             return Err(());
         }
-        let at_tail = attr_start + attr_len == self.attrs.len();
+        let at_tail = attr_len > 0 && attr_start + attr_len == self.attrs.len();
         let new_start = if at_tail {
             attr_start
         } else {
@@ -853,7 +855,7 @@ impl<'a> CompactTree<'a> {
         let voff = self.owned_strings.len() as u32;
         self.owned_strings.push_str(value);
 
-        if !at_tail {
+        if !at_tail && attr_len > 0 {
             self.attrs.reserve(new_len);
             for i in 0..attr_len {
                 let existing = self.attrs[attr_start + i];
@@ -869,7 +871,6 @@ impl<'a> CompactTree<'a> {
             NS_NONE,
         ));
         self.nodes[id].aux1 = CompactNode::pack_elem_attrs(new_start, new_len);
-        self.has_source_ranges = false;
         self.view_cache = OnceLock::new();
         Ok(None)
     }
@@ -916,8 +917,15 @@ impl<'a> CompactTree<'a> {
         for i in pos..end - 1 {
             self.attrs[i] = self.attrs[i + 1];
         }
-        self.nodes[id].aux1 = CompactNode::pack_elem_attrs(attr_start, attr_len - 1);
-        self.has_source_ranges = false;
+        let new_len = attr_len - 1;
+        if end == self.attrs.len() {
+            // Reclaim the freed tail slot so repeated set/remove cycles on the
+            // tail element stay constant-size (`elem_attrs` short-circuits
+            // `len == 0` so empty attribute ranges never index the old tail).
+            self.attrs.pop();
+        }
+        let new_start = if new_len == 0 { 0 } else { attr_start };
+        self.nodes[id].aux1 = CompactNode::pack_elem_attrs(new_start, new_len);
         self.view_cache = OnceLock::new();
         Ok(Some(old))
     }

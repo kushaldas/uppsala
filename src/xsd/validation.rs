@@ -11,6 +11,7 @@
 //! - Substitution group matching for element declarations
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::dom::{Document, NodeId, NodeKindTag};
 use crate::error::ValidationError;
@@ -102,7 +103,7 @@ impl XsdValidator {
         }
         for (key, cache) in computed {
             if let Some(TypeDef::Complex(ct)) = self.types.get_mut(&key) {
-                ct.cache = Some(Box::new(cache));
+                ct.cache = Some(Arc::new(cache));
             }
         }
 
@@ -185,9 +186,9 @@ impl XsdValidator {
         types: &HashMap<(Option<String>, String), TypeDef>,
     ) {
         if let TypeRef::Inline(td) = type_ref {
-            if let TypeDef::Complex(ct) = td.as_mut() {
+            if let TypeDef::Complex(ct) = Arc::make_mut(td) {
                 Self::populate_inline_caches_in_content_model_with_types(&mut ct.content, types);
-                ct.cache = Some(Box::new(Self::build_complex_type_cache_with_types(
+                ct.cache = Some(Arc::new(Self::build_complex_type_cache_with_types(
                     ct, types,
                 )));
             }
@@ -1243,16 +1244,9 @@ impl XsdValidator {
             let errors_before_attrs = errors.len();
 
             doc.for_each_attribute_full(node, |attr_ns, attr_prefix, attr_local, attr_val| {
-                // Skip namespace declarations
-                if attr_local == "xmlns" || attr_prefix == Some("xmlns") {
-                    return;
-                }
-                // Skip {http://www.w3.org/2001/XMLSchema-instance}* attributes
-                if attr_ns == Some(XSI_NAMESPACE) {
-                    return;
-                }
-
-                // Match against explicit attribute declarations
+                // Match against explicit attribute declarations first so schemas
+                // that explicitly declare e.g. `p:xmlns` or `xsi:schemaLocation`
+                // enforce required presence and datatype validation.
                 if let Some((idx, attr_decl)) = effective_attrs
                     .iter()
                     .enumerate()
@@ -1271,6 +1265,14 @@ impl XsdValidator {
                         &attr_decl.type_ref
                     };
                     self.validate_attribute_value(attr_val, resolved_type_ref, doc, node, errors);
+                    return;
+                }
+
+                // Unmatched namespace declarations and xsi:* attributes are exempt.
+                if attr_local == "xmlns"
+                    || attr_prefix == Some("xmlns")
+                    || attr_ns == Some(XSI_NAMESPACE)
+                {
                     return;
                 }
 

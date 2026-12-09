@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::dom::{Document, NodeKind};
 use crate::error::{XmlError, XmlResult};
@@ -281,7 +282,7 @@ impl XsdValidator {
                                     if let Some(NodeKind::Element(ge)) = schema_doc.node_kind(gc) {
                                         if is_xs_element(ge) && ge.name.local_name == "simpleType" {
                                             let td = parse_simple_type(schema_doc, gc)?;
-                                            inline_type = Some(TypeRef::Inline(Box::new(td)));
+                                            inline_type = Some(TypeRef::Inline(Arc::new(td)));
                                         }
                                     }
                                 }
@@ -442,7 +443,7 @@ impl XsdValidator {
                                                 && ge.name.local_name == "simpleType"
                                             {
                                                 let td = parse_simple_type(schema_doc, gc)?;
-                                                inline_type = Some(TypeRef::Inline(Box::new(td)));
+                                                inline_type = Some(TypeRef::Inline(Arc::new(td)));
                                             }
                                         }
                                     }

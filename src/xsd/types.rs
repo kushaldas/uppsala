@@ -8,6 +8,7 @@
 //! parsing (builder/parser) through validation.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::wildcard::{
     intersect_namespace_constraints, stricter_process_contents, union_namespace_constraints,
@@ -60,9 +61,11 @@ pub struct XsdValidator {
     pub(super) types_by_local: HashMap<String, Vec<usize>>,
     pub(super) global_attrs_vec: Vec<((Option<String>, String), AttributeDecl)>,
     pub(super) global_attrs_by_local: HashMap<String, Vec<usize>>,
-    pub(super) subst_by_local:
-        HashMap<String, Vec<((Option<String>, String), Vec<(Option<String>, String)>)>>,
+    pub(super) subst_by_local: HashMap<String, Vec<SubstGroupEntry>>,
 }
+
+pub(crate) type QNameKey = (Option<String>, String);
+pub(crate) type SubstGroupEntry = (QNameKey, Vec<QNameKey>);
 
 /// An element declaration parsed from the schema.
 ///
@@ -143,7 +146,7 @@ pub(crate) enum IdentityConstraintKind {
 #[derive(Debug, Clone)]
 pub(crate) enum TypeRef {
     Named(Option<String>, String), // (namespace, local_name)
-    Inline(Box<TypeDef>),
+    Inline(Arc<TypeDef>),
     BuiltIn(BuiltInType),
 }
 
@@ -329,7 +332,7 @@ pub(crate) struct ComplexTypeDef {
     /// Used to re-resolve after xs:redefine updates the attribute group definition.
     pub(super) attribute_group_refs: Vec<(Option<String>, String)>,
     /// Precomputed inheritance-resolved validation cache (populated at build time).
-    pub(super) cache: Option<Box<ComplexTypeCache>>,
+    pub(super) cache: Option<Arc<ComplexTypeCache>>,
 }
 
 /// Content model for a complex type.

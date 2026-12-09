@@ -113,7 +113,7 @@ pub(super) fn parse_element_decl(
                     continue;
                 }
                 if child_elem.name.local_name == "complexType" {
-                    inline_type = TypeRef::Inline(Box::new(parse_complex_type(
+                    inline_type = TypeRef::Inline(std::sync::Arc::new(parse_complex_type(
                         doc,
                         child,
                         local_elem_ns,
@@ -125,7 +125,8 @@ pub(super) fn parse_element_decl(
                         block_default_rst,
                     )?));
                 } else if child_elem.name.local_name == "simpleType" {
-                    inline_type = TypeRef::Inline(Box::new(parse_simple_type(doc, child)?));
+                    inline_type =
+                        TypeRef::Inline(std::sync::Arc::new(parse_simple_type(doc, child)?));
                 }
             }
         }
@@ -1233,7 +1234,9 @@ fn parse_attribute_decl(
         for child in doc.children(node) {
             if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
                 if is_xs_element(child_elem) && child_elem.name.local_name == "simpleType" {
-                    found_inline = Some(TypeRef::Inline(Box::new(parse_simple_type(doc, child)?)));
+                    found_inline = Some(TypeRef::Inline(std::sync::Arc::new(parse_simple_type(
+                        doc, child,
+                    )?)));
                     break;
                 }
             }
