@@ -139,7 +139,7 @@ pub mod xslt;
 
 pub use c14n::{C14nStreamError, C14nStreamOptions, C14nStreamResult};
 pub use dom::{
-    Attribute, ChildrenIter, Document, Element, NodeId, NodeKind, NodeKindTag,
+    Attribute, ChildrenIter, CompactImportCache, Document, Element, NodeId, NodeKind, NodeKindTag,
     ProcessingInstruction, QName, XmlDeclaration, XmlWriteOptions, COMPACT_NS_NONE,
 };
 pub use error::{

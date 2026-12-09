@@ -100,13 +100,6 @@ fn is_xs_element(elem: &crate::dom::Element<'_>) -> bool {
     elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
 }
 
-/// Returns `true` iff `attr` is in the W3C XML Schema Instance namespace
-/// (`http://www.w3.org/2001/XMLSchema-instance`).
-#[inline]
-fn is_xsi_attribute(attr: &crate::dom::Attribute<'_>) -> bool {
-    attr.name.namespace_uri.as_deref() == Some(XSI_NAMESPACE)
-}
-
 // ── Re-exports ───────────────────────────────────────────────────────────────
 
 /// The primary public type: construct via `XsdValidator::from_schema()` and call

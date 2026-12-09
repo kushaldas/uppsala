@@ -548,7 +548,7 @@ fn chameleon_fixup_type_ref(type_ref: &mut TypeRef, target_ns: &Option<String>) 
             }
         }
         TypeRef::Inline(ref mut td) => {
-            chameleon_fixup_type_def(td, target_ns);
+            chameleon_fixup_type_def(std::sync::Arc::make_mut(td), target_ns);
         }
         _ => {}
     }

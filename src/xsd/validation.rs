@@ -10,9 +10,10 @@
 //! - xsi:type resolution and type substitution blocking checks
 //! - Substitution group matching for element declarations
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use crate::dom::{Document, NodeId, NodeKind};
+use crate::dom::{Document, NodeId, NodeKindTag};
 use crate::error::ValidationError;
 use crate::namespace::build_resolver_for_node;
 
@@ -23,12 +24,41 @@ use super::builtins::{
 use super::parser::parse_builtin_type;
 use super::types::*;
 use super::wildcard::wildcard_allows_namespace;
-use super::{is_xsi_attribute, XSI_NAMESPACE, XS_NAMESPACE};
+use super::{XSI_NAMESPACE, XS_NAMESPACE};
 
-fn attr_decl_matches(attr: &crate::dom::Attribute<'_>, decl: &AttributeDecl) -> bool {
-    attr.name.local_name == decl.name
-        && attr.name.namespace_uri.as_deref() == decl.namespace.as_deref()
+#[inline]
+fn attr_parts_match_decl(ns: Option<&str>, local: &str, decl: &AttributeDecl) -> bool {
+    local == decl.name && ns == decl.namespace.as_deref()
 }
+
+/// Zero-allocation fast path for reading an element's deep text content.
+/// Avoids allocating a `String` for the common empty or single-text-child case.
+#[inline]
+fn with_element_text<R>(doc: &Document, node: NodeId, f: impl FnOnce(&str) -> R) -> R {
+    match doc.first_child(node) {
+        None => f(""),
+        Some(c) if doc.next_sibling(c).is_none() => {
+            if let Some(t) = doc.text_content(c) {
+                f(t)
+            } else if matches!(
+                doc.node_kind_tag_of(c),
+                Some(NodeKindTag::Comment | NodeKindTag::ProcessingInstruction)
+            ) {
+                f("")
+            } else {
+                let owned = doc.text_content_deep(node);
+                f(&owned)
+            }
+        }
+        _ => {
+            let owned = doc.text_content_deep(node);
+            f(&owned)
+        }
+    }
+}
+
+/// Minimum number of matched sibling elements before spawning parallel workers.
+const PARALLEL_VALIDATE_THRESHOLD: usize = 64;
 
 /// Result of resolving an `xsi:type` attribute on an element.
 ///
@@ -46,6 +76,213 @@ enum XsiTypeResult {
 }
 
 impl XsdValidator {
+    /// Precompute per-`ComplexTypeDef` inheritance caches and zero-allocation
+    /// local-name lookup indices once at the end of schema construction.
+    pub(super) fn finalize_validation_caches(&mut self) {
+        // Phase 1: populate inline complex-type caches inside named types first
+        // so that cloned `effective_particles` inherit populated inline caches.
+        let type_keys: Vec<(Option<String>, String)> = self.types.keys().cloned().collect();
+        let types_snapshot = self.types.clone();
+
+        for key in &type_keys {
+            if let Some(TypeDef::Complex(ct)) = self.types.get_mut(key) {
+                Self::populate_inline_caches_in_content_model_with_types(
+                    &mut ct.content,
+                    &types_snapshot,
+                );
+            }
+        }
+
+        // Phase 2: compute and attach caches for every named ComplexTypeDef.
+        let mut computed: Vec<((Option<String>, String), ComplexTypeCache)> =
+            Vec::with_capacity(type_keys.len());
+        for key in &type_keys {
+            if let Some(TypeDef::Complex(ct)) = self.types.get(key) {
+                computed.push((key.clone(), self.build_complex_type_cache(ct)));
+            }
+        }
+        for (key, cache) in computed {
+            if let Some(TypeDef::Complex(ct)) = self.types.get_mut(&key) {
+                ct.cache = Some(Arc::new(cache));
+            }
+        }
+
+        // Phase 3: populate inline complex-type caches inside global elements.
+        let types_snapshot2 = self.types.clone();
+        for decl in self.elements.values_mut() {
+            Self::populate_inline_caches_in_type_ref_with_types(
+                &mut decl.type_ref,
+                &types_snapshot2,
+            );
+        }
+
+        // Phase 4: build zero-allocation local-name lookup tables.
+        self.elements_vec.clear();
+        self.elements_by_local.clear();
+        for (k, v) in &self.elements {
+            let idx = self.elements_vec.len();
+            self.elements_by_local
+                .entry(k.1.clone())
+                .or_default()
+                .push(idx);
+            self.elements_vec.push((k.clone(), v.clone()));
+        }
+
+        self.types_vec.clear();
+        self.types_by_local.clear();
+        for (k, v) in &self.types {
+            let idx = self.types_vec.len();
+            self.types_by_local
+                .entry(k.1.clone())
+                .or_default()
+                .push(idx);
+            self.types_vec.push((k.clone(), v.clone()));
+        }
+
+        self.global_attrs_vec.clear();
+        self.global_attrs_by_local.clear();
+        for (k, v) in &self.global_attributes {
+            let idx = self.global_attrs_vec.len();
+            self.global_attrs_by_local
+                .entry(k.1.clone())
+                .or_default()
+                .push(idx);
+            self.global_attrs_vec.push((k.clone(), v.clone()));
+        }
+
+        self.subst_by_local.clear();
+        for (head_key, members) in &self.substitution_groups {
+            self.subst_by_local
+                .entry(head_key.1.clone())
+                .or_default()
+                .push((head_key.clone(), members.clone()));
+        }
+    }
+
+    fn build_complex_type_cache(&self, ct: &ComplexTypeDef) -> ComplexTypeCache {
+        Self::build_complex_type_cache_with_types(ct, &self.types)
+    }
+
+    fn build_complex_type_cache_with_types(
+        ct: &ComplexTypeDef,
+        types: &HashMap<(Option<String>, String), TypeDef>,
+    ) -> ComplexTypeCache {
+        let has_cycle = Self::has_complex_derivation_cycle_in(ct, types);
+        let effective_attributes = Self::compute_effective_attributes_in(ct, types);
+        let has_required_attr = effective_attributes.iter().any(|a| a.required);
+        let effective_wildcard = Self::compute_effective_wildcard_in(ct, types);
+        let effective_particles = Self::compute_effective_particles_in(ct, types);
+        ComplexTypeCache {
+            has_cycle,
+            effective_attributes,
+            has_required_attr,
+            effective_wildcard,
+            effective_particles,
+        }
+    }
+
+    fn populate_inline_caches_in_type_ref_with_types(
+        type_ref: &mut TypeRef,
+        types: &HashMap<(Option<String>, String), TypeDef>,
+    ) {
+        if let TypeRef::Inline(td) = type_ref {
+            if let TypeDef::Complex(ct) = Arc::make_mut(td) {
+                Self::populate_inline_caches_in_content_model_with_types(&mut ct.content, types);
+                ct.cache = Some(Arc::new(Self::build_complex_type_cache_with_types(
+                    ct, types,
+                )));
+            }
+        }
+    }
+
+    fn populate_inline_caches_in_content_model_with_types(
+        content: &mut ContentModel,
+        types: &HashMap<(Option<String>, String), TypeDef>,
+    ) {
+        match content {
+            ContentModel::Sequence(particles, _, _)
+            | ContentModel::Choice(particles, _, _)
+            | ContentModel::All(particles) => {
+                Self::populate_inline_caches_in_particles_with_types(particles, types);
+            }
+            ContentModel::SimpleContent(tr) => {
+                Self::populate_inline_caches_in_type_ref_with_types(tr.as_mut(), types);
+            }
+            ContentModel::Empty | ContentModel::Any => {}
+        }
+    }
+
+    fn populate_inline_caches_in_particles_with_types(
+        particles: &mut [Particle],
+        types: &HashMap<(Option<String>, String), TypeDef>,
+    ) {
+        for p in particles {
+            match &mut p.kind {
+                ParticleKind::Element(decl) => {
+                    Self::populate_inline_caches_in_type_ref_with_types(&mut decl.type_ref, types);
+                }
+                ParticleKind::Sequence(subs) | ParticleKind::Choice(subs) => {
+                    Self::populate_inline_caches_in_particles_with_types(subs, types);
+                }
+                ParticleKind::Any { .. } => {}
+            }
+        }
+    }
+
+    #[inline]
+    fn lookup_element(&self, ns: Option<&str>, local: &str) -> Option<&ElementDecl> {
+        if let Some(indices) = self.elements_by_local.get(local) {
+            for &idx in indices {
+                let (k, decl) = &self.elements_vec[idx];
+                if k.0.as_deref() == ns {
+                    return Some(decl);
+                }
+            }
+            return None;
+        }
+        if !self.elements_vec.is_empty() {
+            return None;
+        }
+        let key = (ns.map(|s| s.to_string()), local.to_string());
+        self.elements.get(&key)
+    }
+
+    #[inline]
+    fn lookup_type(&self, ns: Option<&str>, local: &str) -> Option<&TypeDef> {
+        if let Some(indices) = self.types_by_local.get(local) {
+            for &idx in indices {
+                let (k, td) = &self.types_vec[idx];
+                if k.0.as_deref() == ns {
+                    return Some(td);
+                }
+            }
+            return None;
+        }
+        if !self.types_vec.is_empty() {
+            return None;
+        }
+        let key = (ns.map(|s| s.to_string()), local.to_string());
+        self.types.get(&key)
+    }
+
+    #[inline]
+    fn lookup_global_attr(&self, ns: Option<&str>, local: &str) -> Option<&AttributeDecl> {
+        if let Some(indices) = self.global_attrs_by_local.get(local) {
+            for &idx in indices {
+                let (k, decl) = &self.global_attrs_vec[idx];
+                if k.0.as_deref() == ns {
+                    return Some(decl);
+                }
+            }
+            return None;
+        }
+        if !self.global_attrs_vec.is_empty() {
+            return None;
+        }
+        let key = (ns.map(|s| s.to_string()), local.to_string());
+        self.global_attributes.get(&key)
+    }
+
     /// Validate a document against this schema.
     ///
     /// Finds the root element, looks up its global element declaration, and
@@ -66,21 +303,14 @@ impl XsdValidator {
             }
         };
 
-        let elem = match doc.element(doc_elem) {
-            Some(e) => e,
+        let (ns_uri, _pfx, local_name) = match doc.element_qname_parts(doc_elem) {
+            Some(parts) => parts,
             None => return errors,
         };
 
-        // Find matching top-level element declaration
-        let key_with_ns = (
-            elem.name.namespace_uri.as_deref().map(|s| s.to_string()),
-            elem.name.local_name.to_string(),
-        );
-        let key_no_ns = (None, elem.name.local_name.to_string());
-
-        let decl = self.elements.get(&key_with_ns).or_else(|| {
-            if elem.name.namespace_uri.is_none() {
-                self.elements.get(&key_no_ns)
+        let decl = self.lookup_element(ns_uri, local_name).or_else(|| {
+            if ns_uri.is_none() {
+                self.lookup_element(None, local_name)
             } else {
                 None
             }
@@ -88,14 +318,11 @@ impl XsdValidator {
 
         match decl {
             Some(decl) => {
-                self.validate_element(doc, doc_elem, decl, &mut errors);
+                self.validate_element_impl(doc, doc_elem, decl, &mut errors, true);
             }
             None => {
                 errors.push(ValidationError {
-                    message: format!(
-                        "No element declaration found for '{}'",
-                        elem.name.local_name
-                    ),
+                    message: format!("No element declaration found for '{}'", local_name),
                     line: Some(doc.node_line(doc_elem)),
                     column: Some(doc.node_column(doc_elem)),
                 });
@@ -106,9 +333,10 @@ impl XsdValidator {
     }
 
     /// Check if an element has any child elements (not just text nodes).
+    #[inline]
     fn element_has_child_elements(&self, doc: &Document, node: NodeId) -> bool {
-        for child in doc.children(node) {
-            if let Some(NodeKind::Element(_)) = doc.node_kind(child) {
+        for child in doc.children_iter(node) {
+            if doc.node_kind_tag_of(child) == Some(NodeKindTag::Element) {
                 return true;
             }
         }
@@ -175,10 +403,11 @@ impl XsdValidator {
     ///
     /// Returns `None` if no `xsi:type` is present.
     fn resolve_xsi_type(&self, doc: &Document, node: NodeId) -> Option<XsiTypeResult> {
-        let elem = doc.element(node)?;
-
-        // Look for {http://www.w3.org/2001/XMLSchema-instance}type attribute
-        let xsi_type_value = elem.get_attribute_ns(XSI_NAMESPACE, "type")?;
+        // Fast zero-materialization lookup for {http://www.w3.org/2001/XMLSchema-instance}type
+        if !doc.has_attributes(node) {
+            return None;
+        }
+        let xsi_type_value = doc.get_attribute_ns(node, XSI_NAMESPACE, "type")?;
 
         // Parse the QName value (may be prefixed like "xs:int")
         let (prefix, local_name) = if let Some(colon_pos) = xsi_type_value.find(':') {
@@ -192,12 +421,9 @@ impl XsdValidator {
 
         // Resolve prefix to namespace URI
         let type_ns = if let Some(pfx) = prefix {
-            // Look up prefix in namespace declarations
             let resolver = build_resolver_for_node(doc, node);
             resolver.resolve(pfx).map(|s| s.to_string())
         } else {
-            // No prefix — use default namespace if present
-            // Per XSD spec, an unprefixed QName in xsi:type uses the default namespace
             let resolver = build_resolver_for_node(doc, node);
             resolver.resolve_default().map(|s| s.to_string())
         };
@@ -209,14 +435,11 @@ impl XsdValidator {
             }
         }
 
-        // Try looking up in schema types
-        let key = (type_ns.clone(), local_name.to_string());
-        if let Some(td) = self.types.get(&key) {
+        // Try looking up in schema types (zero-alloc)
+        if let Some(td) = self.lookup_type(type_ns.as_deref(), local_name) {
             return Some(XsiTypeResult::Named(Box::new(td.clone())));
         }
-        // Also try without namespace
-        let key_no_ns = (None, local_name.to_string());
-        if let Some(td) = self.types.get(&key_no_ns) {
+        if let Some(td) = self.lookup_type(None, local_name) {
             return Some(XsiTypeResult::Named(Box::new(td.clone())));
         }
 
@@ -431,13 +654,16 @@ impl XsdValidator {
     /// For types derived by extension, this is the union of the base type's
     /// effective wildcard and the derived type's own wildcard.
     /// For restriction types or types not derived, this is just the type's own wildcard.
-    fn compute_effective_wildcard(&self, ct: &ComplexTypeDef) -> Option<AttributeWildcard> {
-        self.compute_effective_wildcard_inner(ct, &mut HashSet::new())
+    fn compute_effective_wildcard_in(
+        ct: &ComplexTypeDef,
+        types: &HashMap<(Option<String>, String), TypeDef>,
+    ) -> Option<AttributeWildcard> {
+        Self::compute_effective_wildcard_inner(ct, types, &mut HashSet::new())
     }
 
     fn compute_effective_wildcard_inner(
-        &self,
         ct: &ComplexTypeDef,
+        types: &HashMap<(Option<String>, String), TypeDef>,
         seen: &mut HashSet<(Option<String>, String)>,
     ) -> Option<AttributeWildcard> {
         if ct.derived_by_extension == Some(true) {
@@ -446,8 +672,8 @@ impl XsdValidator {
                 if !seen.insert(base_key.clone()) {
                     return None;
                 }
-                if let Some(TypeDef::Complex(base_ct)) = self.types.get(base_key) {
-                    self.compute_effective_wildcard_inner(base_ct, seen)
+                if let Some(TypeDef::Complex(base_ct)) = types.get(base_key) {
+                    Self::compute_effective_wildcard_inner(base_ct, types, seen)
                 } else {
                     None
                 }
@@ -475,13 +701,16 @@ impl XsdValidator {
     /// - **Restriction**: derived attributes override base; attributes not mentioned in
     ///   the restriction are inherited; prohibited attributes are removed
     /// - **Not derived**: just the type's own attributes
-    fn compute_effective_attributes(&self, ct: &ComplexTypeDef) -> Vec<AttributeDecl> {
-        self.compute_effective_attributes_inner(ct, &mut HashSet::new())
+    fn compute_effective_attributes_in(
+        ct: &ComplexTypeDef,
+        types: &HashMap<(Option<String>, String), TypeDef>,
+    ) -> Vec<AttributeDecl> {
+        Self::compute_effective_attributes_inner(ct, types, &mut HashSet::new())
     }
 
     fn compute_effective_attributes_inner(
-        &self,
         ct: &ComplexTypeDef,
+        types: &HashMap<(Option<String>, String), TypeDef>,
         seen: &mut HashSet<(Option<String>, String)>,
     ) -> Vec<AttributeDecl> {
         // Get base type's effective attributes
@@ -489,8 +718,8 @@ impl XsdValidator {
             if !seen.insert(base_key.clone()) {
                 return Vec::new();
             }
-            if let Some(TypeDef::Complex(base_ct)) = self.types.get(base_key) {
-                self.compute_effective_attributes_inner(base_ct, seen)
+            if let Some(TypeDef::Complex(base_ct)) = types.get(base_key) {
+                Self::compute_effective_attributes_inner(base_ct, types, seen)
             } else {
                 Vec::new()
             }
@@ -565,13 +794,16 @@ impl XsdValidator {
     /// by the extension's particles. This recursively walks the extension chain.
     ///
     /// Returns `None` if the type is not an extension or cannot be merged.
-    fn compute_effective_particles(&self, ct: &ComplexTypeDef) -> Option<Vec<Particle>> {
-        self.compute_effective_particles_inner(ct, &mut HashSet::new())
+    fn compute_effective_particles_in(
+        ct: &ComplexTypeDef,
+        types: &HashMap<(Option<String>, String), TypeDef>,
+    ) -> Option<Vec<Particle>> {
+        Self::compute_effective_particles_inner(ct, types, &mut HashSet::new())
     }
 
     fn compute_effective_particles_inner(
-        &self,
         ct: &ComplexTypeDef,
+        types: &HashMap<(Option<String>, String), TypeDef>,
         seen: &mut HashSet<(Option<String>, String)>,
     ) -> Option<Vec<Particle>> {
         if ct.derived_by_extension != Some(true) {
@@ -582,20 +814,21 @@ impl XsdValidator {
         if !seen.insert(key.clone()) {
             return None;
         }
-        let base_type = self.types.get(&key)?;
+        let base_type = types.get(&key)?;
         if let TypeDef::Complex(base_ct) = base_type {
             // Recursively get the base type's effective particles
-            let base_particles =
-                if let Some(recursive) = self.compute_effective_particles_inner(base_ct, seen) {
-                    recursive
-                } else {
-                    // No further merging needed, just get the base type's own particles
-                    match &base_ct.content {
-                        ContentModel::Sequence(particles, _, _) => particles.clone(),
-                        ContentModel::Empty => Vec::new(),
-                        _ => return None, // Can't merge non-sequence base content
-                    }
-                };
+            let base_particles = if let Some(recursive) =
+                Self::compute_effective_particles_inner(base_ct, types, seen)
+            {
+                recursive
+            } else {
+                // No further merging needed, just get the base type's own particles
+                match &base_ct.content {
+                    ContentModel::Sequence(particles, _, _) => particles.clone(),
+                    ContentModel::Empty => Vec::new(),
+                    _ => return None, // Can't merge non-sequence base content
+                }
+            };
 
             // Get the extension's own particles
             let ext_particles = match &ct.content {
@@ -613,7 +846,10 @@ impl XsdValidator {
         }
     }
 
-    fn has_complex_derivation_cycle(&self, ct: &ComplexTypeDef) -> bool {
+    fn has_complex_derivation_cycle_in(
+        ct: &ComplexTypeDef,
+        types: &HashMap<(Option<String>, String), TypeDef>,
+    ) -> bool {
         let mut seen = HashSet::new();
         let mut current = ct;
 
@@ -621,7 +857,7 @@ impl XsdValidator {
             if !seen.insert(base_key.clone()) {
                 return true;
             }
-            match self.types.get(base_key) {
+            match types.get(base_key) {
                 Some(TypeDef::Complex(base_ct)) => current = base_ct,
                 _ => return false,
             }
@@ -639,20 +875,19 @@ impl XsdValidator {
     /// 4. `xsi:type` override resolution and type substitution blocking
     /// 5. Type resolution and dispatch to complex/simple content validation
     /// 6. Identity constraint evaluation (key/unique/keyref)
-    fn validate_element(
+    fn validate_element_impl(
         &self,
         doc: &Document,
         node: NodeId,
         decl: &ElementDecl,
         errors: &mut Vec<ValidationError>,
+        allow_parallel: bool,
     ) {
         // If this is an element reference, resolve the actual declaration from the
-        // global elements map to get the real type_ref, nillable, block constraints, etc.
+        // global elements map without cloning.
         if decl.is_ref {
-            let key = (decl.namespace.clone(), decl.name.clone());
-            if let Some(global_decl) = self.elements.get(&key) {
-                let resolved = global_decl.clone();
-                self.validate_element(doc, node, &resolved, errors);
+            if let Some(global_decl) = self.lookup_element(decl.namespace.as_deref(), &decl.name) {
+                self.validate_element_impl(doc, node, global_decl, errors, allow_parallel);
                 return;
             }
             let display = decl
@@ -681,9 +916,9 @@ impl XsdValidator {
             return;
         }
 
-        // Check for {http://www.w3.org/2001/XMLSchema-instance}nil="true"
-        if let Some(elem) = doc.element(node) {
-            let xsi_nil_value = elem.get_attribute_ns(XSI_NAMESPACE, "nil");
+        // Zero-materialization check for xsi:nil="true" / xsi:type (only when attributes exist)
+        if doc.has_attributes(node) {
+            let xsi_nil_value = doc.get_attribute_ns(node, XSI_NAMESPACE, "nil");
             if xsi_nil_value == Some("true") || xsi_nil_value == Some("1") {
                 if !decl.nillable {
                     errors.push(ValidationError {
@@ -693,11 +928,8 @@ impl XsdValidator {
                     });
                     return;
                 }
-                // Nillable element with xsi:nil="true": must be empty
-                // (no child elements and no non-whitespace text content)
                 let has_children = self.element_has_child_elements(doc, node);
-                let text = doc.text_content_deep(node);
-                let has_text = !text.trim().is_empty();
+                let has_text = with_element_text(doc, node, |text| !text.trim().is_empty());
                 if has_children || has_text {
                     errors.push(ValidationError {
                         message: "Element with xsi:nil='true' must have no content".to_string(),
@@ -705,117 +937,118 @@ impl XsdValidator {
                         column: Some(doc.node_column(node)),
                     });
                 }
-                // Skip all further content validation — nilled element is valid if empty
                 return;
             }
-        }
 
-        // Check for xsi:type override
-        if let Some(xsi_type_ref) = self.resolve_xsi_type(doc, node) {
-            match xsi_type_ref {
-                XsiTypeResult::BuiltIn(bt) => {
-                    // NOTATION cannot be used as the {type definition} of an element
-                    if bt == BuiltInType::NOTATION {
-                        errors.push(ValidationError {
-                            message: "xs:NOTATION cannot be used as the type of an element"
-                                .to_string(),
-                            line: Some(doc.node_line(node)),
-                            column: Some(doc.node_column(node)),
-                        });
+            // Check for xsi:type override
+            if let Some(xsi_type_ref) = self.resolve_xsi_type(doc, node) {
+                match xsi_type_ref {
+                    XsiTypeResult::BuiltIn(bt) => {
+                        if bt == BuiltInType::NOTATION {
+                            errors.push(ValidationError {
+                                message: "xs:NOTATION cannot be used as the type of an element"
+                                    .to_string(),
+                                line: Some(doc.node_line(node)),
+                                column: Some(doc.node_column(node)),
+                            });
+                            return;
+                        }
+                        if bt == BuiltInType::AnyType {
+                            self.validate_children_against_global_decls(doc, node, errors);
+                        } else {
+                            if self.element_has_child_elements(doc, node) {
+                                errors.push(ValidationError {
+                                    message: format!(
+                                        "Element with xsi:type '{}' must not have child elements",
+                                        self.builtin_type_name(&bt)
+                                    ),
+                                    line: Some(doc.node_line(node)),
+                                    column: Some(doc.node_column(node)),
+                                });
+                                return;
+                            }
+                            with_element_text(doc, node, |text| {
+                                validate_builtin_value(text, &bt, doc, node, errors, self.lenient);
+                            });
+                        }
                         return;
                     }
-                    if bt == BuiltInType::AnyType {
-                        self.validate_children_against_global_decls(doc, node, errors);
-                    } else {
-                        // Simple built-in type: element must not have child elements
-                        if self.element_has_child_elements(doc, node) {
+                    XsiTypeResult::Named(td) => {
+                        if !self.is_type_derived_from_decl(&td, &decl.type_ref) {
+                            let type_name = match td.as_ref() {
+                                TypeDef::Complex(ct) => ct.name.as_deref().unwrap_or("anonymous"),
+                                TypeDef::Simple(st) => st.name.as_deref().unwrap_or("anonymous"),
+                            };
                             errors.push(ValidationError {
                                 message: format!(
-                                    "Element with xsi:type '{}' must not have child elements",
-                                    self.builtin_type_name(&bt)
+                                    "xsi:type '{}' is not derived from the declared element type",
+                                    type_name,
                                 ),
                                 line: Some(doc.node_line(node)),
                                 column: Some(doc.node_column(node)),
                             });
                             return;
                         }
-                        let text = doc.text_content_deep(node);
-                        validate_builtin_value(&text, &bt, doc, node, errors, self.lenient);
-                    }
-                    return;
-                }
-                XsiTypeResult::Named(td) => {
-                    // Check that xsi:type is the declared type or derived from it
-                    if !self.is_type_derived_from_decl(&td, &decl.type_ref) {
-                        let type_name = match td.as_ref() {
-                            TypeDef::Complex(ct) => ct.name.as_deref().unwrap_or("anonymous"),
-                            TypeDef::Simple(st) => st.name.as_deref().unwrap_or("anonymous"),
+                        let (decl_type_block_ext, decl_type_block_rst) = match &decl.type_ref {
+                            TypeRef::Named(ns, name) => {
+                                if let Some(TypeDef::Complex(ct)) =
+                                    self.lookup_type(ns.as_deref(), name)
+                                {
+                                    (ct.block_extension, ct.block_restriction)
+                                } else {
+                                    (false, false)
+                                }
+                            }
+                            _ => (false, false),
                         };
+                        if let Some(block_msg) = self.check_type_substitution_blocked(
+                            &td,
+                            decl.block_extension,
+                            decl.block_restriction,
+                            decl_type_block_ext,
+                            decl_type_block_rst,
+                        ) {
+                            errors.push(ValidationError {
+                                message: block_msg,
+                                line: Some(doc.node_line(node)),
+                                column: Some(doc.node_column(node)),
+                            });
+                            return;
+                        }
+                        match *td {
+                            TypeDef::Complex(ct) => {
+                                self.validate_complex_content(
+                                    doc,
+                                    node,
+                                    &ct,
+                                    errors,
+                                    allow_parallel,
+                                );
+                            }
+                            TypeDef::Simple(st) => {
+                                if self.element_has_child_elements(doc, node) {
+                                    errors.push(ValidationError {
+                                        message:
+                                            "Element with simple xsi:type must not have child elements"
+                                                .to_string(),
+                                        line: Some(doc.node_line(node)),
+                                        column: Some(doc.node_column(node)),
+                                    });
+                                    return;
+                                }
+                                self.validate_simple_content(doc, node, &st, errors);
+                            }
+                        }
+                        return;
+                    }
+                    XsiTypeResult::NotFound(type_name) => {
                         errors.push(ValidationError {
-                            message: format!(
-                                "xsi:type '{}' is not derived from the declared element type",
-                                type_name,
-                            ),
+                            message: format!("xsi:type '{}' not found", type_name),
                             line: Some(doc.node_line(node)),
                             column: Some(doc.node_column(node)),
                         });
                         return;
                     }
-                    // Check block constraints
-                    // Get the declared type's block constraints
-                    let (decl_type_block_ext, decl_type_block_rst) = match &decl.type_ref {
-                        TypeRef::Named(ns, name) => {
-                            let key = (ns.clone(), name.clone());
-                            if let Some(TypeDef::Complex(ct)) = self.types.get(&key) {
-                                (ct.block_extension, ct.block_restriction)
-                            } else {
-                                (false, false)
-                            }
-                        }
-                        _ => (false, false),
-                    };
-                    if let Some(block_msg) = self.check_type_substitution_blocked(
-                        &td,
-                        decl.block_extension,
-                        decl.block_restriction,
-                        decl_type_block_ext,
-                        decl_type_block_rst,
-                    ) {
-                        errors.push(ValidationError {
-                            message: block_msg,
-                            line: Some(doc.node_line(node)),
-                            column: Some(doc.node_column(node)),
-                        });
-                        return;
-                    }
-                    match *td {
-                        TypeDef::Complex(ct) => {
-                            self.validate_complex_content(doc, node, &ct, errors);
-                        }
-                        TypeDef::Simple(st) => {
-                            // Simple type: element must not have child elements
-                            if self.element_has_child_elements(doc, node) {
-                                errors.push(ValidationError {
-                                    message:
-                                        "Element with simple xsi:type must not have child elements"
-                                            .to_string(),
-                                    line: Some(doc.node_line(node)),
-                                    column: Some(doc.node_column(node)),
-                                });
-                                return;
-                            }
-                            self.validate_simple_content(doc, node, &st, errors);
-                        }
-                    }
-                    return;
-                }
-                XsiTypeResult::NotFound(type_name) => {
-                    errors.push(ValidationError {
-                        message: format!("xsi:type '{}' not found", type_name),
-                        line: Some(doc.node_line(node)),
-                        column: Some(doc.node_column(node)),
-                    });
-                    return;
                 }
             }
         }
@@ -824,14 +1057,14 @@ impl XsdValidator {
 
         match type_def {
             Some(TypeDef::Complex(ct)) => {
-                self.validate_complex_content(doc, node, ct, errors);
+                self.validate_complex_content(doc, node, ct, errors, allow_parallel);
             }
             Some(TypeDef::Simple(st)) => {
                 // Simple types cannot have child elements
                 if self.element_has_child_elements(doc, node) {
                     let elem_name = doc
-                        .element(node)
-                        .map(|e| &*e.name.local_name)
+                        .element_qname_parts(node)
+                        .map(|(_, _, local)| local)
                         .unwrap_or("?");
                     errors.push(ValidationError {
                         message: format!(
@@ -844,64 +1077,60 @@ impl XsdValidator {
                 }
                 self.validate_simple_content(doc, node, st, errors);
             }
-            None => {
-                // If type can't be resolved, check if it's a built-in
-                match &decl.type_ref {
-                    TypeRef::BuiltIn(bt) => match bt {
-                        BuiltInType::AnyType => {
-                            // AnyType allows any content, but we should still
-                            // validate child elements against their own declarations.
-                            self.validate_children_against_global_decls(doc, node, errors);
+            None => match &decl.type_ref {
+                TypeRef::BuiltIn(bt) => match bt {
+                    BuiltInType::AnyType => {
+                        self.validate_children_against_global_decls(doc, node, errors);
+                    }
+                    _ => {
+                        if self.element_has_child_elements(doc, node) {
+                            let elem_name = doc
+                                .element_qname_parts(node)
+                                .map(|(_, _, local)| local)
+                                .unwrap_or("?");
+                            errors.push(ValidationError {
+                                    message: format!(
+                                        "Element '{}' has simple type '{:?}' but contains child elements",
+                                        elem_name, bt
+                                    ),
+                                    line: Some(doc.node_line(node)),
+                                    column: Some(doc.node_column(node)),
+                                });
                         }
-                        _ => {
-                            // Built-in simple types cannot have child elements
-                            if self.element_has_child_elements(doc, node) {
-                                let elem_name = doc
-                                    .element(node)
-                                    .map(|e| &*e.name.local_name)
-                                    .unwrap_or("?");
-                                errors.push(ValidationError {
-                                message: format!(
-                                    "Element '{}' has simple type '{:?}' but contains child elements",
-                                    elem_name, bt
-                                ),
-                                line: Some(doc.node_line(node)),
-                                column: Some(doc.node_column(node)),
-                            });
-                            }
-                            let text = doc.text_content_deep(node);
-                            validate_builtin_value(&text, bt, doc, node, errors, self.lenient);
-                        }
-                    },
-                    TypeRef::Named(ns, name) => {
-                        let display = ns
-                            .as_ref()
-                            .map(|uri| format!("{{{}}}{}", uri, name))
-                            .unwrap_or_else(|| name.clone());
-                        errors.push(ValidationError {
-                            message: format!("Type '{}' not found", display),
-                            line: Some(doc.node_line(node)),
-                            column: Some(doc.node_column(node)),
+                        with_element_text(doc, node, |text| {
+                            validate_builtin_value(text, bt, doc, node, errors, self.lenient);
                         });
                     }
-                    TypeRef::Inline(_) => {}
+                },
+                TypeRef::Named(ns, name) => {
+                    let display = ns
+                        .as_ref()
+                        .map(|uri| format!("{{{}}}{}", uri, name))
+                        .unwrap_or_else(|| name.clone());
+                    errors.push(ValidationError {
+                        message: format!("Type '{}' not found", display),
+                        line: Some(doc.node_line(node)),
+                        column: Some(doc.node_column(node)),
+                    });
                 }
-            }
+                TypeRef::Inline(_) => {}
+            },
         }
 
         // Check fixed-value constraint (raw lexical comparison, no whitespace normalization)
         if let Some(ref fixed_value) = decl.fixed {
-            let text = doc.text_content_deep(node);
-            if text != *fixed_value {
-                errors.push(ValidationError {
-                    message: format!(
-                        "Element '{}' has fixed value '{}' but content is '{}'",
-                        decl.name, fixed_value, text
-                    ),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
+            with_element_text(doc, node, |text| {
+                if text != *fixed_value {
+                    errors.push(ValidationError {
+                        message: format!(
+                            "Element '{}' has fixed value '{}' but content is '{}'",
+                            decl.name, fixed_value, text
+                        ),
+                        line: Some(doc.node_line(node)),
+                        column: Some(doc.node_column(node)),
+                    });
+                }
+            });
         }
 
         // Evaluate identity constraints declared on this element
@@ -910,50 +1139,37 @@ impl XsdValidator {
         }
     }
 
-    /// Resolve a type reference to a `TypeDef`.
-    ///
-    /// - `TypeRef::Named` → look up in `self.types` by (namespace, name) key
-    /// - `TypeRef::Inline` → return the inline type definition directly
-    /// - `TypeRef::BuiltIn` → return `None` (built-in types are handled separately)
+    #[inline]
+    fn validate_element(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        decl: &ElementDecl,
+        errors: &mut Vec<ValidationError>,
+    ) {
+        self.validate_element_impl(doc, node, decl, errors, false);
+    }
+
+    #[inline]
     fn resolve_type<'a>(&'a self, type_ref: &'a TypeRef) -> Option<&'a TypeDef> {
         match type_ref {
-            TypeRef::Named(ns, name) => {
-                let key = (ns.clone(), name.clone());
-                self.types.get(&key)
-            }
+            TypeRef::Named(ns, name) => self.lookup_type(ns.as_deref(), name),
             TypeRef::Inline(td) => Some(td.as_ref()),
             TypeRef::BuiltIn(_) => None,
         }
     }
 
-    /// Recursively validate child elements of an AnyType element against
-    /// their global element declarations.
-    ///
-    /// For elements typed as `xs:anyType`, any content is allowed, but child
-    /// elements that have matching global declarations are still validated
-    /// against those declarations.
     fn validate_children_against_global_decls(
         &self,
         doc: &Document,
         node: NodeId,
         errors: &mut Vec<ValidationError>,
     ) {
-        for child in doc.children(node) {
-            if let Some(NodeKind::Element(child_elem)) = doc.node_kind(child) {
-                // Look up child element in global declarations
-                let key_with_ns = (
-                    child_elem
-                        .name
-                        .namespace_uri
-                        .as_deref()
-                        .map(|s| s.to_string()),
-                    child_elem.name.local_name.to_string(),
-                );
-                let key_no_ns = (None, child_elem.name.local_name.to_string());
-
-                let child_decl = self.elements.get(&key_with_ns).or_else(|| {
-                    if child_elem.name.namespace_uri.is_none() {
-                        self.elements.get(&key_no_ns)
+        for child in doc.children_iter(node) {
+            if let Some((ns_uri, _pfx, local_name)) = doc.element_qname_parts(child) {
+                let child_decl = self.lookup_element(ns_uri, local_name).or_else(|| {
+                    if ns_uri.is_none() {
+                        self.lookup_element(None, local_name)
                     } else {
                         None
                     }
@@ -962,32 +1178,32 @@ impl XsdValidator {
                 if let Some(decl) = child_decl {
                     self.validate_element(doc, child, decl, errors);
                 } else {
-                    // No declaration found — for AnyType, that's OK.
-                    // Still recurse to validate deeper children.
                     self.validate_children_against_global_decls(doc, child, errors);
                 }
             }
         }
     }
 
-    /// Validate the complex content of an element against a complex type definition.
-    ///
-    /// This handles:
-    /// - Required/optional attribute checking
-    /// - Attribute value validation against declared types
-    /// - Attribute wildcard processing (processContents=skip/lax/strict)
-    /// - Rejecting undeclared attributes when no wildcard is present
-    /// - Element-only text content rejection (non-mixed types)
-    /// - Content model validation (sequence/choice/all/empty/simpleContent/any)
-    /// - Extension type particle merging
     fn validate_complex_content(
         &self,
         doc: &Document,
         node: NodeId,
         ct: &ComplexTypeDef,
         errors: &mut Vec<ValidationError>,
+        allow_parallel: bool,
     ) {
-        if self.has_complex_derivation_cycle(ct) {
+        // Use precomputed schema cache when available; compute dynamically only
+        // for uncached test-constructed ComplexTypeDefs.
+        let fallback_cache;
+        let cache: &ComplexTypeCache = match ct.cache.as_deref() {
+            Some(c) => c,
+            None => {
+                fallback_cache = self.build_complex_type_cache(ct);
+                &fallback_cache
+            }
+        };
+
+        if cache.has_cycle {
             errors.push(ValidationError {
                 message: "Complex type derivation cycle detected".to_string(),
                 line: Some(doc.node_line(node)),
@@ -996,18 +1212,14 @@ impl XsdValidator {
             return;
         }
 
-        // Compute effective attributes (including inherited from base types)
-        let effective_attrs = self.compute_effective_attributes(ct);
+        let effective_attrs = &cache.effective_attributes;
+        let effective_wildcard = cache.effective_wildcard.as_ref();
 
-        // Validate attributes
-        if let Some(elem) = doc.element(node) {
-            for attr_decl in &effective_attrs {
-                if attr_decl.required {
-                    let found = elem
-                        .attributes
-                        .iter()
-                        .any(|a| attr_decl_matches(a, attr_decl));
-                    if !found {
+        // Single-pass zero-materialization attribute validation.
+        if !doc.has_attributes(node) {
+            if cache.has_required_attr {
+                for attr_decl in effective_attrs {
+                    if attr_decl.required {
                         let display = attr_decl
                             .namespace
                             .as_ref()
@@ -1021,96 +1233,70 @@ impl XsdValidator {
                     }
                 }
             }
+        } else {
+            let mut found_mask: u64 = 0;
+            let mut found_wide: Vec<bool> = if cache.has_required_attr && effective_attrs.len() > 64
+            {
+                vec![false; effective_attrs.len()]
+            } else {
+                Vec::new()
+            };
+            let errors_before_attrs = errors.len();
 
-            // Validate attribute values against their declared types
-            for attr_decl in &effective_attrs {
-                debug_log!(
-                    "effective_attr name={} type_ref={:?}",
-                    attr_decl.name,
-                    attr_decl.type_ref
-                );
-                if let Some(attr) = elem
-                    .attributes
+            doc.for_each_attribute_full(node, |attr_ns, attr_prefix, attr_local, attr_val| {
+                // Match against explicit attribute declarations first so schemas
+                // that explicitly declare e.g. `p:xmlns` or `xsi:schemaLocation`
+                // enforce required presence and datatype validation.
+                if let Some((idx, attr_decl)) = effective_attrs
                     .iter()
-                    .find(|a| attr_decl_matches(a, attr_decl))
+                    .enumerate()
+                    .find(|(_, ad)| attr_parts_match_decl(attr_ns, attr_local, ad))
                 {
-                    let value = &attr.value;
-                    // For attribute references (`<xs:attribute ref="..."/>`) parsed
-                    // outside an attributeGroup, resolve the referenced global
-                    // attribute declaration's type_ref if available.
+                    if idx < 64 {
+                        found_mask |= 1u64 << idx;
+                    } else if idx < found_wide.len() {
+                        found_wide[idx] = true;
+                    }
                     let resolved_type_ref = if attr_decl.is_ref {
-                        let key = (attr_decl.namespace.clone(), attr_decl.name.clone());
-                        self.global_attributes
-                            .get(&key)
+                        self.lookup_global_attr(attr_decl.namespace.as_deref(), &attr_decl.name)
                             .map(|g| &g.type_ref)
                             .unwrap_or(&attr_decl.type_ref)
                     } else {
                         &attr_decl.type_ref
                     };
-                    debug_log!(
-                        "validating attr {}={} against {:?}",
-                        attr_decl.name,
-                        value,
-                        resolved_type_ref
-                    );
-                    self.validate_attribute_value(value, resolved_type_ref, doc, node, errors);
+                    self.validate_attribute_value(attr_val, resolved_type_ref, doc, node, errors);
+                    return;
                 }
-            }
 
-            // Compute the effective wildcard: for types derived by extension,
-            // merge the base type's wildcard with the derived type's wildcard (union).
-            let effective_wildcard = self.compute_effective_wildcard(ct);
+                // Unmatched namespace declarations and xsi:* attributes are exempt.
+                if attr_local == "xmlns"
+                    || attr_prefix == Some("xmlns")
+                    || attr_ns == Some(XSI_NAMESPACE)
+                {
+                    return;
+                }
 
-            // Validate unmatched attributes against wildcard or reject if no wildcard
-            if let Some(ref wildcard) = effective_wildcard {
-                for attr in &elem.attributes {
-                    // Skip namespace declarations
-                    if attr.name.local_name == "xmlns"
-                        || attr.name.prefix.as_deref() == Some("xmlns")
-                    {
-                        continue;
-                    }
-                    // Skip {http://www.w3.org/2001/XMLSchema-instance}* attributes
-                    if is_xsi_attribute(attr) {
-                        continue;
-                    }
-                    // Skip if already matched by an explicit attribute declaration
-                    let already_declared =
-                        effective_attrs.iter().any(|ad| attr_decl_matches(attr, ad));
-                    if already_declared {
-                        continue;
-                    }
-
-                    let attr_ns_str = attr.name.namespace_uri.as_deref().map(|s| s.to_string());
-
-                    // Check namespace constraint
-                    if !wildcard.allows_namespace(attr_ns_str.as_deref()) {
+                // Unmatched attribute: check wildcard or reject
+                if let Some(wildcard) = effective_wildcard {
+                    if !wildcard.allows_namespace(attr_ns) {
                         errors.push(ValidationError {
                             message: format!(
                                 "Attribute '{}' in namespace '{}' is not allowed by wildcard constraint",
-                                attr.name.local_name,
-                                attr_ns_str.as_deref().unwrap_or("(no namespace)")
+                                attr_local,
+                                attr_ns.unwrap_or("(no namespace)")
                             ),
                             line: Some(doc.node_line(node)),
                             column: Some(doc.node_column(node)),
                         });
-                        continue;
+                        return;
                     }
-
-                    // processContents validation
                     match wildcard.process_contents {
-                        ProcessContents::Skip => {
-                            // No validation needed
-                        }
+                        ProcessContents::Skip => {}
                         ProcessContents::Lax | ProcessContents::Strict => {
-                            // Look up in global attribute declarations
-                            let key = (attr_ns_str.clone(), attr.name.local_name.to_string());
-                            let global_decl = self.global_attributes.get(&key);
-                            match global_decl {
+                            match self.lookup_global_attr(attr_ns, attr_local) {
                                 Some(decl) => {
-                                    // Validate attribute value against its declared type
                                     self.validate_attribute_value(
-                                        &attr.value,
+                                        attr_val,
                                         &decl.type_ref,
                                         doc,
                                         node,
@@ -1118,104 +1304,113 @@ impl XsdValidator {
                                     );
                                 }
                                 None => {
-                                    // For strict: must find a declaration
                                     if wildcard.process_contents == ProcessContents::Strict {
                                         errors.push(ValidationError {
                                             message: format!(
                                                 "Attribute '{}' in namespace '{}' has no global declaration (strict processContents)",
-                                                attr.name.local_name,
-                                                attr_ns_str.as_deref().unwrap_or("(no namespace)")
+                                                attr_local,
+                                                attr_ns.unwrap_or("(no namespace)")
                                             ),
                                             line: Some(doc.node_line(node)),
                                             column: Some(doc.node_column(node)),
                                         });
                                     }
-                                    // For lax: no declaration is OK
                                 }
                             }
                         }
                     }
+                } else {
+                    errors.push(ValidationError {
+                        message: format!(
+                            "Attribute '{}' is not allowed (no wildcard permits additional attributes)",
+                            attr_local,
+                        ),
+                        line: Some(doc.node_line(node)),
+                        column: Some(doc.node_column(node)),
+                    });
                 }
-            } else {
-                // No wildcard: reject any undeclared attributes
-                for attr in &elem.attributes {
-                    // Skip namespace declarations
-                    if attr.name.local_name == "xmlns"
-                        || attr.name.prefix.as_deref() == Some("xmlns")
-                    {
+            });
+
+            if cache.has_required_attr {
+                let mut missing: Vec<ValidationError> = Vec::new();
+                for (idx, attr_decl) in effective_attrs.iter().enumerate() {
+                    if !attr_decl.required {
                         continue;
                     }
-                    // Skip {http://www.w3.org/2001/XMLSchema-instance}* attributes
-                    if is_xsi_attribute(attr) {
-                        continue;
-                    }
-                    // Check if declared
-                    let already_declared =
-                        effective_attrs.iter().any(|ad| attr_decl_matches(attr, ad));
-                    if !already_declared {
-                        errors.push(ValidationError {
-                            message: format!(
-                                "Attribute '{}' is not allowed (no wildcard permits additional attributes)",
-                                attr.name.local_name,
-                            ),
+                    let present = if idx < 64 {
+                        (found_mask & (1u64 << idx)) != 0
+                    } else {
+                        found_wide.get(idx).copied().unwrap_or(false)
+                    };
+                    if !present {
+                        let display = attr_decl
+                            .namespace
+                            .as_ref()
+                            .map(|uri| format!("{{{}}}{}", uri, attr_decl.name))
+                            .unwrap_or_else(|| attr_decl.name.clone());
+                        missing.push(ValidationError {
+                            message: format!("Required attribute '{}' is missing", display),
                             line: Some(doc.node_line(node)),
                             column: Some(doc.node_column(node)),
                         });
                     }
                 }
-            }
-        }
-
-        // Validate content model
-        let child_elements: Vec<NodeId> = doc
-            .children(node)
-            .into_iter()
-            .filter(|&c| matches!(doc.node_kind(c), Some(NodeKind::Element(_))))
-            .collect();
-
-        // For non-mixed element-only content models, reject non-whitespace text
-        if !ct.mixed {
-            let is_element_only = matches!(
-                ct.content,
-                ContentModel::Sequence(..) | ContentModel::Choice(..) | ContentModel::All(..)
-            );
-            if is_element_only {
-                for child in doc.children(node) {
-                    if let Some(text) = doc.text_content(child) {
-                        if !text.trim().is_empty() {
-                            errors.push(ValidationError {
-                                message:
-                                    "Non-whitespace text content is not allowed in element-only content"
-                                        .to_string(),
-                                line: Some(doc.node_line(child)),
-                                column: Some(doc.node_column(child)),
-                            });
-                            break; // report once
-                        }
-                    }
+                if !missing.is_empty() {
+                    errors.splice(errors_before_attrs..errors_before_attrs, missing);
                 }
             }
         }
 
-        // For extension types, merge base type's particles with extension's particles
-        if let Some(merged_particles) = self.compute_effective_particles(ct) {
+        // Single-pass zero-materialization child scan: collect element children
+        // and reject non-whitespace text in element-only content models.
+        let check_non_ws_text = !ct.mixed
+            && (cache.effective_particles.is_some()
+                || matches!(
+                    ct.content,
+                    ContentModel::Sequence(..) | ContentModel::Choice(..) | ContentModel::All(..)
+                ));
+        let mut child_elements: Vec<NodeId> = Vec::new();
+        let mut bad_text_node: Option<NodeId> = None;
+        for child in doc.children_iter(node) {
+            match doc.node_kind_tag_of(child) {
+                Some(NodeKindTag::Element) => child_elements.push(child),
+                Some(NodeKindTag::Text | NodeKindTag::CData)
+                    if check_non_ws_text && bad_text_node.is_none() =>
+                {
+                    if let Some(text) = doc.text_content(child) {
+                        if !text.trim().is_empty() {
+                            bad_text_node = Some(child);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(child) = bad_text_node {
+            errors.push(ValidationError {
+                message: "Non-whitespace text content is not allowed in element-only content"
+                    .to_string(),
+                line: Some(doc.node_line(child)),
+                column: Some(doc.node_column(child)),
+            });
+        }
+
+        // For extension types, use the precomputed merged particles
+        if let Some(ref merged_particles) = cache.effective_particles {
             let consumed = self.validate_sequence(
                 doc,
                 &child_elements,
-                &merged_particles,
+                merged_particles,
                 1,
                 &MaxOccurs::Bounded(1),
                 node,
                 errors,
+                allow_parallel,
             );
-            // Report remaining children as unexpected
             for &remaining in &child_elements[consumed..] {
-                if let Some(elem) = doc.element(remaining) {
+                if let Some((_, _, local)) = doc.element_qname_parts(remaining) {
                     errors.push(ValidationError {
-                        message: format!(
-                            "Unexpected element '{}' in sequence",
-                            elem.name.local_name
-                        ),
+                        message: format!("Unexpected element '{}' in sequence", local),
                         line: Some(doc.node_line(remaining)),
                         column: Some(doc.node_column(remaining)),
                     });
@@ -1233,18 +1428,17 @@ impl XsdValidator {
                         column: Some(doc.node_column(node)),
                     });
                 }
-                // Check no text content (unless mixed)
                 if !ct.mixed {
-                    let text = doc.text_content_deep(node);
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        errors.push(ValidationError {
-                            message: "Element should have empty content but contains text"
-                                .to_string(),
-                            line: Some(doc.node_line(node)),
-                            column: Some(doc.node_column(node)),
-                        });
-                    }
+                    with_element_text(doc, node, |text| {
+                        if !text.trim().is_empty() {
+                            errors.push(ValidationError {
+                                message: "Element should have empty content but contains text"
+                                    .to_string(),
+                                line: Some(doc.node_line(node)),
+                                column: Some(doc.node_column(node)),
+                            });
+                        }
+                    });
                 }
             }
             ContentModel::Sequence(particles, min_occurs, max_occurs) => {
@@ -1256,15 +1450,12 @@ impl XsdValidator {
                     max_occurs,
                     node,
                     errors,
+                    allow_parallel,
                 );
-                // Report remaining children as unexpected
                 for &remaining in &child_elements[consumed..] {
-                    if let Some(elem) = doc.element(remaining) {
+                    if let Some((_, _, local)) = doc.element_qname_parts(remaining) {
                         errors.push(ValidationError {
-                            message: format!(
-                                "Unexpected element '{}' in sequence",
-                                elem.name.local_name
-                            ),
+                            message: format!("Unexpected element '{}' in sequence", local),
                             line: Some(doc.node_line(remaining)),
                             column: Some(doc.node_column(remaining)),
                         });
@@ -1280,15 +1471,12 @@ impl XsdValidator {
                     max_occurs,
                     node,
                     errors,
+                    allow_parallel,
                 );
-                // Report remaining children as unexpected
                 for &remaining in &child_elements[consumed..] {
-                    if let Some(elem) = doc.element(remaining) {
+                    if let Some((_, _, local)) = doc.element_qname_parts(remaining) {
                         errors.push(ValidationError {
-                            message: format!(
-                                "Unexpected element '{}' after choice",
-                                elem.name.local_name
-                            ),
+                            message: format!("Unexpected element '{}' after choice", local),
                             line: Some(doc.node_line(remaining)),
                             column: Some(doc.node_column(remaining)),
                         });
@@ -1299,17 +1487,10 @@ impl XsdValidator {
                 self.validate_all(doc, &child_elements, particles, node, errors);
             }
             ContentModel::SimpleContent(type_ref) => {
-                // Attributes were checked against the effective derived type
-                // above. Follow only value references, so base attributes are
-                // not reapplied to the derived element. The parser also uses
-                // SimpleContent references for particleless complex-content
-                // derivations, so reject children only after reaching a simple
-                // value type. Preserve other content models' existing behavior.
                 let mut current = type_ref.as_ref();
                 let mut seen = Vec::new();
                 let failure = loop {
                     if let TypeRef::BuiltIn(bt) = current {
-                        // anyType is complex and permits child elements.
                         if matches!(bt, BuiltInType::AnyType) {
                             break None;
                         }
@@ -1318,13 +1499,12 @@ impl XsdValidator {
                                 "Simple content must not contain child elements".to_string(),
                             );
                         }
-                        let text = doc.text_content_deep(node);
-                        validate_builtin_value(&text, bt, doc, node, errors, self.lenient);
+                        with_element_text(doc, node, |text| {
+                            validate_builtin_value(text, bt, doc, node, errors, self.lenient);
+                        });
                         break None;
                     }
                     if let TypeRef::Named(ns, name) = current {
-                        // Value references may differ from the base_type chain
-                        // already checked by has_complex_derivation_cycle.
                         if seen.contains(&(ns, name)) {
                             break Some("Complex type derivation cycle detected".to_string());
                         }
@@ -1342,9 +1522,6 @@ impl XsdValidator {
                         }
                         Some(TypeDef::Complex(base)) => match &base.content {
                             ContentModel::SimpleContent(base_ref) => current = base_ref.as_ref(),
-                            // Other base content models have no simple value
-                            // reference to follow. Their derivation legality is
-                            // a separate schema-validation concern.
                             _ => break None,
                         },
                         None => {
@@ -1370,51 +1547,108 @@ impl XsdValidator {
                     });
                 }
             }
-            ContentModel::Any => {
-                // Any content is valid
-            }
+            ContentModel::Any => {}
         }
     }
 
-    /// Find a global element declaration by local name and namespace.
-    fn find_global_element(&self, name: &str, ns: Option<&str>) -> Option<ElementDecl> {
-        let key = (ns.map(|s| s.to_string()), name.to_string());
-        self.elements.get(&key).cloned()
+    /// Find a global element declaration by local name and namespace (zero-alloc).
+    #[inline]
+    fn find_global_element(&self, name: &str, ns: Option<&str>) -> Option<&ElementDecl> {
+        self.lookup_element(ns, name)
     }
 
     /// Check if an instance element matches a declared element or is a member of
-    /// its substitution group.
-    ///
-    /// Returns `Some(global_decl)` if the element is a substitution group member
-    /// that should be validated against its own declaration.
-    /// Returns `None` if it's a direct match (caller handles validation) or no match.
+    /// its substitution group (zero-alloc).
+    #[inline]
     fn element_matches_with_substitution(
         &self,
         elem_name: &str,
         elem_ns: Option<&str>,
         decl: &ElementDecl,
-    ) -> Option<ElementDecl> {
-        // Check if the instance element is a member of the substitution group
-        // headed by decl.
+    ) -> Option<&ElementDecl> {
+        if self.subst_by_local.is_empty() && self.substitution_groups.is_empty() {
+            return None;
+        }
+        if let Some(entries) = self.subst_by_local.get(decl.name.as_str()) {
+            for (head_key, members) in entries {
+                if head_key.0 == decl.namespace {
+                    if members
+                        .iter()
+                        .any(|m| m.1 == elem_name && m.0.as_deref() == elem_ns)
+                    {
+                        return self.find_global_element(elem_name, elem_ns);
+                    }
+                    return None;
+                }
+            }
+            return None;
+        }
+        if !self.subst_by_local.is_empty() {
+            return None;
+        }
         let head_key = (decl.namespace.clone(), decl.name.clone());
         if let Some(members) = self.substitution_groups.get(&head_key) {
-            let elem_key = (elem_ns.map(|s| s.to_string()), elem_name.to_string());
-            if members.contains(&elem_key) {
-                // Found: the instance element substitutes for the declared element.
-                // Return the member's own global declaration for type validation.
+            if members
+                .iter()
+                .any(|m| m.1 == elem_name && m.0.as_deref() == elem_ns)
+            {
                 return self.find_global_element(elem_name, elem_ns);
             }
         }
         None
     }
 
-    /// Validate a sequence content model.
-    ///
-    /// Iterates through the sequence's particles in order, matching child elements.
-    /// The sequence can repeat between `compositor_min` and `compositor_max` times.
-    /// Each particle within the sequence has its own min/max occurs constraints.
-    ///
-    /// Returns the number of child elements consumed.
+    /// Validate a slice of matched `(NodeId, &ElementDecl)` pairs, fanning out
+    /// across up to 4 worker threads when `allow_parallel` is true and the batch
+    /// is large enough (e.g. `<EntityDescriptor>` children of a large aggregate).
+    /// Error ordering matches sequential validation exactly.
+    fn validate_matched_batch(
+        &self,
+        doc: &Document,
+        jobs: &[(NodeId, &ElementDecl)],
+        errors: &mut Vec<ValidationError>,
+        allow_parallel: bool,
+    ) {
+        if !allow_parallel || jobs.len() < PARALLEL_VALIDATE_THRESHOLD {
+            for &(child, decl) in jobs {
+                self.validate_element(doc, child, decl, errors);
+            }
+            return;
+        }
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4);
+        if n_threads < 2 {
+            for &(child, decl) in jobs {
+                self.validate_element(doc, child, decl, errors);
+            }
+            return;
+        }
+        let chunk_size = jobs.len().div_ceil(n_threads);
+        let mut per_chunk: Vec<Vec<ValidationError>> = std::thread::scope(|s| {
+            let handles: Vec<_> = jobs
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut local_errors = Vec::new();
+                        for &(child, decl) in chunk {
+                            self.validate_element(doc, child, decl, &mut local_errors);
+                        }
+                        local_errors
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("XSD validation worker panicked"))
+                .collect()
+        });
+        for chunk_errs in per_chunk.drain(..) {
+            errors.extend(chunk_errs);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn validate_sequence(
         &self,
@@ -1425,6 +1659,7 @@ impl XsdValidator {
         compositor_max: &MaxOccurs,
         parent: NodeId,
         errors: &mut Vec<ValidationError>,
+        allow_parallel: bool,
     ) -> usize {
         let max_reps = match compositor_max {
             MaxOccurs::Bounded(n) => *n,
@@ -1434,7 +1669,6 @@ impl XsdValidator {
         let mut child_idx = 0;
         let mut seq_reps = 0u64;
 
-        // Outer loop: repeat the entire sequence up to max_reps times
         'outer: while seq_reps < max_reps {
             let start_idx = child_idx;
 
@@ -1447,44 +1681,69 @@ impl XsdValidator {
 
                 match &particle.kind {
                     ParticleKind::Element(decl) => {
-                        while child_idx < children.len() && count < max {
-                            let child = children[child_idx];
-                            if let Some(elem) = doc.element(child) {
-                                let name_matches = elem.name.local_name == decl.name;
-                                let ns_matches = match (&elem.name.namespace_uri, &decl.namespace) {
-                                    (Some(a), Some(b)) => a == b,
-                                    (None, None) => true,
-                                    (Some(_), None) => false,
-                                    (None, Some(_)) => false,
+                        if allow_parallel
+                            && max >= PARALLEL_VALIDATE_THRESHOLD as u64
+                            && children.len().saturating_sub(child_idx)
+                                >= PARALLEL_VALIDATE_THRESHOLD
+                        {
+                            let mut jobs: Vec<(NodeId, &ElementDecl)> = Vec::new();
+                            while child_idx < children.len() && count < max {
+                                let child = children[child_idx];
+                                let Some((elem_ns, _, elem_local)) = doc.element_qname_parts(child)
+                                else {
+                                    break;
                                 };
-                                if name_matches && ns_matches {
-                                    self.validate_element(doc, child, decl, errors);
+                                if elem_local == decl.name && elem_ns == decl.namespace.as_deref() {
+                                    jobs.push((child, decl));
                                     count += 1;
                                     child_idx += 1;
                                 } else if let Some(subst_decl) = self
-                                    .element_matches_with_substitution(
-                                        &elem.name.local_name,
-                                        elem.name.namespace_uri.as_deref(),
-                                        decl,
-                                    )
+                                    .element_matches_with_substitution(elem_local, elem_ns, decl)
                                 {
-                                    // Element is a substitution group member;
-                                    // validate against its own declaration.
-                                    self.validate_element(doc, child, &subst_decl, errors);
+                                    jobs.push((child, subst_decl));
                                     count += 1;
                                     child_idx += 1;
                                 } else {
                                     break;
                                 }
-                            } else {
-                                break;
+                            }
+                            self.validate_matched_batch(doc, &jobs, errors, true);
+                        } else {
+                            while child_idx < children.len() && count < max {
+                                let child = children[child_idx];
+                                let Some((elem_ns, _, elem_local)) = doc.element_qname_parts(child)
+                                else {
+                                    break;
+                                };
+                                if elem_local == decl.name && elem_ns == decl.namespace.as_deref() {
+                                    self.validate_element_impl(
+                                        doc,
+                                        child,
+                                        decl,
+                                        errors,
+                                        allow_parallel && max == 1,
+                                    );
+                                    count += 1;
+                                    child_idx += 1;
+                                } else if let Some(subst_decl) = self
+                                    .element_matches_with_substitution(elem_local, elem_ns, decl)
+                                {
+                                    self.validate_element_impl(
+                                        doc,
+                                        child,
+                                        subst_decl,
+                                        errors,
+                                        allow_parallel && max == 1,
+                                    );
+                                    count += 1;
+                                    child_idx += 1;
+                                } else {
+                                    break;
+                                }
                             }
                         }
                         if count < particle.min_occurs {
                             if seq_reps >= compositor_min {
-                                // We've already met the minimum repetitions,
-                                // so this is just the sequence not starting another rep.
-                                // Roll back to start_idx for this failed rep.
                                 child_idx = start_idx;
                                 break 'outer;
                             }
@@ -1511,6 +1770,7 @@ impl XsdValidator {
                             sub_max,
                             parent,
                             errors,
+                            allow_parallel,
                         );
                         child_idx += consumed;
                         if errors.len() > before {
@@ -1528,6 +1788,7 @@ impl XsdValidator {
                             sub_max,
                             parent,
                             errors,
+                            allow_parallel,
                         );
                         child_idx += consumed;
                     }
@@ -1535,62 +1796,41 @@ impl XsdValidator {
                         namespace_constraint,
                         process_contents,
                     } => {
-                        // xs:any element wildcard: consume matching children
                         while child_idx < children.len() && count < max {
                             let child = children[child_idx];
-                            if let Some(elem) = doc.element(child) {
-                                if wildcard_allows_namespace(
-                                    namespace_constraint,
-                                    elem.name.namespace_uri.as_deref(),
-                                ) {
-                                    // Namespace matches; apply processContents
-                                    match process_contents {
-                                        ProcessContents::Skip => {
-                                            // Accept unconditionally
-                                        }
-                                        ProcessContents::Lax => {
-                                            // Try to find global element declaration; validate if found
-                                            if let Some(global_decl) = self.find_global_element(
-                                                &elem.name.local_name,
-                                                elem.name.namespace_uri.as_deref(),
-                                            ) {
-                                                self.validate_element(
-                                                    doc,
-                                                    child,
-                                                    &global_decl,
-                                                    errors,
-                                                );
-                                            }
-                                        }
-                                        ProcessContents::Strict => {
-                                            // Must find global element declaration
-                                            if let Some(global_decl) = self.find_global_element(
-                                                &elem.name.local_name,
-                                                elem.name.namespace_uri.as_deref(),
-                                            ) {
-                                                self.validate_element(
-                                                    doc,
-                                                    child,
-                                                    &global_decl,
-                                                    errors,
-                                                );
-                                            } else {
-                                                errors.push(ValidationError {
-                                                    message: format!(
-                                                        "No global element declaration found for '{}' (strict wildcard)",
-                                                        elem.name.local_name
-                                                    ),
-                                                    line: Some(doc.node_line(child)),
-                                                    column: Some(doc.node_column(child)),
-                                                });
-                                            }
+                            let Some((elem_ns, _, elem_local)) = doc.element_qname_parts(child)
+                            else {
+                                break;
+                            };
+                            if wildcard_allows_namespace(namespace_constraint, elem_ns) {
+                                match process_contents {
+                                    ProcessContents::Skip => {}
+                                    ProcessContents::Lax => {
+                                        if let Some(global_decl) =
+                                            self.find_global_element(elem_local, elem_ns)
+                                        {
+                                            self.validate_element(doc, child, global_decl, errors);
                                         }
                                     }
-                                    count += 1;
-                                    child_idx += 1;
-                                } else {
-                                    break; // namespace doesn't match
+                                    ProcessContents::Strict => {
+                                        if let Some(global_decl) =
+                                            self.find_global_element(elem_local, elem_ns)
+                                        {
+                                            self.validate_element(doc, child, global_decl, errors);
+                                        } else {
+                                            errors.push(ValidationError {
+                                                message: format!(
+                                                    "No global element declaration found for '{}' (strict wildcard)",
+                                                    elem_local
+                                                ),
+                                                line: Some(doc.node_line(child)),
+                                                column: Some(doc.node_column(child)),
+                                            });
+                                        }
+                                    }
                                 }
+                                count += 1;
+                                child_idx += 1;
                             } else {
                                 break;
                             }
@@ -1616,12 +1856,10 @@ impl XsdValidator {
 
             seq_reps += 1;
 
-            // If no progress was made, stop looping
             if child_idx == start_idx {
                 break;
             }
 
-            // If all children consumed, stop
             if child_idx >= children.len() {
                 break;
             }
@@ -1641,13 +1879,6 @@ impl XsdValidator {
         child_idx
     }
 
-    /// Validate a choice content model.
-    ///
-    /// Tries to match the current child element against one of the choice alternatives.
-    /// The choice can repeat between `compositor_min` and `compositor_max` times.
-    /// Each repetition picks one matching alternative and consumes its elements.
-    ///
-    /// Returns the number of child elements consumed.
     #[allow(clippy::too_many_arguments)]
     fn validate_choice(
         &self,
@@ -1658,6 +1889,7 @@ impl XsdValidator {
         compositor_max: &MaxOccurs,
         parent: NodeId,
         errors: &mut Vec<ValidationError>,
+        allow_parallel: bool,
     ) -> usize {
         let max_reps = match compositor_max {
             MaxOccurs::Bounded(n) => *n,
@@ -1666,8 +1898,6 @@ impl XsdValidator {
 
         if children.is_empty() {
             if compositor_min > 0 {
-                // The choice is satisfied with no content when any alternative is
-                // nullable (optional, or nullable through its own content).
                 let nullable = particles.iter().any(Self::particle_is_nullable);
                 if !nullable && !particles.is_empty() {
                     errors.push(ValidationError {
@@ -1680,44 +1910,130 @@ impl XsdValidator {
             return 0;
         }
 
+        // Parallel fast path for large repeating element-only choices (e.g.
+        // SAML `<EntitiesDescriptor>`'s `<choice maxOccurs="unbounded">` over
+        // `EntityDescriptor | EntitiesDescriptor`).
+        if allow_parallel
+            && children.len() >= PARALLEL_VALIDATE_THRESHOLD
+            && particles
+                .iter()
+                .all(|p| matches!(p.kind, ParticleKind::Element(_)))
+        {
+            let mut child_idx = 0usize;
+            let mut choice_reps = 0u64;
+            let mut jobs: Vec<(NodeId, &ElementDecl)> = Vec::with_capacity(children.len());
+            let mut structural_errors: Vec<ValidationError> = Vec::new();
+
+            while choice_reps < max_reps && child_idx < children.len() {
+                let current_child = children[child_idx];
+                let Some((elem_ns, _, elem_local)) = doc.element_qname_parts(current_child) else {
+                    break;
+                };
+                let mut matched_any = false;
+                for p in particles {
+                    let ParticleKind::Element(decl) = &p.kind else {
+                        unreachable!()
+                    };
+                    let direct = decl.name == elem_local && elem_ns == decl.namespace.as_deref();
+                    let subst = if !direct {
+                        self.element_matches_with_substitution(elem_local, elem_ns, decl)
+                    } else {
+                        None
+                    };
+                    if direct || subst.is_some() {
+                        let max = match p.max_occurs {
+                            MaxOccurs::Bounded(n) => n as usize,
+                            MaxOccurs::Unbounded => usize::MAX,
+                        };
+                        let mut count = 0usize;
+                        while child_idx < children.len() && count < max {
+                            let child = children[child_idx];
+                            let Some((cns, _, clocal)) = doc.element_qname_parts(child) else {
+                                break;
+                            };
+                            if clocal == decl.name && cns == decl.namespace.as_deref() {
+                                jobs.push((child, decl));
+                                child_idx += 1;
+                                count += 1;
+                            } else if let Some(cs) =
+                                self.element_matches_with_substitution(clocal, cns, decl)
+                            {
+                                jobs.push((child, cs));
+                                child_idx += 1;
+                                count += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if count < p.min_occurs as usize {
+                            structural_errors.push(ValidationError {
+                                message: format!(
+                                    "Expected at least {} occurrence(s) of element '{}' in choice, found {}",
+                                    p.min_occurs, decl.name, count
+                                ),
+                                line: Some(doc.node_line(current_child)),
+                                column: Some(doc.node_column(current_child)),
+                            });
+                        }
+                        matched_any = true;
+                        break;
+                    }
+                }
+                if !matched_any {
+                    let nullable = particles.iter().any(Self::particle_is_nullable);
+                    if choice_reps < compositor_min && !nullable {
+                        structural_errors.push(ValidationError {
+                            message: format!(
+                                "Element '{}' does not match any choice alternative",
+                                elem_local
+                            ),
+                            line: Some(doc.node_line(current_child)),
+                            column: Some(doc.node_column(current_child)),
+                        });
+                    }
+                    break;
+                }
+                choice_reps += 1;
+            }
+
+            self.validate_matched_batch(doc, &jobs, errors, true);
+            errors.extend(structural_errors);
+
+            if choice_reps < compositor_min && child_idx == 0 && errors.is_empty() {
+                let nullable = particles.iter().any(Self::particle_is_nullable);
+                if !nullable && !particles.is_empty() {
+                    errors.push(ValidationError {
+                        message: "Expected one of the choice alternatives".to_string(),
+                        line: Some(doc.node_line(parent)),
+                        column: Some(doc.node_column(parent)),
+                    });
+                }
+            }
+            return child_idx;
+        }
+
         let mut child_idx = 0;
         let mut choice_reps = 0u64;
 
-        // Outer loop: repeat the choice up to max_reps times.
-        // Each iteration picks one alternative and consumes matching children for it.
         while choice_reps < max_reps && child_idx < children.len() {
             let current_child = children[child_idx];
-            let elem = match doc.element(current_child) {
-                Some(e) => e,
-                None => break,
+            let Some((elem_ns, _, elem_local)) = doc.element_qname_parts(current_child) else {
+                break;
             };
 
-            // Try to match the current child against one of the choice alternatives
             let mut matched_any = false;
 
             for p in particles {
                 match &p.kind {
                     ParticleKind::Element(decl) => {
-                        let name_matches = decl.name == elem.name.local_name;
-                        let ns_matches = match (&elem.name.namespace_uri, &decl.namespace) {
-                            (Some(a), Some(b)) => a == b,
-                            (None, None) => true,
-                            (Some(_), None) => false,
-                            (None, Some(_)) => false,
-                        };
-                        // Check for direct match or substitution group match
-                        let subst_decl = if !(name_matches && ns_matches) {
-                            self.element_matches_with_substitution(
-                                &elem.name.local_name,
-                                elem.name.namespace_uri.as_deref(),
-                                decl,
-                            )
+                        let direct =
+                            decl.name == elem_local && elem_ns == decl.namespace.as_deref();
+                        let subst_decl = if !direct {
+                            self.element_matches_with_substitution(elem_local, elem_ns, decl)
                         } else {
                             None
                         };
-                        if (name_matches && ns_matches) || subst_decl.is_some() {
-                            // Consume as many consecutive elements as allowed by max_occurs
-                            // (matching either the declared element or substitution group members)
+                        if direct || subst_decl.is_some() {
                             let max = match p.max_occurs {
                                 MaxOccurs::Bounded(n) => n as usize,
                                 MaxOccurs::Unbounded => usize::MAX,
@@ -1725,31 +2041,19 @@ impl XsdValidator {
                             let mut count = 0usize;
                             while child_idx < children.len() && count < max {
                                 let child = children[child_idx];
-                                if let Some(child_elem) = doc.element(child) {
-                                    let cn_matches = child_elem.name.local_name == decl.name;
-                                    let cns_matches =
-                                        match (&child_elem.name.namespace_uri, &decl.namespace) {
-                                            (Some(a), Some(b)) => a == b,
-                                            (None, None) => true,
-                                            _ => false,
-                                        };
-                                    if cn_matches && cns_matches {
-                                        self.validate_element(doc, child, decl, errors);
-                                        child_idx += 1;
-                                        count += 1;
-                                    } else if let Some(child_subst) = self
-                                        .element_matches_with_substitution(
-                                            &child_elem.name.local_name,
-                                            child_elem.name.namespace_uri.as_deref(),
-                                            decl,
-                                        )
-                                    {
-                                        self.validate_element(doc, child, &child_subst, errors);
-                                        child_idx += 1;
-                                        count += 1;
-                                    } else {
-                                        break;
-                                    }
+                                let Some((cns, _, clocal)) = doc.element_qname_parts(child) else {
+                                    break;
+                                };
+                                if clocal == decl.name && cns == decl.namespace.as_deref() {
+                                    self.validate_element(doc, child, decl, errors);
+                                    child_idx += 1;
+                                    count += 1;
+                                } else if let Some(child_subst) =
+                                    self.element_matches_with_substitution(clocal, cns, decl)
+                                {
+                                    self.validate_element(doc, child, child_subst, errors);
+                                    child_idx += 1;
+                                    count += 1;
                                 } else {
                                     break;
                                 }
@@ -1780,23 +2084,19 @@ impl XsdValidator {
                             sub_max,
                             parent,
                             errors,
+                            false,
                         );
                         if consumed > 0 {
                             child_idx += consumed;
                             matched_any = true;
-                            // If the nested sequence produced errors, we still consumed
-                            // elements — but we should stop the choice loop
                             if errors.len() > before_errors {
                                 choice_reps += 1;
                                 break;
                             }
                             break;
                         } else if errors.len() > before_errors {
-                            // Sequence matched nothing but produced errors — try next alternative
-                            // Roll back errors from this failed attempt
                             errors.truncate(before_errors);
                         }
-                        // If consumed == 0 and no errors, this alternative didn't match; try next
                     }
                     ParticleKind::Choice(sub_particles) => {
                         let sub_min = p.min_occurs;
@@ -1810,13 +2110,13 @@ impl XsdValidator {
                             sub_max,
                             parent,
                             errors,
+                            false,
                         );
                         if consumed > 0 {
                             child_idx += consumed;
                             matched_any = true;
                             break;
                         } else if errors.len() > before_errors {
-                            // Sub-choice matched nothing but produced errors — try next alternative
                             errors.truncate(before_errors);
                         }
                     }
@@ -1824,11 +2124,7 @@ impl XsdValidator {
                         namespace_constraint,
                         process_contents,
                     } => {
-                        if wildcard_allows_namespace(
-                            namespace_constraint,
-                            elem.name.namespace_uri.as_deref(),
-                        ) {
-                            // Consume as many wildcard-matching elements as allowed
+                        if wildcard_allows_namespace(namespace_constraint, elem_ns) {
                             let max = match p.max_occurs {
                                 MaxOccurs::Bounded(n) => n as usize,
                                 MaxOccurs::Unbounded => usize::MAX,
@@ -1836,54 +2132,48 @@ impl XsdValidator {
                             let mut count = 0usize;
                             while child_idx < children.len() && count < max {
                                 let child = children[child_idx];
-                                if let Some(child_elem) = doc.element(child) {
-                                    if wildcard_allows_namespace(
-                                        namespace_constraint,
-                                        child_elem.name.namespace_uri.as_deref(),
-                                    ) {
-                                        match process_contents {
-                                            ProcessContents::Skip => {}
-                                            ProcessContents::Lax => {
-                                                if let Some(global_decl) = self.find_global_element(
-                                                    &child_elem.name.local_name,
-                                                    child_elem.name.namespace_uri.as_deref(),
-                                                ) {
-                                                    self.validate_element(
-                                                        doc,
-                                                        child,
-                                                        &global_decl,
-                                                        errors,
-                                                    );
-                                                }
-                                            }
-                                            ProcessContents::Strict => {
-                                                if let Some(global_decl) = self.find_global_element(
-                                                    &child_elem.name.local_name,
-                                                    child_elem.name.namespace_uri.as_deref(),
-                                                ) {
-                                                    self.validate_element(
-                                                        doc,
-                                                        child,
-                                                        &global_decl,
-                                                        errors,
-                                                    );
-                                                } else {
-                                                    errors.push(ValidationError {
-                                                        message: format!(
-                                                            "No global element declaration found for '{}' (strict wildcard)",
-                                                            child_elem.name.local_name
-                                                        ),
-                                                        line: Some(doc.node_line(child)),
-                                                        column: Some(doc.node_column(child)),
-                                                    });
-                                                }
+                                let Some((cns, _, clocal)) = doc.element_qname_parts(child) else {
+                                    break;
+                                };
+                                if wildcard_allows_namespace(namespace_constraint, cns) {
+                                    match process_contents {
+                                        ProcessContents::Skip => {}
+                                        ProcessContents::Lax => {
+                                            if let Some(global_decl) =
+                                                self.find_global_element(clocal, cns)
+                                            {
+                                                self.validate_element(
+                                                    doc,
+                                                    child,
+                                                    global_decl,
+                                                    errors,
+                                                );
                                             }
                                         }
-                                        child_idx += 1;
-                                        count += 1;
-                                    } else {
-                                        break;
+                                        ProcessContents::Strict => {
+                                            if let Some(global_decl) =
+                                                self.find_global_element(clocal, cns)
+                                            {
+                                                self.validate_element(
+                                                    doc,
+                                                    child,
+                                                    global_decl,
+                                                    errors,
+                                                );
+                                            } else {
+                                                errors.push(ValidationError {
+                                                    message: format!(
+                                                        "No global element declaration found for '{}' (strict wildcard)",
+                                                        clocal
+                                                    ),
+                                                    line: Some(doc.node_line(child)),
+                                                    column: Some(doc.node_column(child)),
+                                                });
+                                            }
+                                        }
                                     }
+                                    child_idx += 1;
+                                    count += 1;
                                 } else {
                                     break;
                                 }
@@ -1898,21 +2188,12 @@ impl XsdValidator {
             }
 
             if !matched_any {
-                // Current child doesn't match any alternative. A choice is
-                // *nullable* when at least one alternative can match the empty
-                // sequence — either an optional particle (minOccurs=0) or one
-                // whose content is itself nullable (e.g. a sequence of all
-                // optional particles). Selecting that alternative and matching it
-                // zero times satisfies the choice, so a non-matching child is not
-                // an error: the choice consumes nothing and an enclosing sequence
-                // continues with its next particle (e.g. KML's optional
-                // `Snippet|snippet` choice preceding the feature list).
                 let nullable = particles.iter().any(Self::particle_is_nullable);
                 if choice_reps < compositor_min && !nullable {
                     errors.push(ValidationError {
                         message: format!(
                             "Element '{}' does not match any choice alternative",
-                            elem.name.local_name
+                            elem_local
                         ),
                         line: Some(doc.node_line(current_child)),
                         column: Some(doc.node_column(current_child)),
@@ -1925,9 +2206,6 @@ impl XsdValidator {
         }
 
         if choice_reps < compositor_min && child_idx == 0 && errors.is_empty() {
-            // No children matched and no error was emitted yet. The choice is
-            // satisfied without consuming anything when any alternative is
-            // nullable (see `particle_is_nullable`).
             let nullable = particles.iter().any(Self::particle_is_nullable);
             if !nullable && !particles.is_empty() {
                 errors.push(ValidationError {
@@ -1976,40 +2254,31 @@ impl XsdValidator {
         let mut matched = vec![false; particles.len()];
 
         for &child in children {
-            if let Some(elem) = doc.element(child) {
+            if let Some((elem_ns, _, elem_local)) = doc.element_qname_parts(child) {
                 let mut found = false;
                 for (i, particle) in particles.iter().enumerate() {
                     match &particle.kind {
                         ParticleKind::Element(decl) => {
-                            let name_matches = decl.name == elem.name.local_name;
-                            let ns_matches = match (&elem.name.namespace_uri, &decl.namespace) {
-                                (Some(a), Some(b)) => a == b,
-                                (None, None) => true,
-                                (Some(_), None) => false,
-                                (None, Some(_)) => false,
-                            };
-                            let subst_decl = if !(name_matches && ns_matches) {
-                                self.element_matches_with_substitution(
-                                    &elem.name.local_name,
-                                    elem.name.namespace_uri.as_deref(),
-                                    decl,
-                                )
+                            let direct =
+                                decl.name == elem_local && elem_ns == decl.namespace.as_deref();
+                            let subst_decl = if !direct {
+                                self.element_matches_with_substitution(elem_local, elem_ns, decl)
                             } else {
                                 None
                             };
-                            if (name_matches && ns_matches) || subst_decl.is_some() {
+                            if direct || subst_decl.is_some() {
                                 if matched[i] {
                                     errors.push(ValidationError {
                                         message: format!(
                                             "Duplicate element '{}' in all group",
-                                            elem.name.local_name
+                                            elem_local
                                         ),
                                         line: Some(doc.node_line(child)),
                                         column: Some(doc.node_column(child)),
                                     });
                                 } else {
                                     matched[i] = true;
-                                    if let Some(ref sd) = subst_decl {
+                                    if let Some(sd) = subst_decl {
                                         self.validate_element(doc, child, sd, errors);
                                     } else {
                                         self.validate_element(doc, child, decl, errors);
@@ -2022,33 +2291,27 @@ impl XsdValidator {
                         ParticleKind::Any {
                             namespace_constraint,
                             process_contents,
-                        } if wildcard_allows_namespace(
-                            namespace_constraint,
-                            elem.name.namespace_uri.as_deref(),
-                        ) =>
-                        {
+                        } if wildcard_allows_namespace(namespace_constraint, elem_ns) => {
                             matched[i] = true;
                             match process_contents {
                                 ProcessContents::Skip => {}
                                 ProcessContents::Lax => {
-                                    if let Some(global_decl) = self.find_global_element(
-                                        &elem.name.local_name,
-                                        elem.name.namespace_uri.as_deref(),
-                                    ) {
-                                        self.validate_element(doc, child, &global_decl, errors);
+                                    if let Some(global_decl) =
+                                        self.find_global_element(elem_local, elem_ns)
+                                    {
+                                        self.validate_element(doc, child, global_decl, errors);
                                     }
                                 }
                                 ProcessContents::Strict => {
-                                    if let Some(global_decl) = self.find_global_element(
-                                        &elem.name.local_name,
-                                        elem.name.namespace_uri.as_deref(),
-                                    ) {
-                                        self.validate_element(doc, child, &global_decl, errors);
+                                    if let Some(global_decl) =
+                                        self.find_global_element(elem_local, elem_ns)
+                                    {
+                                        self.validate_element(doc, child, global_decl, errors);
                                     } else {
                                         errors.push(ValidationError {
                                             message: format!(
                                                 "No global element declaration found for '{}' (strict wildcard)",
-                                                elem.name.local_name
+                                                elem_local
                                             ),
                                             line: Some(doc.node_line(child)),
                                             column: Some(doc.node_column(child)),
@@ -2064,10 +2327,7 @@ impl XsdValidator {
                 }
                 if !found {
                     errors.push(ValidationError {
-                        message: format!(
-                            "Unexpected element '{}' in all group",
-                            elem.name.local_name
-                        ),
+                        message: format!("Unexpected element '{}' in all group", elem_local),
                         line: Some(doc.node_line(child)),
                         column: Some(doc.node_column(child)),
                     });
@@ -2104,6 +2364,38 @@ impl XsdValidator {
         node: NodeId,
         errors: &mut Vec<ValidationError>,
     ) {
+        // Fast path for non-list simple types without a named base_type_ref
+        // (avoids allocating a `Vec<&SimpleTypeDef>` on every leaf element/attr).
+        if !st.is_list && st.base_type_ref.is_none() {
+            if st.facets.is_empty() {
+                validate_builtin_value(text, &st.base, doc, node, errors, self.lenient);
+                return;
+            }
+            let mut ws_mode = whitespace_for_type(&st.base);
+            for facet in &st.facets {
+                if let Facet::WhiteSpace(ws) = facet {
+                    if *ws > ws_mode {
+                        ws_mode = *ws;
+                    }
+                }
+            }
+            let normalized = apply_whitespace_normalization(text, &ws_mode);
+            let text: &str = normalized.as_ref();
+            validate_builtin_value(text, &st.base, doc, node, errors, self.lenient);
+            for facet in &st.facets {
+                validate_facet(
+                    text,
+                    facet,
+                    &st.base,
+                    doc,
+                    node,
+                    errors,
+                    self.enforce_qname_length_facets,
+                );
+            }
+            return;
+        }
+
         let mut chain: Vec<&SimpleTypeDef> = Vec::new();
         let mut cur = st;
         let mut steps = 0usize;
@@ -2142,7 +2434,7 @@ impl XsdValidator {
             }
         }
         let normalized = apply_whitespace_normalization(text, &ws_mode);
-        let text = normalized.as_str();
+        let text: &str = normalized.as_ref();
 
         if st.is_list {
             // List type: value is whitespace-separated items
@@ -2249,16 +2541,11 @@ impl XsdValidator {
         st: &SimpleTypeDef,
         errors: &mut Vec<ValidationError>,
     ) {
-        let raw_text = doc.text_content_deep(node);
-        self.validate_simple_type_value(&raw_text, st, doc, node, errors);
+        with_element_text(doc, node, |raw_text| {
+            self.validate_simple_type_value(raw_text, st, doc, node, errors);
+        });
     }
 
-    /// Validate an attribute value against its declared type reference.
-    ///
-    /// Handles all three forms of type references:
-    /// - `BuiltIn` → validate directly against the built-in type
-    /// - `Inline` → resolve to simple type and validate with facets
-    /// - `Named` → look up in schema types map and validate
     fn validate_attribute_value(
         &self,
         value: &str,
@@ -2272,59 +2559,43 @@ impl XsdValidator {
                 validate_builtin_value(value, bt, doc, node, errors, self.lenient);
             }
             TypeRef::Inline(td) => {
-                match td.as_ref() {
-                    TypeDef::Simple(st) => {
-                        self.validate_simple_type_value(value, st, doc, node, errors);
-                    }
-                    TypeDef::Complex(_) => {
-                        // Attributes shouldn't have complex types
-                    }
+                if let TypeDef::Simple(st) = td.as_ref() {
+                    self.validate_simple_type_value(value, st, doc, node, errors);
                 }
             }
-            TypeRef::Named(ns, name) => {
-                // Try to resolve the named type
-                let key = (ns.clone(), name.clone());
-                debug_log!(
-                    "validate_attribute_value Named key={:?} found={}",
-                    key,
-                    self.types.contains_key(&key)
-                );
-                match self.types.get(&key) {
-                    Some(TypeDef::Simple(st)) => {
-                        debug_log!("SimpleTypeDef base={:?} facets={:?}", st.base, st.facets);
-                        self.validate_simple_type_value(value, st, doc, node, errors);
-                    }
-                    Some(TypeDef::Complex(_)) => {
-                        let display = ns
-                            .as_ref()
-                            .map(|uri| format!("{{{}}}{}", uri, name))
-                            .unwrap_or_else(|| name.clone());
-                        errors.push(ValidationError {
-                            message: format!("Attribute type '{}' must be a simple type", display),
-                            line: Some(doc.node_line(node)),
-                            column: Some(doc.node_column(node)),
-                        });
-                    }
-                    None => {
-                        if ns.as_deref() == Some(XS_NAMESPACE) {
-                            // It's a built-in XSD type
-                            if let Some(bt) = parse_builtin_type(name) {
-                                validate_builtin_value(value, &bt, doc, node, errors, self.lenient);
-                                return;
-                            }
+            TypeRef::Named(ns, name) => match self.lookup_type(ns.as_deref(), name) {
+                Some(TypeDef::Simple(st)) => {
+                    self.validate_simple_type_value(value, st, doc, node, errors);
+                }
+                Some(TypeDef::Complex(_)) => {
+                    let display = ns
+                        .as_ref()
+                        .map(|uri| format!("{{{}}}{}", uri, name))
+                        .unwrap_or_else(|| name.clone());
+                    errors.push(ValidationError {
+                        message: format!("Attribute type '{}' must be a simple type", display),
+                        line: Some(doc.node_line(node)),
+                        column: Some(doc.node_column(node)),
+                    });
+                }
+                None => {
+                    if ns.as_deref() == Some(XS_NAMESPACE) {
+                        if let Some(bt) = parse_builtin_type(name) {
+                            validate_builtin_value(value, &bt, doc, node, errors, self.lenient);
+                            return;
                         }
-                        let display = ns
-                            .as_ref()
-                            .map(|uri| format!("{{{}}}{}", uri, name))
-                            .unwrap_or_else(|| name.clone());
-                        errors.push(ValidationError {
-                            message: format!("Type '{}' not found", display),
-                            line: Some(doc.node_line(node)),
-                            column: Some(doc.node_column(node)),
-                        });
                     }
+                    let display = ns
+                        .as_ref()
+                        .map(|uri| format!("{{{}}}{}", uri, name))
+                        .unwrap_or_else(|| name.clone());
+                    errors.push(ValidationError {
+                        message: format!("Type '{}' not found", display),
+                        line: Some(doc.node_line(node)),
+                        column: Some(doc.node_column(node)),
+                    });
                 }
-            }
+            },
         }
     }
 }

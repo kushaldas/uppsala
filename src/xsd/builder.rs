@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::dom::{Document, NodeKind};
 use crate::error::{XmlError, XmlResult};
@@ -200,6 +201,13 @@ impl XsdValidator {
             enforce_qname_length_facets: true,
             substitution_groups: HashMap::new(),
             lenient: false,
+            elements_vec: Vec::new(),
+            elements_by_local: HashMap::new(),
+            types_vec: Vec::new(),
+            types_by_local: HashMap::new(),
+            global_attrs_vec: Vec::new(),
+            global_attrs_by_local: HashMap::new(),
+            subst_by_local: HashMap::new(),
         };
 
         let schema_elem = schema_doc
@@ -274,7 +282,7 @@ impl XsdValidator {
                                     if let Some(NodeKind::Element(ge)) = schema_doc.node_kind(gc) {
                                         if is_xs_element(ge) && ge.name.local_name == "simpleType" {
                                             let td = parse_simple_type(schema_doc, gc)?;
-                                            inline_type = Some(TypeRef::Inline(Box::new(td)));
+                                            inline_type = Some(TypeRef::Inline(Arc::new(td)));
                                         }
                                     }
                                 }
@@ -435,7 +443,7 @@ impl XsdValidator {
                                                 && ge.name.local_name == "simpleType"
                                             {
                                                 let td = parse_simple_type(schema_doc, gc)?;
-                                                inline_type = Some(TypeRef::Inline(Box::new(td)));
+                                                inline_type = Some(TypeRef::Inline(Arc::new(td)));
                                             }
                                         }
                                     }
@@ -553,6 +561,10 @@ impl XsdValidator {
                     )?;
                 }
             }
+
+            // Precompute per-complex-type inheritance caches and zero-alloc
+            // local-name lookup indices once for the compiled schema.
+            validator.finalize_validation_caches();
         }
 
         Ok(validator)

@@ -241,7 +241,7 @@ pub(super) fn resolve_inline_simple_types_in_type_ref(
     named_simple_meta: &HashMap<TypeKey, SimpleTypeMeta>,
 ) -> XmlResult<()> {
     if let TypeRef::Inline(td) = type_ref {
-        match td.as_mut() {
+        match std::sync::Arc::make_mut(td) {
             TypeDef::Simple(st) => resolve_inline_simple_type(st, named_simple_meta)?,
             TypeDef::Complex(ct) => {
                 resolve_inline_simple_types_in_attributes(&mut ct.attributes, named_simple_meta)?;
