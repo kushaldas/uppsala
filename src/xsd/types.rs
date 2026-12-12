@@ -62,7 +62,20 @@ pub struct XsdValidator {
     pub(super) global_attrs_vec: Vec<((Option<String>, String), AttributeDecl)>,
     pub(super) global_attrs_by_local: HashMap<String, Vec<usize>>,
     pub(super) subst_by_local: HashMap<String, Vec<SubstGroupEntry>>,
+    /// Validation caches of inline complex types whose cache holds content
+    /// particles, keyed by the address of the type definition. Owned here
+    /// rather than by the type so the particles (which own inline types) can
+    /// never form a reference cycle with the type they are cached for.
+    pub(super) inline_caches: InlineCacheTable,
+    /// Worker threads for parallel sibling validation; 0 selects the OS
+    /// parallelism (capped at 4).
+    pub(super) validation_threads: usize,
 }
+
+/// See [`XsdValidator::inline_caches`]. Each entry keeps its type definition
+/// alive so the address used as key cannot be reused while the entry exists.
+pub(crate) type InlineCacheTable =
+    crate::fasthash::FastHashMap<usize, (Arc<TypeDef>, Arc<ComplexTypeCache>)>;
 
 pub(crate) type QNameKey = (Option<String>, String);
 pub(crate) type SubstGroupEntry = (QNameKey, Vec<QNameKey>);
@@ -521,6 +534,8 @@ pub(crate) struct ComplexTypeDef {
     /// Precomputed inheritance-resolved validation cache (populated at build
     /// time). A `OnceLock` so it can be attached through the shared `Arc` of
     /// an inline type: every clone of that `Arc` then sees the same cache.
+    /// Left empty for an inline type whose cache holds content particles;
+    /// that cache lives in `XsdValidator::inline_caches` instead.
     pub(super) cache: OnceLock<Arc<ComplexTypeCache>>,
 }
 

@@ -63,6 +63,43 @@ const ELEM_ATTR_LEN_MAX: usize = (1 << 10) - 1;
 /// Destination namespace tables up to this size are scanned directly by
 /// `intern_namespace_str_cached` instead of consulting the hash cache.
 const NS_CACHE_MIN_TABLE: usize = 8;
+/// Source of `CompactTree::ns_cache_token` values (0 means "never bound").
+static NEXT_NS_CACHE_TOKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// A fresh, never reused `ns_cache_token`, or `None` once the counter is
+/// exhausted (tokens are never recycled, so a stale cache can never be
+/// mistaken for a bound one).
+fn next_ns_cache_token() -> Option<u32> {
+    use std::sync::atomic::Ordering::Relaxed;
+    NEXT_NS_CACHE_TOKEN
+        .fetch_update(Relaxed, Relaxed, |v| v.checked_add(1))
+        .ok()
+}
+
+/// Hash mirror of one destination tree's namespace table, used by
+/// `intern_namespace_str_cached` so hits and misses are both O(1).
+///
+/// The cache is bound to a single tree through `CompactTree::ns_cache_token`
+/// and resynchronised lazily (the table is append-only), so a URI absent from
+/// a synchronised cache is known to be absent from the table. Using it with a
+/// different destination rebinds and reseeds it.
+#[derive(Debug, Default)]
+pub(crate) struct NsInternCache {
+    map: crate::fasthash::FastHashMap<String, u16>,
+    /// Number of leading `namespaces` entries mirrored in `map`.
+    synced: usize,
+    /// `ns_cache_token` of the tree `map` mirrors (0 = unbound).
+    token: u32,
+}
+
+#[cfg(test)]
+impl NsInternCache {
+    /// The namespace id cached for `uri`, if any.
+    pub(crate) fn cached_id(&self, uri: &str) -> Option<u16> {
+        self.map.get(uri).copied()
+    }
+}
+
 /// Minimum unreferenced attribute-edit bytes before compacting attribute storage.
 const ATTR_GC_MIN_DEAD_BYTES: usize = 4096;
 /// Minimum abandoned `attrs` slots before compacting attribute storage.
@@ -436,6 +473,9 @@ pub(crate) struct CompactTree<'a> {
     pub edit_dead_bytes: u32,
     /// `attrs` slots abandoned by attribute relocation or removal.
     pub dead_attr_slots: u32,
+    /// Identity token binding an `NsInternCache` to this tree's namespace
+    /// table; 0 until a cache is first used with this tree.
+    pub ns_cache_token: u32,
     /// On-demand per-node `NodeKind<'a>` view cache for `Document::node_kind`
     /// and `Document::element`. Never allocated unless those methods are called.
     ///
@@ -467,6 +507,9 @@ impl<'a> Clone for CompactTree<'a> {
             edit_owned_end: self.edit_owned_end,
             edit_dead_bytes: self.edit_dead_bytes,
             dead_attr_slots: self.dead_attr_slots,
+            // A clone's namespace table diverges from the original's, so it
+            // must not share the original's cache binding.
+            ns_cache_token: 0,
             view_cache: OnceLock::new(),
         }
     }
@@ -510,36 +553,65 @@ impl<'a> CompactTree<'a> {
             edit_owned_end: 0,
             edit_dead_bytes: 0,
             dead_attr_slots: 0,
+            ns_cache_token: 0,
             view_cache: OnceLock::new(),
         }
     }
 
     /// Intern a namespace URI from `&str` using an optional caller-owned hash
-    /// cache for O(1) lookups during bulk multi-document imports.
+    /// cache for O(1) lookups during bulk multi-document imports, for repeated
+    /// and for previously unseen URIs alike.
     #[inline]
     pub(crate) fn intern_namespace_str_cached(
         &mut self,
         uri: &str,
-        cache: &mut Option<&mut crate::fasthash::FastHashMap<String, u16>>,
+        cache: &mut Option<&mut NsInternCache>,
     ) -> Option<u16> {
         // A handful of URIs is cheaper to scan than to hash; the cache only
         // pays off once the destination table has grown.
         if self.namespaces.len() <= NS_CACHE_MIN_TABLE {
             return self.intern_namespace_str(uri);
         }
-        if let Some(map) = cache.as_deref_mut() {
-            if let Some(&id) = map.get(uri) {
-                if (id as usize) < self.namespaces.len()
-                    && self.namespaces[id as usize].as_ref() == uri
-                {
-                    return Some(id);
+        let Some(cache) = cache.as_deref_mut() else {
+            return self.intern_namespace_str(uri);
+        };
+        if cache.token == 0 || cache.token != self.ns_cache_token {
+            // First use with this destination: bind and reseed from scratch.
+            if self.ns_cache_token == 0 {
+                match next_ns_cache_token() {
+                    Some(token) => self.ns_cache_token = token,
+                    // No identity left to bind to: scan instead of caching.
+                    None => return self.intern_namespace_str(uri),
                 }
             }
-            let id = self.intern_namespace_str(uri)?;
-            map.insert(uri.to_string(), id);
+            cache.map.clear();
+            cache.synced = 0;
+            cache.token = self.ns_cache_token;
+        }
+        if let Some(&id) = cache.map.get(uri) {
             return Some(id);
         }
-        self.intern_namespace_str(uri)
+        // Mirror entries added to the table since the last call (by the
+        // small-table path above or by uncached interning); each entry is
+        // copied once, so this is amortized O(1) per interned URI.
+        let len = self.namespaces.len();
+        if cache.synced < len {
+            for (i, existing) in self.namespaces.iter().enumerate().skip(cache.synced) {
+                cache.map.entry(existing.to_string()).or_insert(i as u16);
+            }
+            cache.synced = len;
+            if let Some(&id) = cache.map.get(uri) {
+                return Some(id);
+            }
+        }
+        // The cache mirrors the whole table, so `uri` is new: no scan needed.
+        if len >= NS_NONE as usize {
+            return None;
+        }
+        self.namespaces.push(Cow::Owned(uri.to_string()));
+        cache.map.insert(uri.to_string(), len as u16);
+        cache.synced = len + 1;
+        Some(len as u16)
     }
 
     /// Return the in-scope default namespace ID (`xmlns="..."`) active on `pid`
@@ -831,6 +903,18 @@ impl<'a> CompactTree<'a> {
         self.edit_owned_start as usize
     }
 
+    /// Close the attribute-edit region at the current end of `owned_strings`
+    /// so nothing written so far can be truncated or overwritten by later
+    /// attribute edits. Called by every non-edit writer that hands out
+    /// references into the buffer, even when it appended no bytes.
+    #[inline]
+    fn seal_edit_region(&mut self) {
+        let len = self.owned_strings.len() as u32;
+        self.edit_owned_start = len;
+        self.edit_owned_end = len;
+        self.edit_dead_bytes = 0;
+    }
+
     /// True once attribute edits have left enough unreferenced storage behind
     /// that an `O(nodes + attrs)` compaction pass is amortized `O(1)` per edit.
     #[inline]
@@ -852,7 +936,14 @@ impl<'a> CompactTree<'a> {
     /// `attrs` slots and unreferenced bytes of the attribute-edit region of
     /// `owned_strings`. Node ids are unchanged. Returns `false` (and changes
     /// nothing) when virtual XPath attribute nodes index into `attrs`.
+    #[cfg(test)]
     pub(crate) fn compact_attr_storage(&mut self) -> bool {
+        self.compact_attr_storage_with_limit(ELEM_ATTR_START_MAX)
+    }
+
+    /// `compact_attr_storage` with an explicit largest usable `attrs` start
+    /// index, so the choice of repacking order is unit-testable.
+    pub(crate) fn compact_attr_storage_with_limit(&mut self, attr_start_limit: usize) -> bool {
         if self.tree_node_len as usize != self.nodes.len() {
             return false;
         }
@@ -868,13 +959,37 @@ impl<'a> CompactTree<'a> {
                 }
             })
             .sum();
+        // Repacking in node order puts the last range at most at
+        // `live_attrs - 1`. Past the packed start limit that order is not
+        // safe: a range may start at the limit and extend beyond it, and if
+        // an early node owns it, later ranges would be pushed past the limit.
+        // Repacking in physical order instead never moves a range to a higher
+        // start, so every start stays representable.
+        let physical_order: Option<Vec<u32>> = if live_attrs.saturating_sub(1) <= attr_start_limit {
+            None
+        } else {
+            let mut order: Vec<u32> = (0..self.nodes.len() as u32)
+                .filter(|&i| {
+                    let n = self.nodes[i as usize];
+                    n.kind == KIND_ELEMENT && n.elem_attr_len() != 0
+                })
+                .collect();
+            order.sort_unstable_by_key(|&i| self.nodes[i as usize].elem_attr_start());
+            Some(order)
+        };
         let mut new_attrs: Vec<CompactAttr> = Vec::with_capacity(live_attrs);
         let mut region = String::with_capacity(
             self.owned_strings.len()
                 - region_start
                 - (self.edit_dead_bytes as usize).min(self.owned_strings.len() - region_start),
         );
-        for i in 0..self.nodes.len() {
+        let node_count = self.nodes.len();
+        let steps = physical_order.as_ref().map_or(node_count, |o| o.len());
+        for step in 0..steps {
+            let i = match &physical_order {
+                Some(order) => order[step] as usize,
+                None => step,
+            };
             let n = self.nodes[i];
             if n.kind != KIND_ELEMENT {
                 continue;
@@ -886,6 +1001,7 @@ impl<'a> CompactTree<'a> {
             }
             let start = n.elem_attr_start();
             let new_start = new_attrs.len();
+            debug_assert!(new_start <= attr_start_limit);
             for pos in start..start + len {
                 let mut a = self.attrs[pos];
                 if (a.name_start & ATTR_NAME_OWNED_BIT) != 0 {
@@ -898,8 +1014,11 @@ impl<'a> CompactTree<'a> {
                 }
                 if (a.val_len & VAL_OWNED_BIT) != 0 {
                     let off = a.val_start as usize;
-                    if off >= region_start {
-                        let vlen = (a.val_len & !VAL_OWNED_BIT) as usize;
+                    let vlen = (a.val_len & !VAL_OWNED_BIT) as usize;
+                    if vlen == 0 {
+                        // Empty values never point into the reclaimable tail.
+                        a.val_start = 0;
+                    } else if off >= region_start {
                         let moved = region_start + region.len();
                         region.push_str(&self.owned_strings[off..off + vlen]);
                         a.val_start = moved as u32;
@@ -908,6 +1027,13 @@ impl<'a> CompactTree<'a> {
                 new_attrs.push(a);
             }
             self.nodes[i].aux1 = CompactNode::pack_elem_attrs(new_start, len);
+        }
+        if physical_order.is_some() {
+            for n in &mut self.nodes {
+                if n.kind == KIND_ELEMENT && n.elem_attr_len() == 0 {
+                    n.aux1 = CompactNode::pack_elem_attrs(0, 0);
+                }
+            }
         }
         self.attrs = new_attrs;
         self.owned_strings.truncate(region_start);
@@ -998,7 +1124,7 @@ impl<'a> CompactTree<'a> {
         }
 
         if self.attr_storage_gc_due() {
-            self.compact_attr_storage();
+            self.compact_attr_storage_with_limit(attr_start_limit);
         }
         match self.set_attribute_compact_once(
             id,
@@ -1012,7 +1138,7 @@ impl<'a> CompactTree<'a> {
             // Out of compact storage: reclaim what earlier edits abandoned and
             // retry once before reporting overflow.
             Err(()) if self.edit_dead_bytes != 0 || self.dead_attr_slots != 0 => {
-                if !self.compact_attr_storage() {
+                if !self.compact_attr_storage_with_limit(attr_start_limit) {
                     return Err(());
                 }
                 self.set_attribute_compact_once(
@@ -1055,9 +1181,24 @@ impl<'a> CompactTree<'a> {
                 let old_start = a.val_start as usize;
                 let old_len = (a.val_len & !VAL_OWNED_BIT) as usize;
                 let region_start = self.edit_region_start();
-                // Bytes of the edit region belong to this attribute alone.
-                let exclusive = (a.val_len & VAL_OWNED_BIT) != 0 && old_start >= region_start;
-                if exclusive && old_start + old_len == self.owned_strings.len() {
+                // Bytes of the edit region belong to this attribute alone. An
+                // empty value owns no bytes (and is stored at offset 0).
+                let exclusive =
+                    (a.val_len & VAL_OWNED_BIT) != 0 && old_len != 0 && old_start >= region_start;
+                if value.is_empty() {
+                    // An empty value must not point at the arena tail: a
+                    // later truncation would leave its offset out of bounds.
+                    if exclusive {
+                        if old_start + old_len == self.owned_strings.len() {
+                            self.owned_strings.truncate(old_start);
+                            self.edit_owned_end = self.owned_strings.len() as u32;
+                        } else {
+                            self.edit_dead_bytes =
+                                self.edit_dead_bytes.saturating_add(old_len as u32);
+                        }
+                    }
+                    self.attrs[pos].val_start = 0;
+                } else if exclusive && old_start + old_len == self.owned_strings.len() {
                     // The old value is the buffer tail: replace it in place.
                     if old_start
                         .checked_add(value.len())
@@ -1133,7 +1274,12 @@ impl<'a> CompactTree<'a> {
         self.edit_region_start();
         let noff = self.owned_strings.len() as u32;
         self.owned_strings.push_str(local_name);
-        let voff = self.owned_strings.len() as u32;
+        // An empty value is stored at offset 0, never at the arena tail.
+        let voff = if value.is_empty() {
+            0
+        } else {
+            self.owned_strings.len() as u32
+        };
         self.owned_strings.push_str(value);
         self.edit_owned_end = self.owned_strings.len() as u32;
 
@@ -1201,9 +1347,12 @@ impl<'a> CompactTree<'a> {
         // `set_attribute_compact` wrote just before it), else count them as
         // reclaimable by `compact_attr_storage`.
         let region_start = self.edit_region_start();
-        if (removed.val_len & VAL_OWNED_BIT) != 0 && removed.val_start as usize >= region_start {
+        let vlen = (removed.val_len & !VAL_OWNED_BIT) as usize;
+        if (removed.val_len & VAL_OWNED_BIT) != 0
+            && vlen != 0
+            && removed.val_start as usize >= region_start
+        {
             let vstart = removed.val_start as usize;
-            let vlen = (removed.val_len & !VAL_OWNED_BIT) as usize;
             if vstart + vlen == self.owned_strings.len() {
                 self.owned_strings.truncate(vstart);
             } else {
@@ -1629,7 +1778,7 @@ impl<'a> CompactTree<'a> {
         link_parent: Option<usize>,
         prepend: bool,
         dst_input: &str,
-        ns_cache: Option<&mut crate::fasthash::FastHashMap<String, u16>>,
+        ns_cache: Option<&mut NsInternCache>,
         trusted_inherited_clone: bool,
     ) -> Option<usize> {
         let saved_nodes = self.nodes.len();
@@ -1656,6 +1805,12 @@ impl<'a> CompactTree<'a> {
             self.ns_decl_ranges.truncate(saved_ns_ranges);
             self.owned_strings.truncate(saved_owned);
             self.pi_data.truncate(saved_pi);
+        } else {
+            // Imported nodes may reference the arena tail with empty strings
+            // (an empty comment, CDATA section, or attribute value) without
+            // growing it, so later attribute edits must never truncate below
+            // the current length.
+            self.seal_edit_region();
         }
         res
     }
@@ -1670,7 +1825,7 @@ impl<'a> CompactTree<'a> {
         append_to: Option<usize>,
         prepend: bool,
         dst_input: &str,
-        mut ns_cache: Option<&mut crate::fasthash::FastHashMap<String, u16>>,
+        mut ns_cache: Option<&mut NsInternCache>,
         trusted_inherited_clone: bool,
     ) -> Option<usize> {
         // Virtual XPath attribute nodes sit at the tail of `self.nodes`.

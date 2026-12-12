@@ -72,6 +72,11 @@ fn validation_worker_threads() -> usize {
     })
 }
 
+/// Number of sibling batches validated on worker threads (test observability).
+#[cfg(test)]
+pub(super) static PARALLEL_BATCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Result of resolving an `xsi:type` attribute on an element.
 ///
 /// When an instance element carries `xsi:type`, the validator resolves it to one of:
@@ -105,17 +110,28 @@ impl XsdValidator {
             }
         }
 
-        // Phase 2: attach caches to the inline complex types nested in named
+        // Phase 2: build caches for the inline complex types nested in named
         // types and in global elements. Inline types are `Arc`-shared with the
         // particle lists built in phase 1, so those see the caches too.
+        let mut inline_caches = std::mem::take(&mut self.inline_caches);
+        inline_caches.clear();
         for td in self.types.values() {
             if let TypeDef::Complex(ct) = td {
-                Self::populate_inline_caches_in_content_model(&ct.content, &self.types);
+                Self::populate_inline_caches_in_content_model(
+                    &ct.content,
+                    &self.types,
+                    &mut inline_caches,
+                );
             }
         }
         for decl in self.elements.values() {
-            Self::populate_inline_caches_in_type_ref(&decl.type_ref, &self.types);
+            Self::populate_inline_caches_in_type_ref(
+                &decl.type_ref,
+                &self.types,
+                &mut inline_caches,
+            );
         }
+        self.inline_caches = inline_caches;
 
         // Phase 4: build zero-allocation local-name lookup tables.
         self.elements_vec.clear();
@@ -254,11 +270,15 @@ impl XsdValidator {
             .filter(|(attrs, _)| !attrs.is_empty());
         let (effective_attributes, has_required_attr) = match (base_attrs, ct.derived_by_extension)
         {
-            // Not derived, or nothing inherited: just the type's own attributes.
-            (None, _) | (_, None) => (
-                SegList::root(ct.attributes.clone()),
-                ct.attributes.iter().any(|a| a.required),
-            ),
+            // Not derived, or nothing inherited: just the type's own
+            // attributes, one use per expanded name (two attribute groups may
+            // both contribute the same attribute; validation marks a single
+            // use as present, so a second copy would be reported missing).
+            (None, _) | (_, None) => {
+                let own = Self::dedup_attribute_uses(&ct.attributes);
+                let required = own.iter().any(|a| a.required);
+                (SegList::root(own), required)
+            }
             // Extension: the base attributes (shared) + new derived attributes.
             (Some((base_list, base_required)), Some(true)) => {
                 let inherited = base_list.segments();
@@ -344,17 +364,52 @@ impl XsdValidator {
         }
     }
 
+    /// `attrs` with only the first attribute use of each expanded name, in
+    /// order.
+    fn dedup_attribute_uses(attrs: &[AttributeDecl]) -> Vec<AttributeDecl> {
+        let mut seen: HashSet<(Option<&str>, &str)> = HashSet::with_capacity(attrs.len());
+        attrs
+            .iter()
+            .filter(|a| seen.insert((a.namespace.as_deref(), a.name.as_str())))
+            .cloned()
+            .collect()
+    }
+
+    /// Key of an inline complex type in `XsdValidator::inline_caches`: the
+    /// address of its definition inside the `Arc` every user of it shares.
+    #[inline]
+    pub(super) fn inline_cache_key(ct: &ComplexTypeDef) -> usize {
+        ct as *const ComplexTypeDef as usize
+    }
+
+    /// Build the cache of the inline complex type behind `type_ref` (and of
+    /// the inline types nested in it).
+    ///
+    /// A cache that holds content particles is kept in the validator-owned
+    /// `inline_caches` table rather than on the type: particles own the inline
+    /// types declared in them, so a cache stored on an inline type whose
+    /// particles (inherited from the named type that contains it, or its own)
+    /// reach that same type would form an `Arc` cycle and leak the schema. A
+    /// cache without particles owns only attribute uses, cannot reach a complex
+    /// type, and stays on the type where validation reads it directly.
     fn populate_inline_caches_in_type_ref(
         type_ref: &TypeRef,
         types: &HashMap<(Option<String>, String), TypeDef>,
+        inline_caches: &mut InlineCacheTable,
     ) {
         if let TypeRef::Inline(td) = type_ref {
             if let TypeDef::Complex(ct) = &**td {
-                if ct.cache.get().is_some() {
+                let key = Self::inline_cache_key(ct);
+                if ct.cache.get().is_some() || inline_caches.contains_key(&key) {
                     return; // shared inline type already visited
                 }
-                Self::complex_type_cache(ct, types, true);
-                Self::populate_inline_caches_in_content_model(&ct.content, types);
+                let cache = Self::complex_type_cache(ct, types, false);
+                if cache.effective_particles.is_some() {
+                    inline_caches.insert(key, (Arc::clone(td), cache));
+                } else {
+                    let _ = ct.cache.set(cache);
+                }
+                Self::populate_inline_caches_in_content_model(&ct.content, types, inline_caches);
             }
         }
     }
@@ -362,15 +417,16 @@ impl XsdValidator {
     fn populate_inline_caches_in_content_model(
         content: &ContentModel,
         types: &HashMap<(Option<String>, String), TypeDef>,
+        inline_caches: &mut InlineCacheTable,
     ) {
         match content {
             ContentModel::Sequence(particles, _, _)
             | ContentModel::Choice(particles, _, _)
             | ContentModel::All(particles) => {
-                Self::populate_inline_caches_in_particles(particles, types);
+                Self::populate_inline_caches_in_particles(particles, types, inline_caches);
             }
             ContentModel::SimpleContent(tr) => {
-                Self::populate_inline_caches_in_type_ref(tr, types);
+                Self::populate_inline_caches_in_type_ref(tr, types, inline_caches);
             }
             ContentModel::Empty | ContentModel::Any => {}
         }
@@ -379,14 +435,15 @@ impl XsdValidator {
     fn populate_inline_caches_in_particles(
         particles: &[Particle],
         types: &HashMap<(Option<String>, String), TypeDef>,
+        inline_caches: &mut InlineCacheTable,
     ) {
         for p in particles {
             match &p.kind {
                 ParticleKind::Element(decl) => {
-                    Self::populate_inline_caches_in_type_ref(&decl.type_ref, types);
+                    Self::populate_inline_caches_in_type_ref(&decl.type_ref, types, inline_caches);
                 }
                 ParticleKind::Sequence(subs) | ParticleKind::Choice(subs) => {
-                    Self::populate_inline_caches_in_particles(subs, types);
+                    Self::populate_inline_caches_in_particles(subs, types, inline_caches);
                 }
                 ParticleKind::Any { .. } => {}
             }
@@ -1139,15 +1196,20 @@ impl XsdValidator {
         errors: &mut Vec<ValidationError>,
         allow_parallel: bool,
     ) {
-        // Use precomputed schema cache when available; compute dynamically only
-        // for uncached test-constructed ComplexTypeDefs.
+        // Use the precomputed schema cache: on the type itself, or in the
+        // validator-owned table for inline types whose cache holds particles.
+        // Compute dynamically only for uncached test-constructed
+        // ComplexTypeDefs.
         let fallback_cache;
         let cache: &ComplexTypeCache = match ct.cache.get() {
             Some(c) => c,
-            None => {
-                fallback_cache = Self::complex_type_cache(ct, &self.types, false);
-                &fallback_cache
-            }
+            None => match self.inline_caches.get(&Self::inline_cache_key(ct)) {
+                Some((_, c)) => c,
+                None => {
+                    fallback_cache = Self::complex_type_cache(ct, &self.types, false);
+                    &fallback_cache
+                }
+            },
         };
 
         if cache.has_cycle {
@@ -1577,13 +1639,18 @@ impl XsdValidator {
             }
             return;
         }
-        let n_threads = validation_worker_threads();
+        let n_threads = match self.validation_threads {
+            0 => validation_worker_threads(),
+            n => n,
+        };
         if n_threads < 2 {
             for &(child, decl) in jobs {
                 self.validate_element(doc, child, decl, errors);
             }
             return;
         }
+        #[cfg(test)]
+        PARALLEL_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let chunk_size = jobs.len().div_ceil(n_threads);
         let mut per_chunk: Vec<Vec<ValidationError>> = std::thread::scope(|s| {
             let handles: Vec<_> = jobs

@@ -208,6 +208,8 @@ impl XsdValidator {
             global_attrs_vec: Vec::new(),
             global_attrs_by_local: HashMap::new(),
             subst_by_local: HashMap::new(),
+            inline_caches: Default::default(),
+            validation_threads: 0,
         };
 
         let schema_elem = schema_doc

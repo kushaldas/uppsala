@@ -200,10 +200,22 @@ fn test_simple_content_value_cycle_guard_handles_independent_and_inline_links() 
         };
         ct.base_type = None;
         if inline {
+            // The copy must not carry over the cache (with its base-type
+            // cycle flag) built for the original declaration.
+            let mut inner = ct.clone();
+            inner.cache = std::sync::OnceLock::new();
             ct.content = ContentModel::SimpleContent(Box::new(TypeRef::Inline(
-                std::sync::Arc::new(TypeDef::Complex(ct.clone())),
+                std::sync::Arc::new(TypeDef::Complex(inner)),
             )));
         }
+        // `from_schema` indexed and cached the original declaration; without a
+        // refresh validation would still use it and stop at the base-type
+        // cycle it already detected, never reaching the value-reference guard.
+        validator.finalize_validation_caches();
+        assert!(
+            !complex_cache(&validator, "A").has_cycle,
+            "inline={inline}: the base-type cycle check must not fire first"
+        );
         let errors = validator.validate(&parse("<r>12.50</r>").unwrap());
         assert!(
             errors
@@ -748,4 +760,243 @@ fn test_batched_choice_reports_errors_in_document_order() {
         );
         assert_eq!(&batched[..serial.len()], &serial[..], "{children} children");
     }
+}
+
+#[test]
+fn test_parallel_batch_errors_match_serial_validation_exactly() {
+    // PR #83 review: the error-order test above never reaches the worker
+    // threads, because an occurrence error splits the matched jobs every ~11
+    // children, below the 64-job spawn threshold. Here every run of matches
+    // between two structural errors is far longer than the threshold, child
+    // errors land in every worker chunk, and the worker count is injected so
+    // the threaded path also runs on single-core CI.
+    use std::sync::atomic::Ordering;
+
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="root"><xs:complexType>
+        <xs:choice maxOccurs="unbounded">
+          <xs:element name="pair" type="xs:int" minOccurs="2" maxOccurs="2"/>
+          <xs:element name="one" maxOccurs="unbounded"><xs:complexType>
+            <xs:sequence><xs:element name="v" type="xs:int" maxOccurs="unbounded"/></xs:sequence>
+            <xs:attribute name="id" type="xs:int" use="required"/>
+          </xs:complexType></xs:element>
+        </xs:choice>
+      </xs:complexType></xs:element>
+    </xs:schema>"#;
+    let mut validator = XsdValidator::from_schema(&parse(xsd).unwrap()).unwrap();
+
+    let mut xml = String::from("<root>\n");
+    let mut expected_child_errors = 0usize;
+    for block in 0..5 {
+        for i in 0..300 {
+            match (i + block) % 13 {
+                // Invalid attribute value.
+                2 => {
+                    xml.push_str("<one id=\"x\"><v>1</v></one>\n");
+                    expected_child_errors += 1;
+                }
+                // Missing required attribute and an invalid nested value.
+                7 => {
+                    xml.push_str("<one><v>1</v><v>bad</v></one>\n");
+                    expected_child_errors += 2;
+                }
+                _ => xml.push_str(&format!("<one id=\"{i}\"><v>{i}</v></one>\n")),
+            }
+        }
+        // A structural (occurrence) error between two long runs, whose own
+        // child is invalid too.
+        xml.push_str("<pair>bad</pair>\n");
+        expected_child_errors += 1;
+    }
+    xml.push_str("</root>");
+    let doc = parse(&xml).unwrap();
+
+    let mut run = |threads: usize| -> Vec<(String, Option<usize>, Option<usize>)> {
+        validator.validation_threads = threads;
+        validator
+            .validate(&doc)
+            .into_iter()
+            .map(|e| (e.message, e.line, e.column))
+            .collect()
+    };
+    let batches_before = super::validation::PARALLEL_BATCHES.load(Ordering::Relaxed);
+    let serial = run(1);
+    assert_eq!(
+        super::validation::PARALLEL_BATCHES.load(Ordering::Relaxed),
+        batches_before,
+        "a single worker must validate serially"
+    );
+    assert_eq!(serial.len(), expected_child_errors + 5);
+    assert_eq!(
+        serial
+            .iter()
+            .filter(|e| e.0.starts_with("Expected at least 2"))
+            .count(),
+        5
+    );
+    let lines: Vec<usize> = serial.iter().map(|e| e.1.unwrap()).collect();
+    assert!(lines.windows(2).all(|w| w[0] <= w[1]), "serial order");
+    // Errors are spread over the whole of each 300-child run, so each of the
+    // (up to 4) worker chunks of a run reports some.
+    for quarter in 0..4 {
+        let (lo, hi) = (2 + quarter * 75, 2 + (quarter + 1) * 75);
+        assert!(lines.iter().any(|&l| l >= lo && l < hi), "chunk {quarter}");
+    }
+
+    for threads in [2, 3, 4] {
+        let before = super::validation::PARALLEL_BATCHES.load(Ordering::Relaxed);
+        let threaded = run(threads);
+        assert!(
+            super::validation::PARALLEL_BATCHES.load(Ordering::Relaxed) >= before + 5,
+            "threads={threads}: the worker path was not taken for every run"
+        );
+        assert_eq!(threaded, serial, "threads={threads}");
+    }
+}
+
+#[test]
+fn test_duplicate_attribute_uses_from_attribute_groups_are_cached_once() {
+    // PR #83 review: two attribute groups contributing the same required
+    // attribute left two uses in the type's cache; validation marked only the
+    // first one present and reported the attribute missing on a valid document.
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:attributeGroup name="g1">
+        <xs:attribute name="id" type="xs:int" use="required"/>
+        <xs:attribute name="a" type="xs:string"/>
+      </xs:attributeGroup>
+      <xs:attributeGroup name="g2">
+        <xs:attribute name="id" type="xs:int" use="required"/>
+        <xs:attribute name="b" type="xs:string"/>
+      </xs:attributeGroup>
+      <xs:complexType name="Plain">
+        <xs:attributeGroup ref="g1"/>
+        <xs:attributeGroup ref="g2"/>
+      </xs:complexType>
+      <xs:complexType name="Base">
+        <xs:sequence/>
+        <xs:attribute name="base" type="xs:string"/>
+      </xs:complexType>
+      <xs:complexType name="Derived"><xs:complexContent><xs:extension base="Base">
+        <xs:attributeGroup ref="g1"/>
+        <xs:attributeGroup ref="g2"/>
+      </xs:extension></xs:complexContent></xs:complexType>
+      <xs:element name="plain" type="Plain"/>
+      <xs:element name="derived" type="Derived"/>
+      <xs:element name="inline"><xs:complexType>
+        <xs:attributeGroup ref="g1"/>
+        <xs:attributeGroup ref="g2"/>
+      </xs:complexType></xs:element>
+    </xs:schema>"#;
+    let validator = match XsdValidator::from_schema(&parse(xsd).unwrap()) {
+        Ok(v) => v,
+        // Rejecting the duplicate use at schema compile time is fine too.
+        Err(_) => return,
+    };
+    for name in ["Plain", "Derived"] {
+        let cache = complex_cache(&validator, name);
+        let segs = cache.effective_attributes.segments();
+        let mut names: Vec<&str> = segs.iter().map(|a| a.name.as_str()).collect();
+        let total = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            total,
+            "{name} caches a duplicate attribute use"
+        );
+        assert_eq!(cache.effective_attributes.len(), total);
+    }
+    for elem in ["plain", "derived", "inline"] {
+        let errors =
+            |attrs: &str| validator.validate(&parse(&format!("<{elem}{attrs}/>")).unwrap());
+        assert!(
+            errors(r#" id="1""#).is_empty(),
+            "{elem}: {:?}",
+            errors(r#" id="1""#)
+        );
+        assert!(errors(r#" id="1" a="x" b="y""#).is_empty(), "{elem}");
+        let missing = errors(r#" a="x""#);
+        assert_eq!(missing.len(), 1, "{elem}: {missing:?}");
+        assert_eq!(missing[0].message, "Required attribute 'id' is missing");
+        assert_eq!(errors("").len(), 1, "{elem}");
+        assert_eq!(errors(r#" id="x""#).len(), 1, "{elem}");
+    }
+}
+
+#[test]
+fn test_inline_type_extending_its_container_does_not_leak_the_schema() {
+    // PR #83 review: a named type containing a child whose inline type extends
+    // that same named type formed a reference cycle (base particles own the
+    // inline type, whose cache owned the base particles), so nothing was freed
+    // when the validator was dropped.
+    use super::types::{ContentModel, TypeRef};
+
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="T">
+        <xs:sequence>
+          <xs:element name="c" minOccurs="0"><xs:complexType><xs:complexContent>
+            <xs:extension base="T"><xs:sequence>
+              <xs:element name="d" type="xs:int" minOccurs="0"/>
+              <xs:element name="deep" minOccurs="0"><xs:complexType><xs:complexContent>
+                <xs:extension base="T">
+                  <xs:sequence><xs:element name="e" type="xs:int" minOccurs="0"/></xs:sequence>
+                  <xs:attribute name="k" type="xs:int" use="required"/>
+                </xs:extension>
+              </xs:complexContent></xs:complexType></xs:element>
+            </xs:sequence></xs:extension>
+          </xs:complexContent></xs:complexType></xs:element>
+        </xs:sequence>
+      </xs:complexType>
+      <xs:element name="t" type="T"/>
+    </xs:schema>"#;
+    let validator = XsdValidator::from_schema(&parse(xsd).unwrap()).unwrap();
+
+    let inline = match validator.types.get(&(None, "T".to_string())) {
+        Some(TypeDef::Complex(ct)) => match &ct.content {
+            ContentModel::Sequence(particles, _, _) => match &particles[0].kind {
+                ParticleKind::Element(decl) => match &decl.type_ref {
+                    TypeRef::Inline(td) => std::sync::Arc::clone(td),
+                    other => panic!("expected an inline type, got {other:?}"),
+                },
+                other => panic!("expected an element particle, got {other:?}"),
+            },
+            other => panic!("expected a sequence, got {other:?}"),
+        },
+        _ => panic!("complex type T not found"),
+    };
+    let TypeDef::Complex(inline_ct) = &*inline else {
+        panic!("expected an inline complex type");
+    };
+    // Caches holding particles live in the validator, not on the inline type.
+    assert!(inline_ct.cache.get().is_none());
+    assert!(validator
+        .inline_caches
+        .contains_key(&XsdValidator::inline_cache_key(inline_ct)));
+    assert_eq!(validator.inline_caches.len(), 2);
+    let weak = std::sync::Arc::downgrade(&inline);
+    drop(inline);
+
+    // The table-backed caches validate like any other.
+    let check = |xml: &str, valid: bool| {
+        let errors = validator.validate(&parse(xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml}: {errors:?}");
+    };
+    check("<t/>", true);
+    check("<t><c/></t>", true);
+    check(
+        "<t><c><c><c/><d>3</d></c><d>1</d><deep k=\"2\"><c/><e>4</e></deep></c></t>",
+        true,
+    );
+    check("<t><c><deep k=\"2\"><e>x</e></deep></c></t>", false);
+    check("<t><c><d>x</d></c></t>", false);
+    check("<t><c><d>1</d><c/></c></t>", false); // inherited particles come first
+    check("<t><c><deep/></c></t>", false); // required attribute of the nested type
+    check("<t><d>1</d></t>", false);
+
+    assert!(weak.upgrade().is_some());
+    drop(validator);
+    assert!(
+        weak.upgrade().is_none(),
+        "the inline type outlived its validator: reference cycle"
+    );
 }
