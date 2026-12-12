@@ -48,7 +48,16 @@ pub(crate) const FLAG_NAME_OWNED: u8 = 8;
 pub(crate) const FLAG_HAS_CONTENT_CHILD: u8 = 16;
 
 pub(crate) const VAL_OWNED_BIT: u32 = 1u32 << 31;
+/// Set in `CompactAttr::val_start` when `VAL_OWNED_BIT` is set in `val_len`
+/// and the value lives in `CompactTree::edit_strings` rather than `owned_strings`.
+pub(crate) const VAL_EDIT_BIT: u32 = 1u32 << 31;
 pub(crate) const ATTR_NAME_OWNED_BIT: u32 = 1u32 << 31;
+/// Set in `CompactAttr::name_start` alongside `ATTR_NAME_OWNED_BIT` when the
+/// name lives in `CompactTree::edit_strings` rather than `owned_strings`.
+pub(crate) const ATTR_NAME_EDIT_BIT: u32 = 1u32 << 30;
+/// Exclusive byte limit for `CompactTree::owned_strings` and `edit_strings`
+/// (1 GiB, leaving bits 30..31 of `CompactAttr::name_start` for arena tagging).
+pub(crate) const OWNED_STR_LIMIT: usize = 1usize << 30;
 pub(crate) const NS_PREFIX_OWNED_BIT: u32 = 1u32 << 31;
 pub(crate) const PI_DATA_OWNED_BIT: u32 = 1u32 << 31;
 /// 12-bit sentinel for "no namespace" (up to 4,095 distinct namespace URIs).
@@ -271,19 +280,29 @@ impl CompactAttr {
     }
 
     #[inline(always)]
-    pub(crate) fn raw_name_in<'s>(self, input: &'s str, owned: &'s str) -> &'s str {
-        let s = (self.name_start & !ATTR_NAME_OWNED_BIT) as usize;
+    pub(crate) fn raw_name_in<'s>(self, input: &'s str, owned: &'s str, edit: &'s str) -> &'s str {
         let len = self.name_len();
         if (self.name_start & ATTR_NAME_OWNED_BIT) == 0 {
+            let s = self.name_start as usize;
             &input[s..s + len]
         } else {
-            &owned[s..s + len]
+            let s = (self.name_start & !(ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT)) as usize;
+            if (self.name_start & ATTR_NAME_EDIT_BIT) == 0 {
+                &owned[s..s + len]
+            } else {
+                &edit[s..s + len]
+            }
         }
     }
 
     #[inline(always)]
-    pub(crate) fn local_name_in<'s>(self, input: &'s str, owned: &'s str) -> &'s str {
-        let raw = self.raw_name_in(input, owned);
+    pub(crate) fn local_name_in<'s>(
+        self,
+        input: &'s str,
+        owned: &'s str,
+        edit: &'s str,
+    ) -> &'s str {
+        let raw = self.raw_name_in(input, owned, edit);
         let c = self.colon_off();
         if c == ATTR_COLON_NONE {
             raw
@@ -293,12 +312,17 @@ impl CompactAttr {
     }
 
     #[inline(always)]
-    pub(crate) fn prefix_in<'s>(self, input: &'s str, owned: &'s str) -> Option<&'s str> {
+    pub(crate) fn prefix_in<'s>(
+        self,
+        input: &'s str,
+        owned: &'s str,
+        edit: &'s str,
+    ) -> Option<&'s str> {
         let c = self.colon_off();
         if c == ATTR_COLON_NONE {
             None
         } else {
-            Some(&self.raw_name_in(input, owned)[..c as usize])
+            Some(&self.raw_name_in(input, owned, edit)[..c as usize])
         }
     }
 
@@ -330,24 +354,34 @@ impl CompactAttr {
     }
 
     #[inline(always)]
-    pub(crate) fn value_str<'s>(self, input: &'s str, owned: &'s str) -> &'s str {
-        let start = self.val_start as usize;
+    pub(crate) fn value_str<'s>(self, input: &'s str, owned: &'s str, edit: &'s str) -> &'s str {
         let len = (self.val_len & !VAL_OWNED_BIT) as usize;
         if (self.val_len & VAL_OWNED_BIT) == 0 {
+            let start = self.val_start as usize;
             &input[start..start + len]
         } else {
-            &owned[start..start + len]
+            let start = (self.val_start & !VAL_EDIT_BIT) as usize;
+            if (self.val_start & VAL_EDIT_BIT) == 0 {
+                &owned[start..start + len]
+            } else {
+                &edit[start..start + len]
+            }
         }
     }
 
     #[inline]
-    pub(crate) fn value_cow<'a>(self, input: &'a str, owned: &str) -> Cow<'a, str> {
-        let start = self.val_start as usize;
+    pub(crate) fn value_cow<'a>(self, input: &'a str, owned: &str, edit: &str) -> Cow<'a, str> {
         let len = (self.val_len & !VAL_OWNED_BIT) as usize;
         if (self.val_len & VAL_OWNED_BIT) == 0 {
+            let start = self.val_start as usize;
             Cow::Borrowed(&input[start..start + len])
         } else {
-            Cow::Owned(owned[start..start + len].to_string())
+            let start = (self.val_start & !VAL_EDIT_BIT) as usize;
+            if (self.val_start & VAL_EDIT_BIT) == 0 {
+                Cow::Owned(owned[start..start + len].to_string())
+            } else {
+                Cow::Owned(edit[start..start + len].to_string())
+            }
         }
     }
 }
@@ -461,15 +495,15 @@ pub(crate) struct CompactTree<'a> {
     /// Bitmask of miscellaneous node kinds present in this tree:
     /// bit 0 (`1`) = Comment, bit 1 (`2`) = CData, bit 2 (`4`) = ProcessingInstruction.
     pub present_misc_kinds: u8,
-    /// Start of the tail region of `owned_strings` written exclusively by
-    /// in-place attribute edits (`set_attribute_compact`). Every string in
-    /// `edit_owned_start..edit_owned_end` is referenced by at most one live
-    /// attribute record, so it can be truncated, overwritten, or compacted.
-    /// The region is only valid while `edit_owned_end == owned_strings.len()`.
-    pub edit_owned_start: u32,
-    /// Exclusive end of the attribute-edit region (see `edit_owned_start`).
-    pub edit_owned_end: u32,
-    /// Bytes inside the attribute-edit region no live attribute references.
+    /// Separate arena for strings written exclusively by in-place attribute
+    /// edits (`set_attribute_compact`). Boxed lazily so unedited documents
+    /// keep `CompactTree` compact (224 bytes); keeping edited attribute
+    /// strings out of `owned_strings` ensures imports never seal them, so
+    /// replaced or removed values remain reclaimable across any number of
+    /// interleaved imports.
+    #[allow(clippy::box_collection)]
+    pub edit_strings: Option<Box<String>>,
+    /// Bytes inside `edit_strings` no live attribute references.
     pub edit_dead_bytes: u32,
     /// `attrs` slots abandoned by attribute relocation or removal.
     pub dead_attr_slots: u32,
@@ -503,8 +537,7 @@ impl<'a> Clone for CompactTree<'a> {
             preorder_contiguous: self.preorder_contiguous,
             compact_serializable: self.compact_serializable,
             present_misc_kinds: self.present_misc_kinds,
-            edit_owned_start: self.edit_owned_start,
-            edit_owned_end: self.edit_owned_end,
+            edit_strings: self.edit_strings.clone(),
             edit_dead_bytes: self.edit_dead_bytes,
             dead_attr_slots: self.dead_attr_slots,
             // A clone's namespace table diverges from the original's, so it
@@ -549,8 +582,7 @@ impl<'a> CompactTree<'a> {
             preorder_contiguous: true,
             compact_serializable: true,
             present_misc_kinds: 0,
-            edit_owned_start: 0,
-            edit_owned_end: 0,
+            edit_strings: None,
             edit_dead_bytes: 0,
             dead_attr_slots: 0,
             ns_cache_token: 0,
@@ -661,7 +693,9 @@ impl<'a> CompactTree<'a> {
             {
                 (src_root.byte_end_pos - src_root.byte_pos) as usize
             } else {
-                self.owned_strings.len()
+                self.owned_strings
+                    .len()
+                    .saturating_add(self.edit_str().len())
             };
             return Some((
                 count,
@@ -887,32 +921,26 @@ impl<'a> CompactTree<'a> {
         }
     }
 
-    /// Start of the still-valid attribute-edit region of `owned_strings`, or
-    /// `owned_strings.len()` (an empty region) after any other writer appended
-    /// to the buffer since the last attribute edit.
-    #[inline]
-    fn edit_region_start(&mut self) -> usize {
-        let len = self.owned_strings.len();
-        if self.edit_owned_end as usize != len {
-            // Bytes written by imports now follow the old region: its strings
-            // can no longer be reclaimed by truncation, so start a new region.
-            self.edit_owned_start = len as u32;
-            self.edit_owned_end = len as u32;
-            self.edit_dead_bytes = 0;
-        }
-        self.edit_owned_start as usize
+    #[inline(always)]
+    pub(crate) fn edit_str(&self) -> &str {
+        self.edit_strings.as_deref().map_or("", String::as_str)
     }
 
-    /// Close the attribute-edit region at the current end of `owned_strings`
-    /// so nothing written so far can be truncated or overwritten by later
-    /// attribute edits. Called by every non-edit writer that hands out
-    /// references into the buffer, even when it appended no bytes.
-    #[inline]
-    fn seal_edit_region(&mut self) {
-        let len = self.owned_strings.len() as u32;
-        self.edit_owned_start = len;
-        self.edit_owned_end = len;
-        self.edit_dead_bytes = 0;
+    #[inline(always)]
+    fn edit_strings_mut(&mut self) -> &mut String {
+        self.edit_strings
+            .get_or_insert_with(|| Box::new(String::new()))
+    }
+
+    #[inline(always)]
+    fn release_empty_oversized_edit_buf(&mut self) {
+        if self
+            .edit_strings
+            .as_deref()
+            .is_some_and(|s| s.is_empty() && s.capacity() > 4096)
+        {
+            self.edit_strings = None;
+        }
     }
 
     /// True once attribute edits have left enough unreferenced storage behind
@@ -925,7 +953,7 @@ impl<'a> CompactTree<'a> {
             return false;
         }
         let records = self.nodes.len() + self.attrs.len();
-        let region = (self.edit_owned_end - self.edit_owned_start) as usize;
+        let region = self.edit_str().len();
         (dead_bytes >= ATTR_GC_MIN_DEAD_BYTES
             && dead_bytes >= records.saturating_mul(2)
             && dead_bytes.saturating_mul(2) >= region)
@@ -933,9 +961,9 @@ impl<'a> CompactTree<'a> {
     }
 
     /// Reclaim storage abandoned by in-place attribute edits: drop dead
-    /// `attrs` slots and unreferenced bytes of the attribute-edit region of
-    /// `owned_strings`. Node ids are unchanged. Returns `false` (and changes
-    /// nothing) when virtual XPath attribute nodes index into `attrs`.
+    /// `attrs` slots and unreferenced bytes of `edit_strings`. Node ids are
+    /// unchanged. Returns `false` (and changes nothing) when virtual XPath
+    /// attribute nodes index into `attrs`.
     #[cfg(test)]
     pub(crate) fn compact_attr_storage(&mut self) -> bool {
         self.compact_attr_storage_with_limit(ELEM_ATTR_START_MAX)
@@ -947,7 +975,6 @@ impl<'a> CompactTree<'a> {
         if self.tree_node_len as usize != self.nodes.len() {
             return false;
         }
-        let region_start = self.edit_region_start();
         let live_attrs: usize = self
             .nodes
             .iter()
@@ -978,11 +1005,9 @@ impl<'a> CompactTree<'a> {
             Some(order)
         };
         let mut new_attrs: Vec<CompactAttr> = Vec::with_capacity(live_attrs);
-        let mut region = String::with_capacity(
-            self.owned_strings.len()
-                - region_start
-                - (self.edit_dead_bytes as usize).min(self.owned_strings.len() - region_start),
-        );
+        let old_edit = self.edit_strings.as_deref().map_or("", String::as_str);
+        let mut new_edit =
+            String::with_capacity(old_edit.len().saturating_sub(self.edit_dead_bytes as usize));
         let node_count = self.nodes.len();
         let steps = physical_order.as_ref().map_or(node_count, |o| o.len());
         for step in 0..steps {
@@ -1004,24 +1029,24 @@ impl<'a> CompactTree<'a> {
             debug_assert!(new_start <= attr_start_limit);
             for pos in start..start + len {
                 let mut a = self.attrs[pos];
-                if (a.name_start & ATTR_NAME_OWNED_BIT) != 0 {
-                    let off = (a.name_start & !ATTR_NAME_OWNED_BIT) as usize;
-                    if off >= region_start {
-                        let moved = region_start + region.len();
-                        region.push_str(&self.owned_strings[off..off + a.name_len()]);
-                        a.name_start = (moved as u32) | ATTR_NAME_OWNED_BIT;
-                    }
+                if (a.name_start & (ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT))
+                    == (ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT)
+                {
+                    let off = (a.name_start & !(ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT)) as usize;
+                    let moved = new_edit.len();
+                    new_edit.push_str(&old_edit[off..off + a.name_len()]);
+                    a.name_start = (moved as u32) | ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT;
                 }
-                if (a.val_len & VAL_OWNED_BIT) != 0 {
-                    let off = a.val_start as usize;
+                if (a.val_len & VAL_OWNED_BIT) != 0 && (a.val_start & VAL_EDIT_BIT) != 0 {
                     let vlen = (a.val_len & !VAL_OWNED_BIT) as usize;
                     if vlen == 0 {
                         // Empty values never point into the reclaimable tail.
-                        a.val_start = 0;
-                    } else if off >= region_start {
-                        let moved = region_start + region.len();
-                        region.push_str(&self.owned_strings[off..off + vlen]);
-                        a.val_start = moved as u32;
+                        a.val_start = VAL_EDIT_BIT;
+                    } else {
+                        let off = (a.val_start & !VAL_EDIT_BIT) as usize;
+                        let moved = new_edit.len();
+                        new_edit.push_str(&old_edit[off..off + vlen]);
+                        a.val_start = (moved as u32) | VAL_EDIT_BIT;
                     }
                 }
                 new_attrs.push(a);
@@ -1036,13 +1061,11 @@ impl<'a> CompactTree<'a> {
             }
         }
         self.attrs = new_attrs;
-        self.owned_strings.truncate(region_start);
-        self.owned_strings.push_str(&region);
-        if self.owned_strings.capacity() > self.owned_strings.len().saturating_mul(4).max(4096) {
-            self.owned_strings
-                .shrink_to(self.owned_strings.len().saturating_mul(2));
-        }
-        self.edit_owned_end = self.owned_strings.len() as u32;
+        self.edit_strings = if new_edit.is_empty() {
+            None
+        } else {
+            Some(Box::new(new_edit))
+        };
         self.edit_dead_bytes = 0;
         self.dead_attr_slots = 0;
         self.view_cache = OnceLock::new();
@@ -1055,9 +1078,10 @@ impl<'a> CompactTree<'a> {
     /// forbidden XML chars, virtual XPath attrs present, or compact overflow).
     ///
     /// Storage stays proportional to the live attributes under repeated
-    /// edits: a replaced value reuses its own bytes when it is the tail of
-    /// `owned_strings` or the new value fits, and storage abandoned by edits is
-    /// compacted once it dominates and again before reporting overflow.
+    /// edits (including across interleaved imports): a replaced value reuses
+    /// its own bytes when it is the tail of `edit_strings` or the new value
+    /// fits, and storage abandoned by edits is compacted once it dominates and
+    /// again before reporting overflow.
     pub(crate) fn set_attribute_compact(
         &mut self,
         id: usize,
@@ -1074,13 +1098,13 @@ impl<'a> CompactTree<'a> {
             namespace_uri,
             prefix,
             value,
-            VAL_OWNED_BIT as usize,
+            OWNED_STR_LIMIT,
             ELEM_ATTR_START_MAX,
         )
     }
 
-    /// `set_attribute_compact` with explicit arena limits (`owned_limit` is
-    /// the exclusive `owned_strings` byte limit, `attr_start_limit` the largest
+    /// `set_attribute_compact` with explicit arena limits (`edit_limit` is
+    /// the exclusive `edit_strings` byte limit, `attr_start_limit` the largest
     /// usable `attrs` start index) so overflow handling is unit-testable.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_attribute_compact_with_limits(
@@ -1091,7 +1115,7 @@ impl<'a> CompactTree<'a> {
         namespace_uri: Option<&str>,
         prefix: Option<&str>,
         value: &str,
-        owned_limit: usize,
+        edit_limit: usize,
         attr_start_limit: usize,
     ) -> Result<Option<String>, ()> {
         if namespace_uri.is_some()
@@ -1126,12 +1150,12 @@ impl<'a> CompactTree<'a> {
         if self.attr_storage_gc_due() {
             self.compact_attr_storage_with_limit(attr_start_limit);
         }
-        match self.set_attribute_compact_once(
+        let res = match self.set_attribute_compact_once(
             id,
             input,
             local_name,
             value,
-            owned_limit,
+            edit_limit,
             attr_start_limit,
         ) {
             Ok(old) => Ok(old),
@@ -1146,12 +1170,16 @@ impl<'a> CompactTree<'a> {
                     input,
                     local_name,
                     value,
-                    owned_limit,
+                    edit_limit,
                     attr_start_limit,
                 )
             }
             Err(()) => Err(()),
+        };
+        if res.is_ok() && self.attr_storage_gc_due() {
+            self.compact_attr_storage_with_limit(attr_start_limit);
         }
+        res
     }
 
     /// One attempt at `set_attribute_compact` after argument validation.
@@ -1163,7 +1191,7 @@ impl<'a> CompactTree<'a> {
         input: &str,
         local_name: &str,
         value: &str,
-        owned_limit: usize,
+        edit_limit: usize,
         attr_start_limit: usize,
     ) -> Result<Option<String>, ()> {
         let node = self.nodes[id];
@@ -1175,48 +1203,49 @@ impl<'a> CompactTree<'a> {
             let a = self.attrs[pos];
             if a.ns_id() == NS_NONE
                 && a.colon_off() == ATTR_COLON_NONE
-                && a.raw_name_in(input, &self.owned_strings) == local_name
+                && a.raw_name_in(input, &self.owned_strings, self.edit_str()) == local_name
             {
-                let old = a.value_str(input, &self.owned_strings).to_string();
-                let old_start = a.val_start as usize;
+                let old = a
+                    .value_str(input, &self.owned_strings, self.edit_str())
+                    .to_string();
                 let old_len = (a.val_len & !VAL_OWNED_BIT) as usize;
-                let region_start = self.edit_region_start();
-                // Bytes of the edit region belong to this attribute alone. An
-                // empty value owns no bytes (and is stored at offset 0).
-                let exclusive =
-                    (a.val_len & VAL_OWNED_BIT) != 0 && old_len != 0 && old_start >= region_start;
+                let exclusive = (a.val_len & VAL_OWNED_BIT) != 0
+                    && (a.val_start & VAL_EDIT_BIT) != 0
+                    && old_len != 0;
+                let old_start = (a.val_start & !VAL_EDIT_BIT) as usize;
+                let edit_len = self.edit_str().len();
                 if value.is_empty() {
                     // An empty value must not point at the arena tail: a
                     // later truncation would leave its offset out of bounds.
                     if exclusive {
-                        if old_start + old_len == self.owned_strings.len() {
-                            self.owned_strings.truncate(old_start);
-                            self.edit_owned_end = self.owned_strings.len() as u32;
+                        if old_start + old_len == edit_len {
+                            self.edit_strings_mut().truncate(old_start);
+                            self.release_empty_oversized_edit_buf();
                         } else {
                             self.edit_dead_bytes =
                                 self.edit_dead_bytes.saturating_add(old_len as u32);
                         }
                     }
-                    self.attrs[pos].val_start = 0;
-                } else if exclusive && old_start + old_len == self.owned_strings.len() {
+                    self.attrs[pos].val_start = VAL_EDIT_BIT;
+                } else if exclusive && old_start + old_len == edit_len {
                     // The old value is the buffer tail: replace it in place.
                     if old_start
                         .checked_add(value.len())
-                        .is_none_or(|e| e >= owned_limit)
+                        .is_none_or(|e| e >= edit_limit)
                     {
                         return Err(());
                     }
-                    self.owned_strings.truncate(old_start);
-                    self.owned_strings.push_str(value);
-                    self.edit_owned_end = self.owned_strings.len() as u32;
+                    let edit = self.edit_strings_mut();
+                    edit.truncate(old_start);
+                    edit.push_str(value);
                 } else if exclusive && value.len() <= old_len {
                     // The new value fits in the old value's own bytes.
                     // SAFETY: `old_start..old_start + old_len` holds one whole
                     // `str` (so both ends are char boundaries); it is replaced
                     // by the complete UTF-8 of `value` followed by ASCII
-                    // padding, which keeps `owned_strings` valid UTF-8.
+                    // padding, which keeps `edit_strings` valid UTF-8.
                     unsafe {
-                        let bytes = self.owned_strings.as_bytes_mut();
+                        let bytes = self.edit_strings_mut().as_bytes_mut();
                         bytes[old_start..old_start + value.len()].copy_from_slice(value.as_bytes());
                         bytes[old_start + value.len()..old_start + old_len].fill(b' ');
                     }
@@ -1227,19 +1256,17 @@ impl<'a> CompactTree<'a> {
                     self.view_cache = OnceLock::new();
                     return Ok(Some(old));
                 } else {
-                    let voff = self.owned_strings.len();
-                    if voff
+                    if edit_len
                         .checked_add(value.len())
-                        .is_none_or(|e| e >= owned_limit)
+                        .is_none_or(|e| e >= edit_limit)
                     {
                         return Err(());
                     }
-                    self.owned_strings.push_str(value);
-                    self.edit_owned_end = self.owned_strings.len() as u32;
+                    self.edit_strings_mut().push_str(value);
                     if exclusive {
                         self.edit_dead_bytes = self.edit_dead_bytes.saturating_add(old_len as u32);
                     }
-                    self.attrs[pos].val_start = voff as u32;
+                    self.attrs[pos].val_start = (edit_len as u32) | VAL_EDIT_BIT;
                 }
                 self.attrs[pos].val_len = (value.len() as u32) | VAL_OWNED_BIT;
                 self.view_cache = OnceLock::new();
@@ -1254,10 +1281,10 @@ impl<'a> CompactTree<'a> {
         }
         let needed_str = local_name.len().checked_add(value.len()).ok_or(())?;
         if self
-            .owned_strings
+            .edit_str()
             .len()
             .checked_add(needed_str)
-            .is_none_or(|e| e >= owned_limit)
+            .is_none_or(|e| e >= edit_limit)
         {
             return Err(());
         }
@@ -1271,17 +1298,16 @@ impl<'a> CompactTree<'a> {
             return Err(());
         }
 
-        self.edit_region_start();
-        let noff = self.owned_strings.len() as u32;
-        self.owned_strings.push_str(local_name);
+        let edit = self.edit_strings_mut();
+        let noff = edit.len() as u32;
+        edit.push_str(local_name);
         // An empty value is stored at offset 0, never at the arena tail.
         let voff = if value.is_empty() {
             0
         } else {
-            self.owned_strings.len() as u32
+            edit.len() as u32
         };
-        self.owned_strings.push_str(value);
-        self.edit_owned_end = self.owned_strings.len() as u32;
+        edit.push_str(value);
 
         if !at_tail && attr_len > 0 {
             self.attrs.reserve(new_len);
@@ -1292,10 +1318,10 @@ impl<'a> CompactTree<'a> {
             self.dead_attr_slots = self.dead_attr_slots.saturating_add(attr_len as u32);
         }
         self.attrs.push(CompactAttr::new(
-            noff | ATTR_NAME_OWNED_BIT,
+            noff | ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT,
             local_name.len(),
             ATTR_COLON_NONE,
-            voff,
+            voff | VAL_EDIT_BIT,
             (value.len() as u32) | VAL_OWNED_BIT,
             NS_NONE,
         ));
@@ -1331,7 +1357,9 @@ impl<'a> CompactTree<'a> {
                 None => a_ns == NS_NONE,
                 Some(want) => a_ns != NS_NONE && self.namespaces[a_ns as usize].as_ref() == want,
             };
-            if ns_matches && a.local_name_in(input, &self.owned_strings) == local_name {
+            if ns_matches
+                && a.local_name_in(input, &self.owned_strings, self.edit_str()) == local_name
+            {
                 found_pos = Some(pos);
                 break;
             }
@@ -1340,38 +1368,40 @@ impl<'a> CompactTree<'a> {
             return Ok(None);
         };
         let removed = self.attrs[pos];
-        let old = removed.value_str(input, &self.owned_strings).to_string();
+        let old = removed
+            .value_str(input, &self.owned_strings, self.edit_str())
+            .to_string();
 
-        // Give back the removed attribute's own bytes: truncate them when they
-        // are the tail of the attribute-edit region (value, then the name
+        // Give back the removed attribute's own bytes in `edit_strings`:
+        // truncate them when they are at the tail (value, then the name
         // `set_attribute_compact` wrote just before it), else count them as
         // reclaimable by `compact_attr_storage`.
-        let region_start = self.edit_region_start();
         let vlen = (removed.val_len & !VAL_OWNED_BIT) as usize;
         if (removed.val_len & VAL_OWNED_BIT) != 0
+            && (removed.val_start & VAL_EDIT_BIT) != 0
             && vlen != 0
-            && removed.val_start as usize >= region_start
         {
-            let vstart = removed.val_start as usize;
-            if vstart + vlen == self.owned_strings.len() {
-                self.owned_strings.truncate(vstart);
+            let vstart = (removed.val_start & !VAL_EDIT_BIT) as usize;
+            if vstart + vlen == self.edit_str().len() {
+                self.edit_strings_mut().truncate(vstart);
             } else {
                 self.edit_dead_bytes = self.edit_dead_bytes.saturating_add(vlen as u32);
             }
         }
-        if (removed.name_start & ATTR_NAME_OWNED_BIT) != 0 {
-            let nstart = (removed.name_start & !ATTR_NAME_OWNED_BIT) as usize;
-            if nstart >= region_start {
-                if nstart + removed.name_len() == self.owned_strings.len() {
-                    self.owned_strings.truncate(nstart);
-                } else {
-                    self.edit_dead_bytes = self
-                        .edit_dead_bytes
-                        .saturating_add(removed.name_len() as u32);
-                }
+        if (removed.name_start & (ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT))
+            == (ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT)
+        {
+            let nstart =
+                (removed.name_start & !(ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT)) as usize;
+            if nstart + removed.name_len() == self.edit_str().len() {
+                self.edit_strings_mut().truncate(nstart);
+            } else {
+                self.edit_dead_bytes = self
+                    .edit_dead_bytes
+                    .saturating_add(removed.name_len() as u32);
             }
         }
-        self.edit_owned_end = self.owned_strings.len() as u32;
+        self.release_empty_oversized_edit_buf();
 
         let end = attr_start + attr_len;
         for i in pos..end - 1 {
@@ -1389,6 +1419,9 @@ impl<'a> CompactTree<'a> {
         let new_start = if new_len == 0 { 0 } else { attr_start };
         self.nodes[id].aux1 = CompactNode::pack_elem_attrs(new_start, new_len);
         self.view_cache = OnceLock::new();
+        if self.attr_storage_gc_due() {
+            self.compact_attr_storage_with_limit(ELEM_ATTR_START_MAX);
+        }
         Ok(Some(old))
     }
 
@@ -1651,7 +1684,7 @@ impl<'a> CompactTree<'a> {
                     // Validate attribute QNames against current scope.
                     for &a in self.elem_attrs(n) {
                         let a_ns = a.ns_id();
-                        let a_raw = a.raw_name_in(dst_input, owned);
+                        let a_raw = a.raw_name_in(dst_input, owned, self.edit_str());
                         let a_colon = a.colon_off();
                         if a_ns == NS_NONE {
                             if a_colon == ATTR_COLON_NONE {
@@ -1805,12 +1838,6 @@ impl<'a> CompactTree<'a> {
             self.ns_decl_ranges.truncate(saved_ns_ranges);
             self.owned_strings.truncate(saved_owned);
             self.pi_data.truncate(saved_pi);
-        } else {
-            // Imported nodes may reference the arena tail with empty strings
-            // (an empty comment, CDATA section, or attribute value) without
-            // growing it, so later attribute edits must never truncate below
-            // the current length.
-            self.seal_edit_region();
         }
         res
     }
@@ -1899,7 +1926,7 @@ impl<'a> CompactTree<'a> {
             let sbase = src_root.byte_pos as usize;
             let send = src_root.byte_end_pos as usize;
             let needed = send - sbase;
-            if self.owned_strings.len().checked_add(needed)? >= VAL_OWNED_BIT as usize {
+            if self.owned_strings.len().checked_add(needed)? >= OWNED_STR_LIMIT {
                 return None;
             }
             let dst_str_base = self.owned_strings.len();
@@ -1911,7 +1938,7 @@ impl<'a> CompactTree<'a> {
             }
         } else if !src.has_source_ranges && src_id == 1 && end == src.tree_node_len as usize {
             let needed = src.owned_strings.len();
-            if self.owned_strings.len().checked_add(needed)? >= VAL_OWNED_BIT as usize {
+            if self.owned_strings.len().checked_add(needed)? >= OWNED_STR_LIMIT {
                 return None;
             }
             let dst_str_base = self.owned_strings.len();
@@ -1975,7 +2002,7 @@ impl<'a> CompactTree<'a> {
         // Helper to push an individual string into `self.owned_strings`.
         let push_owned = |buf: &mut String, s: &str| -> Option<u32> {
             let start = buf.len();
-            if start.checked_add(s.len())? >= VAL_OWNED_BIT as usize {
+            if start.checked_add(s.len())? >= OWNED_STR_LIMIT {
                 return None;
             }
             buf.push_str(s);
@@ -2011,19 +2038,24 @@ impl<'a> CompactTree<'a> {
                         let dst_attr_start = self.attrs.len();
                         let src_attrs = src.elem_attrs(sn);
                         for &sa in src_attrs {
-                            let a_name_start = if (sa.name_start & ATTR_NAME_OWNED_BIT) != 0 {
+                            let a_name_start = if (sa.name_start
+                                & (ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT))
+                                == ATTR_NAME_OWNED_BIT
+                            {
                                 ((sa.name_start & !ATTR_NAME_OWNED_BIT).wrapping_add(str_delta))
                                     | ATTR_NAME_OWNED_BIT
                             } else {
                                 push_owned(
                                     &mut self.owned_strings,
-                                    sa.raw_name_in(src_input, &src.owned_strings),
+                                    sa.raw_name_in(src_input, &src.owned_strings, src.edit_str()),
                                 )? | ATTR_NAME_OWNED_BIT
                             };
-                            let (a_val_start, a_val_len) = if (sa.val_len & VAL_OWNED_BIT) != 0 {
+                            let (a_val_start, a_val_len) = if (sa.val_len & VAL_OWNED_BIT) != 0
+                                && (sa.val_start & VAL_EDIT_BIT) == 0
+                            {
                                 (sa.val_start.wrapping_add(str_delta), sa.val_len)
                             } else {
-                                let v = sa.value_str(src_input, &src.owned_strings);
+                                let v = sa.value_str(src_input, &src.owned_strings, src.edit_str());
                                 (
                                     push_owned(&mut self.owned_strings, v)?,
                                     (v.len() as u32) | VAL_OWNED_BIT,
@@ -2231,7 +2263,7 @@ impl<'a> CompactTree<'a> {
                             } else {
                                 push_owned(
                                     &mut self.owned_strings,
-                                    sa.raw_name_in(src_input, &src.owned_strings),
+                                    sa.raw_name_in(src_input, &src.owned_strings, src.edit_str()),
                                 )? | ATTR_NAME_OWNED_BIT
                             };
                             let vlen = (sa.val_len & !VAL_OWNED_BIT) as usize;
@@ -2243,7 +2275,7 @@ impl<'a> CompactTree<'a> {
                             } else {
                                 push_owned(
                                     &mut self.owned_strings,
-                                    sa.value_str(src_input, &src.owned_strings),
+                                    sa.value_str(src_input, &src.owned_strings, src.edit_str()),
                                 )?
                             };
                             let ns = sa.ns_id();
@@ -2470,9 +2502,9 @@ impl<'a> CompactTree<'a> {
                         for &sa in src_attrs {
                             let a_name_off = push_owned(
                                 &mut self.owned_strings,
-                                sa.raw_name_in(src_input, &src.owned_strings),
+                                sa.raw_name_in(src_input, &src.owned_strings, src.edit_str()),
                             )?;
-                            let v = sa.value_str(src_input, &src.owned_strings);
+                            let v = sa.value_str(src_input, &src.owned_strings, src.edit_str());
                             let a_val_off = push_owned(&mut self.owned_strings, v)?;
                             self.attrs.push(CompactAttr::new(
                                 a_name_off | ATTR_NAME_OWNED_BIT,
@@ -2896,9 +2928,12 @@ impl<'a> CompactTree<'a> {
                         )
                     } else {
                         (
-                            a.prefix_in(input, &self.owned_strings)
+                            a.prefix_in(input, &self.owned_strings, self.edit_str())
                                 .map(|s| Cow::Owned(s.to_string())),
-                            Cow::Owned(a.local_name_in(input, &self.owned_strings).to_string()),
+                            Cow::Owned(
+                                a.local_name_in(input, &self.owned_strings, self.edit_str())
+                                    .to_string(),
+                            ),
                         )
                     };
                     attributes.push(Attribute {
@@ -2907,7 +2942,7 @@ impl<'a> CompactTree<'a> {
                             prefix: apfx,
                             local_name: alocal,
                         },
-                        value: a.value_cow(input, &self.owned_strings),
+                        value: a.value_cow(input, &self.owned_strings, self.edit_str()),
                     });
                 }
                 let compact_decls = self.elem_ns_decls(idx as u32, node);
@@ -2968,9 +3003,12 @@ impl<'a> CompactTree<'a> {
                     )
                 } else {
                     (
-                        a.prefix_in(input, &self.owned_strings)
+                        a.prefix_in(input, &self.owned_strings, self.edit_str())
                             .map(|s| Cow::Owned(s.to_string())),
-                        Cow::Owned(a.local_name_in(input, &self.owned_strings).to_string()),
+                        Cow::Owned(
+                            a.local_name_in(input, &self.owned_strings, self.edit_str())
+                                .to_string(),
+                        ),
                     )
                 };
                 let qname = QName {
@@ -2978,7 +3016,10 @@ impl<'a> CompactTree<'a> {
                     prefix: apfx,
                     local_name: alocal,
                 };
-                NodeKind::Attribute(qname, a.value_cow(input, &self.owned_strings))
+                NodeKind::Attribute(
+                    qname,
+                    a.value_cow(input, &self.owned_strings, self.edit_str()),
+                )
             }
             _ => NodeKind::Document,
         }
@@ -3823,7 +3864,7 @@ impl<'a> CompactParser<'a> {
                         2 => {
                             let owned_end = self.tree.owned_strings.len();
                             if owned_end > owned_start {
-                                if owned_end >= (VAL_OWNED_BIT as usize) {
+                                if owned_end >= OWNED_STR_LIMIT {
                                     return Err(FastErr::Overflow);
                                 }
                                 let parent = self.current_parent();
@@ -3884,7 +3925,7 @@ impl<'a> CompactParser<'a> {
                         2 => {
                             let owned_end = self.tree.owned_strings.len();
                             if owned_end > owned_start {
-                                if owned_end >= (VAL_OWNED_BIT as usize) {
+                                if owned_end >= OWNED_STR_LIMIT {
                                     return Err(FastErr::Overflow);
                                 }
                                 let parent = self.current_parent();
@@ -4045,6 +4086,9 @@ impl<'a> CompactParser<'a> {
             Cow::Owned(s) => {
                 self.tree.ensure_owned_capacity(256);
                 let off = self.tree.owned_strings.len();
+                if off.saturating_add(s.len()) >= OWNED_STR_LIMIT {
+                    return Err(FastErr::Overflow);
+                }
                 self.tree.owned_strings.push_str(&s);
                 (off as u32, s.len() as u32, FLAG_OWNED_STR)
             }
@@ -4085,6 +4129,9 @@ impl<'a> CompactParser<'a> {
             Cow::Owned(s) => {
                 self.tree.ensure_owned_capacity(256);
                 let off = self.tree.owned_strings.len();
+                if off.saturating_add(s.len()) >= OWNED_STR_LIMIT {
+                    return Err(FastErr::Overflow);
+                }
                 self.tree.owned_strings.push_str(&s);
                 (off as u32, s.len() as u32, FLAG_OWNED_STR)
             }
@@ -4145,7 +4192,7 @@ impl<'a> CompactParser<'a> {
             Some(Cow::Owned(s)) => {
                 self.tree.ensure_owned_capacity(256);
                 let off = self.tree.owned_strings.len();
-                if off.saturating_add(s.len()) >= (PI_DATA_OWNED_BIT as usize) {
+                if off.saturating_add(s.len()) >= OWNED_STR_LIMIT {
                     return Err(FastErr::Overflow);
                 }
                 self.tree.owned_strings.push_str(&s);
@@ -4879,7 +4926,7 @@ macro_rules! impl_compact_hot_paths {
                                     self.tree.ensure_owned_capacity(input.len() / 16);
                                     let off = self.tree.owned_strings.len();
                                     let slen = s.len();
-                                    if off.saturating_add(slen) >= (VAL_OWNED_BIT as usize) {
+                                    if off.saturating_add(slen) >= OWNED_STR_LIMIT {
                                         return Err(FastErr::Overflow);
                                     }
                                     self.tree.owned_strings.push_str(&s);
@@ -5384,7 +5431,7 @@ impl<'a> CompactParser<'a> {
                         self.push_owned_bytes(&bytes[after_ent..next_end]);
                     }
                     let owned_end = self.tree.owned_strings.len();
-                    if owned_end >= (VAL_OWNED_BIT as usize) {
+                    if owned_end >= OWNED_STR_LIMIT {
                         return Err(FastErr::Overflow);
                     }
                     self.tree.push_child(
@@ -5472,7 +5519,7 @@ impl<'a> CompactParser<'a> {
                     self.push_owned_bytes(&bytes[after_ent..next_end]);
                 }
                 let owned_end = self.tree.owned_strings.len();
-                if owned_end >= (VAL_OWNED_BIT as usize) {
+                if owned_end >= OWNED_STR_LIMIT {
                     return Err(FastErr::Overflow);
                 }
                 let olen = (owned_end - owned_start) as u32;

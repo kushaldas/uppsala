@@ -572,8 +572,10 @@ fn test_extension_caches_match_flattened_inheritance_semantics() {
     </xs:schema>"###;
     let validator = XsdValidator::from_schema(&parse(xsd).unwrap()).unwrap();
 
-    let names = |list: &super::types::SegList<super::types::AttributeDecl>| -> Vec<String> {
-        list.segments().iter().map(|a| a.name.clone()).collect()
+    let names = |list: &super::types::EffectiveAttrs| -> Vec<String> {
+        let mut out = Vec::new();
+        list.for_each_active(|a| out.push(a.name.clone()));
+        out
     };
     let particles = |name: &str| -> Option<Vec<String>> {
         complex_cache(&validator, name)
@@ -770,8 +772,6 @@ fn test_parallel_batch_errors_match_serial_validation_exactly() {
     // between two structural errors is far longer than the threshold, child
     // errors land in every worker chunk, and the worker count is injected so
     // the threaded path also runs on single-core CI.
-    use std::sync::atomic::Ordering;
-
     let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
       <xs:element name="root"><xs:complexType>
         <xs:choice maxOccurs="unbounded">
@@ -819,12 +819,18 @@ fn test_parallel_batch_errors_match_serial_validation_exactly() {
             .map(|e| (e.message, e.line, e.column))
             .collect()
     };
-    let batches_before = super::validation::PARALLEL_BATCHES.load(Ordering::Relaxed);
+    let batches_before = super::validation::PARALLEL_BATCHES.with(|c| c.get());
+    let collected_before = super::validation::BATCH_COLLECTED.with(|c| c.get());
     let serial = run(1);
     assert_eq!(
-        super::validation::PARALLEL_BATCHES.load(Ordering::Relaxed),
+        super::validation::PARALLEL_BATCHES.with(|c| c.get()),
         batches_before,
         "a single worker must validate serially"
+    );
+    assert_eq!(
+        super::validation::BATCH_COLLECTED.with(|c| c.get()),
+        collected_before,
+        "a single worker must skip child batching completely"
     );
     assert_eq!(serial.len(), expected_child_errors + 5);
     assert_eq!(
@@ -844,10 +850,10 @@ fn test_parallel_batch_errors_match_serial_validation_exactly() {
     }
 
     for threads in [2, 3, 4] {
-        let before = super::validation::PARALLEL_BATCHES.load(Ordering::Relaxed);
+        let before = super::validation::PARALLEL_BATCHES.with(|c| c.get());
         let threaded = run(threads);
         assert!(
-            super::validation::PARALLEL_BATCHES.load(Ordering::Relaxed) >= before + 5,
+            super::validation::PARALLEL_BATCHES.with(|c| c.get()) >= before + 5,
             "threads={threads}: the worker path was not taken for every run"
         );
         assert_eq!(threaded, serial, "threads={threads}");
@@ -894,8 +900,10 @@ fn test_duplicate_attribute_uses_from_attribute_groups_are_cached_once() {
     };
     for name in ["Plain", "Derived"] {
         let cache = complex_cache(&validator, name);
-        let segs = cache.effective_attributes.segments();
-        let mut names: Vec<&str> = segs.iter().map(|a| a.name.as_str()).collect();
+        let mut names: Vec<String> = Vec::new();
+        cache
+            .effective_attributes
+            .for_each_active(|a| names.push(a.name.clone()));
         let total = names.len();
         names.sort_unstable();
         names.dedup();
@@ -998,5 +1006,460 @@ fn test_inline_type_extending_its_container_does_not_leak_the_schema() {
     assert!(
         weak.upgrade().is_none(),
         "the inline type outlived its validator: reference cycle"
+    );
+}
+
+#[test]
+fn test_long_extension_chain_shares_inherited_wildcard_unions() {
+    // PR #83 review (#4901016391): each extension wildcard union used to copy
+    // the entire inherited namespace list, retaining O(N^2) URI entries across
+    // a chain of N extensions.
+    const N: usize = 1_500;
+    let mut xsd = String::from(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">"#);
+    xsd.push_str(
+        r#"<xs:complexType name="W0"><xs:anyAttribute namespace="urn:ns-0" processContents="skip"/></xs:complexType>"#,
+    );
+    for i in 1..N {
+        let pc = if i + 1 == N { "lax" } else { "skip" };
+        xsd.push_str(&format!(
+            r#"<xs:complexType name="W{i}"><xs:complexContent><xs:extension base="W{}"><xs:anyAttribute namespace="urn:ns-{i}" processContents="{pc}"/></xs:extension></xs:complexContent></xs:complexType>"#,
+            i - 1
+        ));
+    }
+    xsd.push_str(&format!(
+        r#"<xs:attribute name="checked" type="xs:int"/>
+           <xs:element name="root" type="W{}"/>
+           <xs:element name="mid" type="W{}"/>"#,
+        N - 1,
+        N / 2
+    ));
+    xsd.push_str("</xs:schema>");
+
+    let validator = XsdValidator::from_schema(&parse(&xsd).unwrap()).unwrap();
+
+    let mut total_own_uris = 0usize;
+    total_own_uris += complex_cache(&validator, "W0")
+        .effective_wildcard
+        .as_ref()
+        .unwrap()
+        .own_uri_count();
+    for i in 1..N {
+        let cache = complex_cache(&validator, &format!("W{i}"));
+        let base = complex_cache(&validator, &format!("W{}", i - 1));
+        let wc = cache.effective_wildcard.as_ref().unwrap();
+        let base_wc = base.effective_wildcard.as_ref().unwrap();
+        assert!(wc.shares_base(base_wc), "W{i} did not share base wildcard");
+        total_own_uris += wc.own_uri_count();
+    }
+    assert_eq!(
+        total_own_uris, N,
+        "wildcard URIs were duplicated along chain"
+    );
+
+    // Inherited namespaces at start, middle, and tip are allowed; unknown is rejected.
+    let ok = format!(
+        r#"<root xmlns:a="urn:ns-0" xmlns:b="urn:ns-{}" xmlns:c="urn:ns-{}" a:x="1" b:y="2" c:z="3"/>"#,
+        N / 2,
+        N - 1
+    );
+    assert!(validator.validate(&parse(&ok).unwrap()).is_empty());
+    let disallowed = r#"<root xmlns:bad="urn:nope" bad:x="1"/>"#;
+    assert_eq!(validator.validate(&parse(disallowed).unwrap()).len(), 1);
+    let too_new_for_mid = format!(r#"<mid xmlns:c="urn:ns-{}" c:z="3"/>"#, N - 1);
+    assert_eq!(
+        validator.validate(&parse(&too_new_for_mid).unwrap()).len(),
+        1
+    );
+    drop(validator);
+}
+
+#[test]
+fn test_extension_chain_finalization_dedups_expanded_names_linearly() {
+    // PR #83 review (#4901016403): finalization used to scan every inherited
+    // attribute linearly for each extension in a chain (O(N^2) time). Also
+    // verify expanded-name deduplication: re-declaring an inherited attribute
+    // in a derived extension does not duplicate it, while same local name in a
+    // different namespace is kept distinct.
+    const N: usize = 2_000;
+    let mut xsd = String::from(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                      targetNamespace="urn:t" xmlns:tns="urn:t"
+                      attributeFormDefault="unqualified">"#,
+    );
+    xsd.push_str(r#"<xs:attribute name="dup" type="xs:int"/>"#);
+    xsd.push_str(
+        r#"<xs:complexType name="E0">
+             <xs:attribute name="a0" type="xs:int" use="required"/>
+             <xs:attribute name="dup" type="xs:string"/>
+           </xs:complexType>"#,
+    );
+    for i in 1..N {
+        let extra = if i == N / 2 {
+            // Re-declares `a0` (must be ignored by extension) and adds `{urn:t}dup`
+            // (different namespace from unqualified `dup`, so must be kept!).
+            r#"<xs:attribute name="a0" type="xs:string"/><xs:attribute ref="tns:dup"/>"#
+        } else {
+            ""
+        };
+        xsd.push_str(&format!(
+            r#"<xs:complexType name="E{i}"><xs:complexContent><xs:extension base="tns:E{}">
+                 <xs:attribute name="a{i}" type="xs:int"/>
+                 {extra}
+               </xs:extension></xs:complexContent></xs:complexType>"#,
+            i - 1
+        ));
+    }
+    xsd.push_str(&format!(
+        r#"<xs:element name="root" type="tns:E{}"/></xs:schema>"#,
+        N - 1
+    ));
+
+    let validator = XsdValidator::from_schema(&parse(&xsd).unwrap()).unwrap();
+    let tip = match validator
+        .types
+        .get(&(Some("urn:t".to_string()), format!("E{}", N - 1)))
+    {
+        Some(TypeDef::Complex(ct)) => ct.cache.get().expect("cache built at schema compile"),
+        _ => panic!("complex type E{} not found", N - 1),
+    };
+    // N distinct `a0..a{N-1}` + unqualified `dup` + qualified `{urn:t}dup`.
+    assert_eq!(tip.effective_attributes.len(), N + 2);
+
+    // `a0` retains base's `xs:int` + `required`, unqualified `dup` is string,
+    // qualified `tns:dup` is `xs:int`.
+    let valid = format!(
+        r#"<t:root xmlns:t="urn:t" a0="7" a{}="9" dup="text" t:dup="42"/>"#,
+        N - 1
+    );
+    assert!(validator.validate(&parse(&valid).unwrap()).is_empty());
+    let bad_qdup = r#"<t:root xmlns:t="urn:t" a0="7" dup="text" t:dup="not-int"/>"#;
+    assert_eq!(validator.validate(&parse(bad_qdup).unwrap()).len(), 1);
+    let bad_a0 = r#"<t:root xmlns:t="urn:t" a0="not-int"/>"#;
+    assert_eq!(validator.validate(&parse(bad_a0).unwrap()).len(), 1);
+    let missing_a0 = r#"<t:root xmlns:t="urn:t" dup="text"/>"#;
+    let errs = validator.validate(&parse(missing_a0).unwrap());
+    assert_eq!(errs.len(), 1);
+    assert_eq!(errs[0].message, "Required attribute 'a0' is missing");
+}
+
+#[test]
+fn test_restriction_chain_shares_base_attributes_without_copying() {
+    // PR #83 review (#4901016415): each restriction used to store a full copy
+    // of all inherited attributes, retaining O(N^2) AttributeDecls for a base
+    // with N attributes followed by N restrictions.
+    const N: usize = 400;
+    let mut xsd = String::from(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">"#);
+    xsd.push_str(r#"<xs:complexType name="Base">"#);
+    for i in 0..N {
+        let req = if i == 0 || i == N - 1 {
+            r#" use="required""#
+        } else {
+            ""
+        };
+        xsd.push_str(&format!(
+            r#"<xs:attribute name="a{i}" type="xs:string"{req}/>"#
+        ));
+    }
+    xsd.push_str("</xs:complexType>");
+
+    // Chained restrictions: R0..R{N-2}, where R{i} prohibits `a{i + 1}` (leaving
+    // `a0` and `a{N-1}` active) and R0 also tightens `a{N-1}` to `xs:int`.
+    let chain_len = N - 2;
+    for i in 0..chain_len {
+        let base_name = if i == 0 {
+            "Base".to_string()
+        } else {
+            format!("R{}", i - 1)
+        };
+        let extra = if i == 0 {
+            format!(
+                r#"<xs:attribute name="a{}" type="xs:int" use="required"/>"#,
+                N - 1
+            )
+        } else {
+            String::new()
+        };
+        xsd.push_str(&format!(
+            r#"<xs:complexType name="R{i}"><xs:complexContent><xs:restriction base="{base_name}">
+                 <xs:attribute name="a{}" use="prohibited"/>
+                 {extra}
+               </xs:restriction></xs:complexContent></xs:complexType>"#,
+            i + 1
+        ));
+    }
+
+    // Branching restrictions: B0..B199 all directly restrict Base by prohibiting one attr.
+    for i in 0..200 {
+        xsd.push_str(&format!(
+            r#"<xs:complexType name="B{i}"><xs:complexContent><xs:restriction base="Base">
+                 <xs:attribute name="a{}" use="prohibited"/>
+               </xs:restriction></xs:complexContent></xs:complexType>"#,
+            i + 1
+        ));
+    }
+
+    // Extension of the deepest restriction re-introduces previously prohibited `a1`.
+    xsd.push_str(&format!(
+        r#"<xs:complexType name="ReExt"><xs:complexContent><xs:extension base="R{}">
+             <xs:attribute name="a1" type="xs:int"/>
+           </xs:extension></xs:complexContent></xs:complexType>
+           <xs:element name="tip" type="R{}"/>
+           <xs:element name="mid" type="R10"/>
+           <xs:element name="reext" type="ReExt"/>
+           <xs:element name="branch" type="B5"/>"#,
+        chain_len - 1,
+        chain_len - 1
+    ));
+    xsd.push_str("</xs:schema>");
+
+    let validator = XsdValidator::from_schema(&parse(&xsd).unwrap()).unwrap();
+
+    // Every restriction shares its base and stores only its own delta.
+    let base_cache = complex_cache(&validator, "Base");
+    assert_eq!(base_cache.effective_attributes.len(), N);
+    let mut total_chain_own = 0usize;
+    for i in 0..chain_len {
+        let c = complex_cache(&validator, &format!("R{i}"));
+        let parent = if i == 0 {
+            base_cache
+        } else {
+            complex_cache(&validator, &format!("R{}", i - 1))
+        };
+        assert!(
+            c.effective_attributes
+                .shares_base(&parent.effective_attributes),
+            "R{i} copied instead of sharing base"
+        );
+        assert_eq!(c.effective_attributes.len(), N - (i + 1));
+        total_chain_own += c.effective_attributes.own_len();
+    }
+    assert_eq!(total_chain_own, chain_len + 1);
+
+    let mut total_branch_own = 0usize;
+    for i in 0..200 {
+        let c = complex_cache(&validator, &format!("B{i}"));
+        assert!(
+            c.effective_attributes
+                .shares_base(&base_cache.effective_attributes),
+            "B{i} copied instead of sharing Base"
+        );
+        assert_eq!(c.effective_attributes.len(), N - 1);
+        total_branch_own += c.effective_attributes.own_len();
+    }
+    assert_eq!(total_branch_own, 200);
+
+    // Validate semantics on tip, mid, branch, and ReExt.
+    let tip_ok = format!(r#"<tip a0="ok" a{}="42"/>"#, N - 1);
+    assert!(validator.validate(&parse(&tip_ok).unwrap()).is_empty());
+
+    // Tightened type on `a{N-1}` enforced through the whole restriction chain.
+    let tip_bad_type = format!(r#"<tip a0="ok" a{}="not-int"/>"#, N - 1);
+    assert_eq!(validator.validate(&parse(&tip_bad_type).unwrap()).len(), 1);
+
+    // Prohibited attribute rejected on tip, allowed on mid (not yet prohibited there).
+    let tip_prohibited = format!(r#"<tip a0="ok" a50="x" a{}="1"/>"#, N - 1);
+    assert_eq!(
+        validator.validate(&parse(&tip_prohibited).unwrap()).len(),
+        1
+    );
+    let mid_allowed = format!(r#"<mid a0="ok" a50="x" a{}="1"/>"#, N - 1);
+    assert!(validator.validate(&parse(&mid_allowed).unwrap()).is_empty());
+    let mid_prohibited = format!(r#"<mid a0="ok" a5="x" a{}="1"/>"#, N - 1);
+    assert_eq!(
+        validator.validate(&parse(&mid_prohibited).unwrap()).len(),
+        1
+    );
+
+    // Missing required attributes reported in exact base order (`a0`, then `a{N-1}`).
+    let tip_missing = validator.validate(&parse("<tip/>").unwrap());
+    let msgs: Vec<&str> = tip_missing.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(
+        msgs,
+        vec![
+            "Required attribute 'a0' is missing".to_string(),
+            format!("Required attribute 'a{}' is missing", N - 1),
+        ]
+    );
+
+    // Branch restriction rejects its prohibited attribute (`a6`) and allows others (`a5`).
+    let branch_ok = format!(r#"<branch a0="ok" a5="yes" a{}="str"/>"#, N - 1);
+    assert!(validator.validate(&parse(&branch_ok).unwrap()).is_empty());
+    let branch_bad = format!(r#"<branch a0="ok" a6="no" a{}="str"/>"#, N - 1);
+    assert_eq!(validator.validate(&parse(&branch_bad).unwrap()).len(), 1);
+
+    // Re-adding prohibited `a1` via extension succeeds and validates its new `xs:int` type.
+    let reext_ok = format!(r#"<reext a0="ok" a1="123" a{}="4"/>"#, N - 1);
+    assert!(validator.validate(&parse(&reext_ok).unwrap()).is_empty());
+    let reext_bad = format!(r#"<reext a0="ok" a1="nope" a{}="4"/>"#, N - 1);
+    assert_eq!(validator.validate(&parse(&reext_bad).unwrap()).len(), 1);
+
+    drop(validator);
+}
+
+#[test]
+fn test_single_worker_skips_child_batching_for_sequence_and_choice() {
+    // PR #83 review (#4901016427): when only 1 worker is available, both
+    // sequence and choice validators must skip building matched-child batch
+    // lists instead of allocating them only to fall back serially.
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="seq"><xs:complexType><xs:sequence>
+        <xs:element name="item" type="xs:int" maxOccurs="unbounded"/>
+      </xs:sequence></xs:complexType></xs:element>
+      <xs:element name="ch"><xs:complexType><xs:choice maxOccurs="unbounded">
+        <xs:element name="a" type="xs:int"/>
+        <xs:element name="b" type="xs:int"/>
+      </xs:choice></xs:complexType></xs:element>
+    </xs:schema>"#;
+    let mut validator = XsdValidator::from_schema(&parse(xsd).unwrap()).unwrap();
+
+    let mut seq_xml = String::from("<seq>\n");
+    let mut ch_xml = String::from("<ch>\n");
+    for i in 0..200 {
+        let v = if i % 29 == 0 {
+            "bad".to_string()
+        } else {
+            i.to_string()
+        };
+        seq_xml.push_str(&format!("<item>{v}</item>\n"));
+        let tag = if i % 2 == 0 { "a" } else { "b" };
+        ch_xml.push_str(&format!("<{tag}>{v}</{tag}>\n"));
+    }
+    seq_xml.push_str("</seq>");
+    ch_xml.push_str("</ch>");
+    let seq_doc = parse(&seq_xml).unwrap();
+    let ch_doc = parse(&ch_xml).unwrap();
+
+    for doc in [&seq_doc, &ch_doc] {
+        validator.validation_threads = 1;
+        let collected_before = super::validation::BATCH_COLLECTED.with(|c| c.get());
+        let batches_before = super::validation::PARALLEL_BATCHES.with(|c| c.get());
+        let serial_errs = validator.validate(doc);
+        assert_eq!(
+            super::validation::BATCH_COLLECTED.with(|c| c.get()),
+            collected_before,
+            "1-worker run must not collect child batches"
+        );
+        assert_eq!(
+            super::validation::PARALLEL_BATCHES.with(|c| c.get()),
+            batches_before
+        );
+
+        validator.validation_threads = 3;
+        let collected_before_par = super::validation::BATCH_COLLECTED.with(|c| c.get());
+        let batches_before_par = super::validation::PARALLEL_BATCHES.with(|c| c.get());
+        let par_errs = validator.validate(doc);
+        assert!(
+            super::validation::BATCH_COLLECTED.with(|c| c.get()) > collected_before_par,
+            "3-worker run should use batched matcher"
+        );
+        assert!(super::validation::PARALLEL_BATCHES.with(|c| c.get()) > batches_before_par);
+        assert_eq!(par_errs, serial_errs);
+    }
+}
+
+#[test]
+fn test_validation_worker_spawn_failure_runs_unstarted_chunks_in_order() {
+    // PR #83 review (#4901016440): if the OS refuses to create a validation
+    // worker thread, validation must not panic and must run unstarted chunks on
+    // the caller thread while keeping error positions identical to serial runs.
+    struct XsdSpawnBudgetGuard;
+    impl XsdSpawnBudgetGuard {
+        fn new(budget: usize) -> Self {
+            super::validation::TEST_XSD_SPAWN_BUDGET.with(|c| c.set(Some(budget)));
+            Self
+        }
+    }
+    impl Drop for XsdSpawnBudgetGuard {
+        fn drop(&mut self) {
+            super::validation::TEST_XSD_SPAWN_BUDGET.with(|c| c.set(None));
+        }
+    }
+
+    let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="root"><xs:complexType><xs:sequence>
+        <xs:element name="item" maxOccurs="unbounded"><xs:complexType>
+          <xs:simpleContent><xs:extension base="xs:int">
+            <xs:attribute name="id" type="xs:int" use="required"/>
+          </xs:extension></xs:simpleContent>
+        </xs:complexType></xs:element>
+      </xs:sequence></xs:complexType></xs:element>
+    </xs:schema>"#;
+    let mut validator = XsdValidator::from_schema(&parse(xsd).unwrap()).unwrap();
+
+    let mut xml = String::from("<root>\n");
+    for i in 0..320 {
+        match i % 19 {
+            0 => xml.push_str("<item id=\"bad\">1</item>\n"),
+            5 => xml.push_str("<item>bad</item>\n"),
+            _ => xml.push_str(&format!("<item id=\"{i}\">{i}</item>\n")),
+        }
+    }
+    xml.push_str("</root>");
+    let doc = parse(&xml).unwrap();
+
+    validator.validation_threads = 1;
+    let expected = validator.validate(&doc);
+    assert!(expected.len() >= 40);
+
+    validator.validation_threads = 4;
+    for budget in [0usize, 1, 2, 3] {
+        let batches_before = super::validation::PARALLEL_BATCHES.with(|c| c.get());
+        let _guard = XsdSpawnBudgetGuard::new(budget);
+        let got = validator.validate(&doc);
+        assert!(
+            super::validation::PARALLEL_BATCHES.with(|c| c.get()) > batches_before,
+            "budget={budget}: parallel batch path was not entered"
+        );
+        assert_eq!(
+            got, expected,
+            "budget={budget}: spawn-failure fallback changed errors or ordering"
+        );
+    }
+}
+
+#[test]
+fn test_many_inline_extensions_over_deep_chain_compile_linearly() {
+    // Fresh review: inline complex types extending a deep named chain are now
+    // discovered iteratively and resolved during Phase 1 DFS while their base's
+    // expanded-name index is active, avoiding O(inline_types * chain_depth).
+    const CHAIN: usize = 600;
+    const INLINES: usize = 400;
+    let mut xsd = String::from(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">"#);
+    xsd.push_str(
+        r#"<xs:complexType name="C0"><xs:sequence><xs:element name="e0" type="xs:int" minOccurs="0"/></xs:sequence><xs:attribute name="a0" type="xs:int" use="required"/></xs:complexType>"#,
+    );
+    for i in 1..CHAIN {
+        xsd.push_str(&format!(
+            r#"<xs:complexType name="C{i}"><xs:complexContent><xs:extension base="C{}"><xs:sequence/><xs:attribute name="a{i}" type="xs:int"/></xs:extension></xs:complexContent></xs:complexType>"#,
+            i - 1
+        ));
+    }
+    for j in 0..INLINES {
+        xsd.push_str(&format!(
+            r#"<xs:element name="el{j}"><xs:complexType><xs:complexContent><xs:extension base="C{}">
+                 <xs:sequence><xs:element name="x{j}" type="xs:int" minOccurs="0"/></xs:sequence>
+                 <xs:attribute name="own{j}" type="xs:int" use="required"/>
+               </xs:extension></xs:complexContent></xs:complexType></xs:element>"#,
+            CHAIN - 1
+        ));
+    }
+    xsd.push_str("</xs:schema>");
+
+    let validator = XsdValidator::from_schema(&parse(&xsd).unwrap()).unwrap();
+    assert_eq!(validator.inline_caches.len(), INLINES);
+    assert!(validator
+        .validate(&parse(r#"<el0 a0="1" a599="2" own0="3"><e0>4</e0><x0>5</x0></el0>"#).unwrap())
+        .is_empty());
+    assert_eq!(
+        validator
+            .validate(&parse(r#"<el0 a0="1"><e0>4</e0><x0>5</x0></el0>"#).unwrap())
+            .len(),
+        1
+    );
+    assert_eq!(
+        validator
+            .validate(&parse(r#"<el0 own0="3"><e0>4</e0><x0>5</x0></el0>"#).unwrap())
+            .len(),
+        1
     );
 }

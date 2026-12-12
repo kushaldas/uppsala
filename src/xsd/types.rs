@@ -7,11 +7,11 @@
 //! These types are used throughout the XSD validation pipeline — from schema
 //! parsing (builder/parser) through validation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use super::wildcard::{
-    intersect_namespace_constraints, stricter_process_contents, union_namespace_constraints,
+    intersect_namespace_constraints, stricter_process_contents, wildcard_allows_namespace,
 };
 
 /// Type alias for substitution group maps: head element key -> vec of member element keys.
@@ -217,45 +217,6 @@ pub(crate) struct AttributeWildcard {
 }
 
 impl AttributeWildcard {
-    /// Check if an attribute with the given namespace is allowed by this wildcard.
-    pub(super) fn allows_namespace(&self, attr_ns: Option<&str>) -> bool {
-        match &self.namespace_constraint {
-            NamespaceConstraint::Any => true,
-            NamespaceConstraint::Other(target_ns) => {
-                // ##other: allow any namespace except the target namespace AND except no-namespace
-                match attr_ns {
-                    None => false, // unqualified attributes not allowed by ##other
-                    Some(ns) => {
-                        match target_ns {
-                            Some(tns) => ns != tns,
-                            None => true, // no target namespace, so all namespaced attrs OK
-                        }
-                    }
-                }
-            }
-            NamespaceConstraint::Local => {
-                // ##local: only no-namespace (unqualified) attributes
-                attr_ns.is_none()
-            }
-            NamespaceConstraint::TargetNamespace(target_ns) => {
-                // ##targetNamespace: only attributes in the target namespace
-                attr_ns == target_ns.as_deref()
-            }
-            NamespaceConstraint::List(uris) => match attr_ns {
-                None => uris.iter().any(|u| u == "##local"),
-                Some(ns) => uris.iter().any(|u| u == ns),
-            },
-            NamespaceConstraint::NotLocal => attr_ns.is_some(),
-            NamespaceConstraint::Not(excluded) => {
-                matches!(attr_ns, Some(ns) if !excluded.iter().any(|u| u == ns))
-            }
-            NamespaceConstraint::AnyExcept(excluded) => match attr_ns {
-                None => true,
-                Some(ns) => !excluded.iter().any(|u| u == ns),
-            },
-        }
-    }
-
     /// Compute the intersection of two wildcards (used when merging attribute groups).
     ///
     /// Returns `None` if the intersection is empty (no namespace allowed by both).
@@ -271,19 +232,6 @@ impl AttributeWildcard {
             namespace_constraint: ns,
             process_contents: pc,
         })
-    }
-
-    /// Compute the union of two wildcards (used for extension).
-    ///
-    /// The `processContents` of the result uses the derived type's value.
-    pub(super) fn union(&self, other: &AttributeWildcard) -> AttributeWildcard {
-        let ns =
-            union_namespace_constraints(&self.namespace_constraint, &other.namespace_constraint);
-        // processContents: use the derived type's processContents
-        AttributeWildcard {
-            namespace_constraint: ns,
-            process_contents: other.process_contents.clone(),
-        }
     }
 }
 
@@ -357,14 +305,10 @@ impl<T> SegList<T> {
         })
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn len(&self) -> usize {
         self.len
-    }
-
-    #[inline]
-    pub(super) fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     /// Whether this list's inherited prefix is `other` itself (shared, not
@@ -378,6 +322,12 @@ impl<T> SegList<T> {
     #[cfg(test)]
     pub(super) fn own_len(&self) -> usize {
         self.own.len()
+    }
+
+    /// Items stored directly on this segment, inherited ones excluded.
+    #[cfg(test)]
+    pub(super) fn own_slice(&self) -> &[T] {
+        &self.own
     }
 
     /// The whole list as one slice when nothing is inherited (the common
@@ -403,19 +353,6 @@ impl<T> SegList<T> {
                 return Some((offset + i, &node.own[i]));
             }
             node = node.base.as_deref()?;
-        }
-    }
-
-    /// Call `f` with every item and its index, in list order.
-    #[inline]
-    pub(super) fn for_each_indexed<'s>(&'s self, mut f: impl FnMut(usize, &'s T)) {
-        match self.as_slice() {
-            Some(items) => items.iter().enumerate().for_each(|(i, item)| f(i, item)),
-            None => self
-                .segments()
-                .iter()
-                .enumerate()
-                .for_each(|(i, item)| f(i, item)),
         }
     }
 
@@ -487,23 +424,362 @@ impl<'s, T> Segs<'s, T> {
     }
 }
 
+/// Persistent effective attribute wildcard for a complex type.
+///
+/// Extensions share their base type's constraint list via [`SegList`] rather
+/// than copying inherited namespace lists into every derived type. An attribute
+/// namespace is allowed iff any constraint in `constraints` allows it, while
+/// `process_contents` comes from the most-derived wildcard.
+#[derive(Debug, Clone)]
+pub(crate) struct EffectiveWildcard {
+    pub(super) constraints: Arc<SegList<NamespaceConstraint>>,
+    pub(super) process_contents: ProcessContents,
+}
+
+impl EffectiveWildcard {
+    #[inline]
+    pub(super) fn from_wildcard(wc: &AttributeWildcard) -> Arc<Self> {
+        Arc::new(EffectiveWildcard {
+            constraints: SegList::root(vec![wc.namespace_constraint.clone()]),
+            process_contents: wc.process_contents.clone(),
+        })
+    }
+
+    #[inline]
+    pub(super) fn extend(base: &Arc<Self>, derived: &AttributeWildcard) -> Arc<Self> {
+        let constraints = if derived.namespace_constraint == NamespaceConstraint::Any {
+            SegList::root(vec![NamespaceConstraint::Any])
+        } else if matches!(
+            base.constraints.as_slice(),
+            Some([NamespaceConstraint::Any])
+        ) {
+            Arc::clone(&base.constraints)
+        } else {
+            SegList::extend(
+                &base.constraints,
+                vec![derived.namespace_constraint.clone()],
+            )
+        };
+        Arc::new(EffectiveWildcard {
+            constraints,
+            process_contents: derived.process_contents.clone(),
+        })
+    }
+
+    #[inline]
+    pub(super) fn allows_namespace(&self, attr_ns: Option<&str>) -> bool {
+        self.constraints
+            .find_indexed(|c| wildcard_allows_namespace(c, attr_ns))
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_base(&self, other: &Arc<Self>) -> bool {
+        self.constraints.shares_base(&other.constraints)
+    }
+
+    #[cfg(test)]
+    pub(super) fn own_uri_count(&self) -> usize {
+        self.constraints
+            .own_slice()
+            .iter()
+            .map(|c| match c {
+                NamespaceConstraint::List(v)
+                | NamespaceConstraint::Not(v)
+                | NamespaceConstraint::AnyExcept(v) => v.len(),
+                _ => 1,
+            })
+            .sum()
+    }
+}
+
+/// Persistent effective attribute set for a complex type.
+///
+/// Both extensions and restrictions share their base type's attribute list
+/// instead of flattening a copy into every derived type:
+/// - When `has_restriction` is `false`, every layer's `own` holds only active
+///   (`!prohibited`) attributes strictly disjoint from its base, enabling the
+///   zero-allocation indexed fast path.
+/// - When a restriction layer is present (`has_restriction == true`), each
+///   restriction stores only its own overrides (`!prohibited`) and prohibition
+///   tombstones (`prohibited`), and lookup walks derived-to-base stopping at
+///   the first matching expanded name.
+///
+/// Dropping a long chain unlinks `base` iteratively to avoid stack overflow.
+#[derive(Debug)]
+pub(crate) struct EffectiveAttrs {
+    base: Option<Arc<EffectiveAttrs>>,
+    own: Vec<AttributeDecl>,
+    has_restriction: bool,
+    active_len: usize,
+    required_count: usize,
+    depth: usize,
+}
+
+impl EffectiveAttrs {
+    pub(super) fn empty() -> Arc<Self> {
+        Arc::new(EffectiveAttrs {
+            base: None,
+            own: Vec::new(),
+            has_restriction: false,
+            active_len: 0,
+            required_count: 0,
+            depth: 0,
+        })
+    }
+
+    /// Root layer holding only active (`!prohibited`), deduplicated attributes.
+    pub(super) fn root(own: Vec<AttributeDecl>) -> Arc<Self> {
+        let active_len = own.len();
+        let required_count = own.iter().filter(|a| a.required).count();
+        Arc::new(EffectiveAttrs {
+            base: None,
+            own,
+            has_restriction: false,
+            active_len,
+            required_count,
+            depth: usize::from(active_len != 0),
+        })
+    }
+
+    /// Extension layer adding `own` (active, disjoint from `base`) on top of `base`.
+    pub(super) fn extend(base: &Arc<Self>, own: Vec<AttributeDecl>) -> Arc<Self> {
+        if own.is_empty() {
+            return Arc::clone(base);
+        }
+        if base.active_len == 0 && !base.has_restriction {
+            return Self::root(own);
+        }
+        let added_req = own.iter().filter(|a| a.required).count();
+        Arc::new(EffectiveAttrs {
+            active_len: base.active_len + own.len(),
+            required_count: base.required_count + added_req,
+            has_restriction: base.has_restriction,
+            depth: base.depth + 1,
+            base: Some(Arc::clone(base)),
+            own,
+        })
+    }
+
+    /// Restriction layer applying `delta` (overrides and prohibition tombstones)
+    /// on top of `base`, sharing `base` without copying inherited attributes.
+    pub(super) fn restrict(
+        base: &Arc<Self>,
+        delta: Vec<AttributeDecl>,
+        active_len: usize,
+        required_count: usize,
+    ) -> Arc<Self> {
+        if delta.is_empty() {
+            return Arc::clone(base);
+        }
+        if base.active_len == 0 && !base.has_restriction {
+            return Self::root(delta);
+        }
+        Arc::new(EffectiveAttrs {
+            base: Some(Arc::clone(base)),
+            own: delta,
+            has_restriction: true,
+            active_len,
+            required_count,
+            depth: base.depth + 1,
+        })
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.active_len
+    }
+
+    #[inline]
+    pub(super) fn has_required_attr(&self) -> bool {
+        self.required_count > 0
+    }
+
+    #[inline]
+    pub(super) fn required_count(&self) -> usize {
+        self.required_count
+    }
+
+    #[inline]
+    pub(super) fn has_restriction(&self) -> bool {
+        self.has_restriction
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_base(&self, other: &Arc<Self>) -> bool {
+        self.base.as_ref().is_some_and(|b| Arc::ptr_eq(b, other))
+    }
+
+    #[cfg(test)]
+    pub(super) fn own_len(&self) -> usize {
+        self.own.len()
+    }
+
+    /// Look up `(ns, local)` on a pure root/extension chain (no restrictions),
+    /// returning its stable `0..active_len` index and declaration.
+    #[inline]
+    pub(super) fn find_disjoint_indexed(
+        &self,
+        ns: Option<&str>,
+        local: &str,
+    ) -> Option<(usize, &AttributeDecl)> {
+        debug_assert!(!self.has_restriction);
+        let mut node = self;
+        loop {
+            let offset = node.active_len - node.own.len();
+            if let Some(i) = node
+                .own
+                .iter()
+                .position(|a| a.name == local && a.namespace.as_deref() == ns)
+            {
+                return Some((offset + i, &node.own[i]));
+            }
+            node = node.base.as_deref()?;
+        }
+    }
+
+    /// Look up `(ns, local)` on any chain (including restrictions), returning
+    /// `None` if undeclared or prohibited by the most-derived matching layer.
+    #[inline]
+    pub(super) fn find_attr(&self, ns: Option<&str>, local: &str) -> Option<&AttributeDecl> {
+        let mut node = self;
+        loop {
+            if let Some(a) = node
+                .own
+                .iter()
+                .find(|a| a.name == local && a.namespace.as_deref() == ns)
+            {
+                return (!a.prohibited).then_some(a);
+            }
+            node = node.base.as_deref()?;
+        }
+    }
+
+    /// Iterate every attribute with its `0..active_len` index in base-first order
+    /// on a pure root/extension chain (zero allocation when depth <= SEG_INLINE).
+    #[inline]
+    pub(super) fn for_each_disjoint_indexed<'s>(
+        &'s self,
+        mut f: impl FnMut(usize, &'s AttributeDecl),
+    ) {
+        debug_assert!(!self.has_restriction);
+        if self.base.is_none() {
+            for (i, a) in self.own.iter().enumerate() {
+                f(i, a);
+            }
+            return;
+        }
+        let mut inline: [&'s [AttributeDecl]; SEG_INLINE] = [&[]; SEG_INLINE];
+        let mut heap: Vec<&'s [AttributeDecl]>;
+        let slots: &mut [&'s [AttributeDecl]] = if self.depth > SEG_INLINE {
+            heap = vec![&[][..]; self.depth];
+            &mut heap
+        } else {
+            &mut inline[..self.depth]
+        };
+        let mut node = self;
+        for slot in slots.iter_mut().rev() {
+            *slot = &node.own;
+            match node.base.as_deref() {
+                Some(base) => node = base,
+                None => break,
+            }
+        }
+        let mut idx = 0;
+        for slice in slots.iter() {
+            for a in *slice {
+                f(idx, a);
+                idx += 1;
+            }
+        }
+    }
+
+    /// Iterate every active (non-prohibited) effective attribute in base-first
+    /// order, respecting restriction overrides and prohibitions.
+    pub(super) fn for_each_active<'s>(&'s self, mut f: impl FnMut(&'s AttributeDecl)) {
+        if !self.has_restriction {
+            self.for_each_disjoint_indexed(|_, a| f(a));
+            return;
+        }
+        let mut layers: Vec<&'s [AttributeDecl]> = Vec::with_capacity(self.depth);
+        let mut node = Some(self);
+        while let Some(cur) = node {
+            if !cur.own.is_empty() {
+                layers.push(&cur.own);
+            }
+            node = cur.base.as_deref();
+        }
+        // Most-derived layer wins for each expanded name.
+        let mut winner: crate::fasthash::FastHashMap<
+            (Option<&'s str>, &'s str),
+            &'s AttributeDecl,
+        > = crate::fasthash::FastHashMap::default();
+        for layer in &layers {
+            for a in *layer {
+                winner
+                    .entry((a.namespace.as_deref(), a.name.as_str()))
+                    .or_insert(a);
+            }
+        }
+        let mut emitted: HashSet<(Option<&'s str>, &'s str)> = HashSet::with_capacity(winner.len());
+        for layer in layers.iter().rev() {
+            for a in *layer {
+                let key = (a.namespace.as_deref(), a.name.as_str());
+                if emitted.insert(key) {
+                    if let Some(&w) = winner.get(&key) {
+                        if !w.prohibited {
+                            f(w);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for EffectiveAttrs {
+    fn drop(&mut self) {
+        let mut next = self.base.take();
+        while let Some(node) = next {
+            next = match Arc::into_inner(node) {
+                Some(mut sole) => sole.base.take(),
+                None => None,
+            };
+        }
+    }
+}
+
 /// Precomputed per-`ComplexTypeDef` validation metadata built once at schema
 /// finalization time so validation never re-walks inheritance chains or clones
 /// attribute/particle vectors per element instance.
 ///
-/// Inherited attributes and particles are shared with the base type's cache
-/// (see [`SegList`]) rather than flattened into every derived type.
+/// Inherited attributes, wildcards, and particles are shared with the base
+/// type's cache ([`EffectiveAttrs`], [`EffectiveWildcard`], [`SegList`]) rather
+/// than flattened into every derived type.
 #[derive(Debug, Clone)]
 pub(crate) struct ComplexTypeCache {
     pub(super) has_cycle: bool,
-    pub(super) effective_attributes: Arc<SegList<AttributeDecl>>,
+    pub(super) effective_attributes: Arc<EffectiveAttrs>,
     pub(super) has_required_attr: bool,
-    pub(super) effective_wildcard: Option<Arc<AttributeWildcard>>,
+    pub(super) effective_wildcard: Option<Arc<EffectiveWildcard>>,
     pub(super) effective_particles: Option<Arc<SegList<Particle>>>,
     /// This type's own sequence particles as a shareable list (`None` inside
     /// when its content is not a sequence or empty), built the first time a
     /// type extending it needs them so every such extension shares one copy.
     pub(super) own_sequence: OnceLock<Option<Arc<SegList<Particle>>>>,
+}
+
+impl ComplexTypeCache {
+    pub(super) fn cycle() -> Self {
+        ComplexTypeCache {
+            has_cycle: true,
+            effective_attributes: EffectiveAttrs::empty(),
+            has_required_attr: false,
+            effective_wildcard: None,
+            effective_particles: None,
+            own_sequence: OnceLock::new(),
+        }
+    }
 }
 
 /// A complex type definition.

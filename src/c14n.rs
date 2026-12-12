@@ -2365,14 +2365,14 @@ where
             } else {
                 t.namespaces[ns_id as usize].as_ref()
             };
-            let a_raw = a.raw_name_in(input, owned);
+            let a_raw = a.raw_name_in(input, owned, t.edit_str());
             let a_colon = a.colon_off();
             let a_local = if a_colon == ATTR_COLON_NONE {
                 a_raw
             } else {
                 &a_raw[a_colon as usize + 1..]
             };
-            let a_val = a.value_str(input, owned);
+            let a_val = a.value_str(input, owned, t.edit_str());
             let a_pfx = if ns_id != NS_NONE {
                 if ns_uri == XML_NS {
                     if is_root {
@@ -2429,14 +2429,14 @@ where
                 } else {
                     t.namespaces[ns_id as usize].as_ref()
                 };
-                let a_raw = a.raw_name_in(input, owned);
+                let a_raw = a.raw_name_in(input, owned, t.edit_str());
                 let a_colon = a.colon_off();
                 let a_local = if a_colon == ATTR_COLON_NONE {
                     a_raw
                 } else {
                     &a_raw[a_colon as usize + 1..]
                 };
-                let a_val = a.value_str(input, owned);
+                let a_val = a.value_str(input, owned, t.edit_str());
                 let a_pfx = if ns_id != NS_NONE {
                     if ns_uri == XML_NS {
                         if is_root {

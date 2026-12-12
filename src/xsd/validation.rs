@@ -26,11 +26,6 @@ use super::types::*;
 use super::wildcard::wildcard_allows_namespace;
 use super::{XSI_NAMESPACE, XS_NAMESPACE};
 
-#[inline]
-fn attr_parts_match_decl(ns: Option<&str>, local: &str, decl: &AttributeDecl) -> bool {
-    local == decl.name && ns == decl.namespace.as_deref()
-}
-
 /// Zero-allocation fast path for reading an element's deep text content.
 /// Avoids allocating a `String` for the common empty or single-text-child case.
 #[inline]
@@ -72,10 +67,50 @@ fn validation_worker_threads() -> usize {
     })
 }
 
-/// Number of sibling batches validated on worker threads (test observability).
 #[cfg(test)]
-pub(super) static PARALLEL_BATCHES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// Number of sibling batches validated on worker threads on this thread (test observability).
+    pub(super) static PARALLEL_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Number of times sequence/choice matchers collected a child batch for
+    /// parallel validation on this thread (test observability).
+    pub(super) static BATCH_COLLECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// When `Some(n)`, the next `n` XSD validation worker spawns succeed and
+    /// subsequent ones fail with an `io::Error` (for deterministic testing of
+    /// `Builder::spawn_scoped` caller-thread fallback).
+    pub(super) static TEST_XSD_SPAWN_BUDGET: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn spawn_validation_worker<'scope, 'env, F, T>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    f: F,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    #[cfg(test)]
+    {
+        let blocked = TEST_XSD_SPAWN_BUDGET.with(|cell| match cell.get() {
+            Some(0) => true,
+            Some(n) => {
+                cell.set(Some(n - 1));
+                false
+            }
+            None => false,
+        });
+        if blocked {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "simulated XSD validation worker spawn failure",
+            ));
+        }
+    }
+    std::thread::Builder::new().spawn_scoped(scope, f)
+}
+
+type ExpandedNameKey<'t> = (Option<&'t str>, &'t str);
+type AttrUndoEntry<'t> = (ExpandedNameKey<'t>, Option<bool>);
 
 /// Result of resolving an `xsi:type` attribute on an element.
 ///
@@ -97,39 +132,309 @@ impl XsdValidator {
     /// local-name lookup indices once at the end of schema construction.
     pub(super) fn finalize_validation_caches(&mut self) {
         // Phase 1: (re)build the cache of every named complex type, base types
-        // first. Resolution is iterative and each cache shares its inherited
-        // attributes and particles with its base type's cache.
+        // first. Each complex type has at most one complex base type, so the
+        // inheritance graph is a forest of rooted trees plus (in invalid
+        // schemas) components containing a derivation cycle.
+        //
+        // Walking each tree with an iterative DFS and an undo-logged
+        // expanded-name index keeps finalization linear in the total number of
+        // declared attributes across arbitrary extension and restriction chains.
         for td in self.types.values_mut() {
             if let TypeDef::Complex(ct) = td {
                 ct.cache = OnceLock::new();
             }
         }
-        for td in self.types.values() {
-            if let TypeDef::Complex(ct) = td {
-                Self::complex_type_cache(ct, &self.types, true);
+        // Collect every inline complex type reachable from named types and
+        // global elements iteratively (no call-stack recursion) so they can be
+        // resolved inside Phase 1's DFS while their base type's expanded-name
+        // index is active.
+        let mut inline_caches = std::mem::take(&mut self.inline_caches);
+        inline_caches.clear();
+        let mut discovered_inlines: Vec<Arc<TypeDef>> = Vec::new();
+        {
+            let mut seen_inline: HashSet<usize> = HashSet::new();
+            let mut cm_worklist: Vec<&ContentModel> = Vec::new();
+            let mut tr_worklist: Vec<&TypeRef> = Vec::new();
+            for td in self.types.values() {
+                if let TypeDef::Complex(ct) = td {
+                    cm_worklist.push(&ct.content);
+                }
+            }
+            for decl in self.elements.values() {
+                tr_worklist.push(&decl.type_ref);
+            }
+            // Also explore nested inline types inside newly discovered inline
+            // types iteratively using an index cursor into `discovered_inlines`.
+            let mut inline_cursor = 0usize;
+            loop {
+                while let Some(cm) = cm_worklist.pop() {
+                    match cm {
+                        ContentModel::Sequence(particles, _, _)
+                        | ContentModel::Choice(particles, _, _)
+                        | ContentModel::All(particles) => {
+                            let mut pstack: Vec<&[Particle]> = vec![particles];
+                            while let Some(slice) = pstack.pop() {
+                                for p in slice {
+                                    match &p.kind {
+                                        ParticleKind::Element(decl) => {
+                                            tr_worklist.push(&decl.type_ref);
+                                        }
+                                        ParticleKind::Sequence(subs)
+                                        | ParticleKind::Choice(subs) => {
+                                            pstack.push(subs);
+                                        }
+                                        ParticleKind::Any { .. } => {}
+                                    }
+                                }
+                            }
+                        }
+                        ContentModel::SimpleContent(tr) => tr_worklist.push(tr),
+                        ContentModel::Empty | ContentModel::Any => {}
+                    }
+                }
+                while let Some(tr) = tr_worklist.pop() {
+                    if let TypeRef::Inline(td) = tr {
+                        if let TypeDef::Complex(ct) = &**td {
+                            let key = Self::inline_cache_key(ct);
+                            if seen_inline.insert(key) {
+                                discovered_inlines.push(Arc::clone(td));
+                            }
+                        }
+                    }
+                }
+                if inline_cursor >= discovered_inlines.len() {
+                    break;
+                }
+                // Walk the content model of the next discovered inline type.
+                let td = Arc::clone(&discovered_inlines[inline_cursor]);
+                inline_cursor += 1;
+                if let TypeDef::Complex(ct) = &*td {
+                    let mut local_pstack: Vec<&[Particle]> = Vec::new();
+                    match &ct.content {
+                        ContentModel::Sequence(particles, _, _)
+                        | ContentModel::Choice(particles, _, _)
+                        | ContentModel::All(particles) => local_pstack.push(particles),
+                        ContentModel::SimpleContent(tr) => {
+                            if let TypeRef::Inline(inner) = tr.as_ref() {
+                                if let TypeDef::Complex(ict) = &**inner {
+                                    if seen_inline.insert(Self::inline_cache_key(ict)) {
+                                        discovered_inlines.push(Arc::clone(inner));
+                                    }
+                                }
+                            }
+                        }
+                        ContentModel::Empty | ContentModel::Any => {}
+                    }
+                    while let Some(slice) = local_pstack.pop() {
+                        for p in slice {
+                            match &p.kind {
+                                ParticleKind::Element(decl) => {
+                                    if let TypeRef::Inline(inner) = &decl.type_ref {
+                                        if let TypeDef::Complex(ict) = &**inner {
+                                            if seen_inline.insert(Self::inline_cache_key(ict)) {
+                                                discovered_inlines.push(Arc::clone(inner));
+                                            }
+                                        }
+                                    }
+                                }
+                                ParticleKind::Sequence(subs) | ParticleKind::Choice(subs) => {
+                                    local_pstack.push(subs);
+                                }
+                                ParticleKind::Any { .. } => {}
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // Phase 2: build caches for the inline complex types nested in named
-        // types and in global elements. Inline types are `Arc`-shared with the
-        // particle lists built in phase 1, so those see the caches too.
-        let mut inline_caches = std::mem::take(&mut self.inline_caches);
-        inline_caches.clear();
-        for td in self.types.values() {
-            if let TypeDef::Complex(ct) = td {
-                Self::populate_inline_caches_in_content_model(
-                    &ct.content,
-                    &self.types,
-                    &mut inline_caches,
-                );
+        // Partition discovered inline complex types into roots vs. leaves
+        // derived from a named complex type in `self.types`.
+        let mut inline_roots: Vec<&Arc<TypeDef>> = Vec::new();
+        let mut inline_by_base: crate::fasthash::FastHashMap<
+            *const ComplexTypeDef,
+            Vec<&Arc<TypeDef>>,
+        > = crate::fasthash::FastHashMap::default();
+        for td in &discovered_inlines {
+            let TypeDef::Complex(ct) = &**td else {
+                continue;
+            };
+            if ct.cache.get().is_some() {
+                continue;
+            }
+            match ct.base_type.as_ref().and_then(|bk| self.types.get(bk)) {
+                Some(TypeDef::Complex(base_ct)) => {
+                    inline_by_base
+                        .entry(base_ct as *const ComplexTypeDef)
+                        .or_default()
+                        .push(td);
+                }
+                _ => inline_roots.push(td),
             }
         }
-        for decl in self.elements.values() {
-            Self::populate_inline_caches_in_type_ref(
-                &decl.type_ref,
-                &self.types,
-                &mut inline_caches,
-            );
+
+        let mut roots: Vec<&ComplexTypeDef> = Vec::new();
+        let mut children_by_base: crate::fasthash::FastHashMap<
+            *const ComplexTypeDef,
+            Vec<&ComplexTypeDef>,
+        > = crate::fasthash::FastHashMap::default();
+        for td in self.types.values() {
+            let TypeDef::Complex(ct) = td else {
+                continue;
+            };
+            match ct.base_type.as_ref().and_then(|bk| self.types.get(bk)) {
+                Some(TypeDef::Complex(base_ct)) => {
+                    children_by_base
+                        .entry(base_ct as *const ComplexTypeDef)
+                        .or_default()
+                        .push(ct);
+                }
+                _ => roots.push(ct),
+            }
+        }
+
+        // Undo-logged expanded-name membership index for the current ancestor
+        // chain: `(namespace, local_name) -> required`.
+        let mut active_attrs: crate::fasthash::FastHashMap<ExpandedNameKey<'_>, bool> =
+            crate::fasthash::FastHashMap::default();
+        let mut attr_undo: Vec<AttrUndoEntry<'_>> = Vec::new();
+
+        enum DfsStep<'t> {
+            Enter {
+                ct: &'t ComplexTypeDef,
+                base: Option<(&'t ComplexTypeDef, Arc<ComplexTypeCache>)>,
+            },
+            Exit(usize),
+        }
+
+        let mut stack: Vec<DfsStep<'_>> = Vec::with_capacity(roots.len());
+        for root in roots {
+            stack.push(DfsStep::Enter {
+                ct: root,
+                base: None,
+            });
+        }
+
+        let attach_inline_cache =
+            |td: &Arc<TypeDef>,
+             ict: &ComplexTypeDef,
+             cache: Arc<ComplexTypeCache>,
+             inline_caches: &mut InlineCacheTable| {
+                if cache.effective_particles.is_some() {
+                    inline_caches.insert(Self::inline_cache_key(ict), (Arc::clone(td), cache));
+                } else {
+                    let _ = ict.cache.set(cache);
+                }
+            };
+
+        while let Some(step) = stack.pop() {
+            match step {
+                DfsStep::Exit(mark) => {
+                    while attr_undo.len() > mark {
+                        let (key, prev) = attr_undo.pop().unwrap();
+                        match prev {
+                            Some(req) => {
+                                active_attrs.insert(key, req);
+                            }
+                            None => {
+                                active_attrs.remove(&key);
+                            }
+                        }
+                    }
+                }
+                DfsStep::Enter { ct, base } => {
+                    let mark = attr_undo.len();
+                    let cache = Arc::new(Self::derive_complex_type_cache_indexed(
+                        ct,
+                        base.as_ref().map(|(c, k)| (*c, &**k)),
+                        &mut active_attrs,
+                        &mut attr_undo,
+                    ));
+                    let _ = ct.cache.set(Arc::clone(&cache));
+                    // Resolve any inline complex types that directly derive
+                    // from `ct` while `active_attrs` holds `ct`'s attributes.
+                    if let Some(inlines) = inline_by_base.get(&(ct as *const ComplexTypeDef)) {
+                        for &td in inlines {
+                            if let TypeDef::Complex(ict) = &**td {
+                                let imark = attr_undo.len();
+                                let icache = Arc::new(Self::derive_complex_type_cache_indexed(
+                                    ict,
+                                    Some((ct, &*cache)),
+                                    &mut active_attrs,
+                                    &mut attr_undo,
+                                ));
+                                while attr_undo.len() > imark {
+                                    let (key, prev) = attr_undo.pop().unwrap();
+                                    match prev {
+                                        Some(req) => {
+                                            active_attrs.insert(key, req);
+                                        }
+                                        None => {
+                                            active_attrs.remove(&key);
+                                        }
+                                    }
+                                }
+                                attach_inline_cache(td, ict, icache, &mut inline_caches);
+                            }
+                        }
+                    }
+                    stack.push(DfsStep::Exit(mark));
+                    if let Some(derived_list) = children_by_base.get(&(ct as *const ComplexTypeDef))
+                    {
+                        for &derived in derived_list {
+                            stack.push(DfsStep::Enter {
+                                ct: derived,
+                                base: Some((ct, Arc::clone(&cache))),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resolve inline complex types with no complex base in `self.types`.
+        debug_assert!(active_attrs.is_empty());
+        for td in inline_roots {
+            if let TypeDef::Complex(ict) = &**td {
+                let imark = attr_undo.len();
+                let icache = Arc::new(Self::derive_complex_type_cache_indexed(
+                    ict,
+                    None,
+                    &mut active_attrs,
+                    &mut attr_undo,
+                ));
+                while attr_undo.len() > imark {
+                    let (key, prev) = attr_undo.pop().unwrap();
+                    match prev {
+                        Some(req) => {
+                            active_attrs.insert(key, req);
+                        }
+                        None => {
+                            active_attrs.remove(&key);
+                        }
+                    }
+                }
+                attach_inline_cache(td, ict, icache, &mut inline_caches);
+            }
+        }
+
+        // Any named or inline complex type not reachable from an acyclic root
+        // has a derivation cycle in its ancestor chain.
+        let cycle_cache = Arc::new(ComplexTypeCache::cycle());
+        for td in self.types.values() {
+            if let TypeDef::Complex(ct) = td {
+                if ct.cache.get().is_none() {
+                    let _ = ct.cache.set(Arc::clone(&cycle_cache));
+                }
+            }
+        }
+        for td in &discovered_inlines {
+            if let TypeDef::Complex(ict) = &**td {
+                let key = Self::inline_cache_key(ict);
+                if ict.cache.get().is_none() && !inline_caches.contains_key(&key) {
+                    let _ = ict.cache.set(Arc::clone(&cycle_cache));
+                }
+            }
         }
         self.inline_caches = inline_caches;
 
@@ -218,14 +523,7 @@ impl XsdValidator {
         for &cur in path.iter().rev() {
             let cache = Arc::new(if has_cycle {
                 // Validation stops at the cycle error and reads nothing else.
-                ComplexTypeCache {
-                    has_cycle: true,
-                    effective_attributes: SegList::root(Vec::new()),
-                    has_required_attr: false,
-                    effective_wildcard: None,
-                    effective_particles: None,
-                    own_sequence: OnceLock::new(),
-                }
+                ComplexTypeCache::cycle()
             } else {
                 Self::derive_complex_type_cache(cur, base.as_ref().map(|(c, k)| (*c, &**k)))
             });
@@ -240,120 +538,100 @@ impl XsdValidator {
         }
     }
 
-    /// Build the cache of a complex type from the finished cache of its
-    /// complex base type (`None` when it has no complex base type).
-    fn derive_complex_type_cache(
-        ct: &ComplexTypeDef,
-        base: Option<(&ComplexTypeDef, &ComplexTypeCache)>,
+    /// Build the cache of a complex type using the DFS expanded-name
+    /// membership index `active_attrs` (O(ct.attributes.len()) time and space
+    /// for both extensions and restrictions).
+    fn derive_complex_type_cache_indexed<'t>(
+        ct: &'t ComplexTypeDef,
+        base: Option<(&'t ComplexTypeDef, &ComplexTypeCache)>,
+        active_attrs: &mut crate::fasthash::FastHashMap<ExpandedNameKey<'t>, bool>,
+        attr_undo: &mut Vec<AttrUndoEntry<'t>>,
     ) -> ComplexTypeCache {
-        // Attribute wildcard: for extension, the union of the base type's
-        // effective wildcard and this type's own; otherwise just its own.
-        let effective_wildcard = if ct.derived_by_extension == Some(true) {
-            let base_wildcard = base.and_then(|(_, c)| c.effective_wildcard.clone());
-            match (base_wildcard, &ct.attribute_wildcard) {
-                (Some(base_wc), Some(derived_wc)) => Some(Arc::new(base_wc.union(derived_wc))),
-                (Some(base_wc), None) => Some(base_wc),
-                (None, Some(derived_wc)) => Some(Arc::new(derived_wc.clone())),
-                (None, None) => None,
-            }
-        } else {
-            ct.attribute_wildcard.clone().map(Arc::new)
-        };
+        let effective_wildcard = Self::derive_effective_wildcard(ct, base);
+        let effective_particles = Self::derive_effective_particles(ct, base);
 
-        // Attribute declarations are namespace-aware: merge and override by
-        // expanded name, not local name, so declarations that share a local
-        // name across namespaces are kept distinct.
-        let same_expanded_name =
-            |a: &AttributeDecl, b: &AttributeDecl| a.name == b.name && a.namespace == b.namespace;
-        let base_attrs = base
-            .map(|(_, c)| (&c.effective_attributes, c.has_required_attr))
-            .filter(|(attrs, _)| !attrs.is_empty());
-        let (effective_attributes, has_required_attr) = match (base_attrs, ct.derived_by_extension)
-        {
-            // Not derived, or nothing inherited: just the type's own
-            // attributes, one use per expanded name (two attribute groups may
-            // both contribute the same attribute; validation marks a single
-            // use as present, so a second copy would be reported missing).
+        let effective_attributes = match (base, ct.derived_by_extension) {
             (None, _) | (_, None) => {
-                let own = Self::dedup_attribute_uses(&ct.attributes);
-                let required = own.iter().any(|a| a.required);
-                (SegList::root(own), required)
+                // Clear any inherited map entries if a synthetic type sets
+                // `base_type` without `derived_by_extension`.
+                if !active_attrs.is_empty() {
+                    for (k, v) in active_attrs.drain() {
+                        attr_undo.push((k, Some(v)));
+                    }
+                }
+                let mut seen: HashSet<(Option<&'t str>, &'t str)> =
+                    HashSet::with_capacity(ct.attributes.len());
+                let mut own: Vec<AttributeDecl> = Vec::new();
+                for attr in &ct.attributes {
+                    let key = (attr.namespace.as_deref(), attr.name.as_str());
+                    if seen.insert(key) && !attr.prohibited {
+                        let prev = active_attrs.insert(key, attr.required);
+                        attr_undo.push((key, prev));
+                        own.push(attr.clone());
+                    }
+                }
+                EffectiveAttrs::root(own)
             }
-            // Extension: the base attributes (shared) + new derived attributes.
-            (Some((base_list, base_required)), Some(true)) => {
-                let inherited = base_list.segments();
+            // Extension: share base attributes and append only newly declared
+            // names, checked in O(1) against `active_attrs`.
+            (Some((_, base_cache)), Some(true)) => {
+                let base_list = &base_cache.effective_attributes;
                 let mut added: Vec<AttributeDecl> = Vec::new();
                 for attr in &ct.attributes {
-                    if !inherited.iter().any(|a| same_expanded_name(a, attr))
-                        && !added.iter().any(|a| same_expanded_name(a, attr))
-                    {
+                    if attr.prohibited {
+                        continue;
+                    }
+                    let key = (attr.namespace.as_deref(), attr.name.as_str());
+                    if let std::collections::hash_map::Entry::Vacant(e) = active_attrs.entry(key) {
+                        e.insert(attr.required);
+                        attr_undo.push((key, None));
                         added.push(attr.clone());
                     }
                 }
-                let required = base_required || added.iter().any(|a| a.required);
-                (SegList::extend(base_list, added), required)
+                EffectiveAttrs::extend(base_list, added)
             }
-            // Restriction: start with base attributes, then apply overrides.
-            // Attributes explicitly declared in the restriction replace base
-            // attributes; `use="prohibited"` removes the attribute.
-            (Some((base_list, _)), Some(false)) => {
-                let mut result: Vec<AttributeDecl> = Vec::new();
-                for base_attr in base_list.segments().iter() {
-                    let override_attr = ct
-                        .attributes
-                        .iter()
-                        .find(|a| same_expanded_name(a, base_attr));
-                    if let Some(oa) = override_attr {
-                        if !oa.prohibited {
-                            result.push(oa.clone());
+            // Restriction: share base attributes and record only this
+            // restriction's overrides and prohibition tombstones.
+            (Some((_, base_cache)), Some(false)) => {
+                let base_list = &base_cache.effective_attributes;
+                let mut active_len = base_list.len();
+                let mut required_count = base_list.required_count();
+                let mut seen: HashSet<(Option<&'t str>, &'t str)> =
+                    HashSet::with_capacity(ct.attributes.len());
+                let mut delta: Vec<AttributeDecl> = Vec::new();
+                for attr in &ct.attributes {
+                    let key = (attr.namespace.as_deref(), attr.name.as_str());
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    if attr.prohibited {
+                        if let Some(was_req) = active_attrs.remove(&key) {
+                            attr_undo.push((key, Some(was_req)));
+                            active_len -= 1;
+                            required_count -= usize::from(was_req);
+                            delta.push(attr.clone());
                         }
                     } else {
-                        // Not mentioned in restriction: inherit from base
-                        result.push(base_attr.clone());
+                        let prev = active_attrs.insert(key, attr.required);
+                        attr_undo.push((key, prev));
+                        match prev {
+                            Some(was_req) => {
+                                required_count = required_count - usize::from(was_req)
+                                    + usize::from(attr.required);
+                            }
+                            None => {
+                                active_len += 1;
+                                required_count += usize::from(attr.required);
+                            }
+                        }
+                        delta.push(attr.clone());
                     }
                 }
-                // Also add any new attributes from the restriction that aren't
-                // in base (unusual but technically possible).
-                for attr in &ct.attributes {
-                    if !attr.prohibited && !result.iter().any(|a| same_expanded_name(a, attr)) {
-                        result.push(attr.clone());
-                    }
-                }
-                let required = result.iter().any(|a| a.required);
-                (SegList::root(result), required)
+                EffectiveAttrs::restrict(base_list, delta, active_len, required_count)
             }
         };
 
-        // Effective content model of an extension of a sequence (or empty)
-        // base: the base type's particles (shared) followed by this type's
-        // own. `None` if the type is not an extension or cannot be merged.
-        let effective_particles = (|| {
-            if ct.derived_by_extension != Some(true) {
-                return None;
-            }
-            let (base_ct, base_cache) = base?;
-            let base_particles = match &base_cache.effective_particles {
-                Some(merged) => Arc::clone(merged),
-                // No further merging needed: the base type's own particles.
-                None => base_cache
-                    .own_sequence
-                    .get_or_init(|| match &base_ct.content {
-                        ContentModel::Sequence(particles, _, _) => {
-                            Some(SegList::root(particles.clone()))
-                        }
-                        ContentModel::Empty => Some(SegList::root(Vec::new())),
-                        _ => None, // Can't merge non-sequence base content
-                    })
-                    .clone()?,
-            };
-            let own_particles = match &ct.content {
-                ContentModel::Sequence(particles, _, _) => particles.clone(),
-                ContentModel::Empty => Vec::new(),
-                _ => return None,
-            };
-            Some(SegList::extend(&base_particles, own_particles))
-        })();
-
+        let has_required_attr = effective_attributes.has_required_attr();
         ComplexTypeCache {
             has_cycle: false,
             effective_attributes,
@@ -364,13 +642,160 @@ impl XsdValidator {
         }
     }
 
-    /// `attrs` with only the first attribute use of each expanded name, in
-    /// order.
-    fn dedup_attribute_uses(attrs: &[AttributeDecl]) -> Vec<AttributeDecl> {
+    /// Build the cache of a complex type from the finished cache of its
+    /// complex base type (`None` when it has no complex base type), used for
+    /// inline complex types and uncached synthetic definitions.
+    fn derive_complex_type_cache(
+        ct: &ComplexTypeDef,
+        base: Option<(&ComplexTypeDef, &ComplexTypeCache)>,
+    ) -> ComplexTypeCache {
+        let effective_wildcard = Self::derive_effective_wildcard(ct, base);
+        let effective_particles = Self::derive_effective_particles(ct, base);
+
+        let effective_attributes = match (base, ct.derived_by_extension) {
+            (None, _) | (_, None) => {
+                let own = Self::dedup_active_attribute_uses(&ct.attributes);
+                EffectiveAttrs::root(own)
+            }
+            // Extension: share base attributes and append only newly declared names.
+            (Some((_, base_cache)), Some(true)) => {
+                let base_list = &base_cache.effective_attributes;
+                if ct.attributes.is_empty() {
+                    Arc::clone(base_list)
+                } else {
+                    let mut seen: HashSet<(Option<&str>, &str)> =
+                        HashSet::with_capacity(ct.attributes.len());
+                    let mut added: Vec<AttributeDecl> = Vec::new();
+                    for attr in &ct.attributes {
+                        if attr.prohibited {
+                            continue;
+                        }
+                        let key = (attr.namespace.as_deref(), attr.name.as_str());
+                        if seen.insert(key)
+                            && base_list
+                                .find_attr(attr.namespace.as_deref(), &attr.name)
+                                .is_none()
+                        {
+                            added.push(attr.clone());
+                        }
+                    }
+                    EffectiveAttrs::extend(base_list, added)
+                }
+            }
+            // Restriction: share base attributes and store only overrides/removals.
+            (Some((_, base_cache)), Some(false)) => {
+                let base_list = &base_cache.effective_attributes;
+                if ct.attributes.is_empty() {
+                    Arc::clone(base_list)
+                } else {
+                    let mut active_len = base_list.len();
+                    let mut required_count = base_list.required_count();
+                    let mut seen: HashSet<(Option<&str>, &str)> =
+                        HashSet::with_capacity(ct.attributes.len());
+                    let mut delta: Vec<AttributeDecl> = Vec::new();
+                    for attr in &ct.attributes {
+                        let key = (attr.namespace.as_deref(), attr.name.as_str());
+                        if !seen.insert(key) {
+                            continue;
+                        }
+                        let prev = base_list.find_attr(attr.namespace.as_deref(), &attr.name);
+                        if attr.prohibited {
+                            if let Some(prev_attr) = prev {
+                                active_len -= 1;
+                                required_count -= usize::from(prev_attr.required);
+                                delta.push(attr.clone());
+                            }
+                        } else {
+                            match prev {
+                                Some(prev_attr) => {
+                                    required_count = required_count
+                                        - usize::from(prev_attr.required)
+                                        + usize::from(attr.required);
+                                }
+                                None => {
+                                    active_len += 1;
+                                    required_count += usize::from(attr.required);
+                                }
+                            }
+                            delta.push(attr.clone());
+                        }
+                    }
+                    EffectiveAttrs::restrict(base_list, delta, active_len, required_count)
+                }
+            }
+        };
+
+        let has_required_attr = effective_attributes.has_required_attr();
+        ComplexTypeCache {
+            has_cycle: false,
+            effective_attributes,
+            has_required_attr,
+            effective_wildcard,
+            effective_particles,
+            own_sequence: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn derive_effective_wildcard(
+        ct: &ComplexTypeDef,
+        base: Option<(&ComplexTypeDef, &ComplexTypeCache)>,
+    ) -> Option<Arc<EffectiveWildcard>> {
+        if ct.derived_by_extension == Some(true) {
+            let base_wildcard = base.and_then(|(_, c)| c.effective_wildcard.as_ref());
+            match (base_wildcard, &ct.attribute_wildcard) {
+                (Some(base_wc), Some(derived_wc)) => {
+                    Some(EffectiveWildcard::extend(base_wc, derived_wc))
+                }
+                (Some(base_wc), None) => Some(Arc::clone(base_wc)),
+                (None, Some(derived_wc)) => Some(EffectiveWildcard::from_wildcard(derived_wc)),
+                (None, None) => None,
+            }
+        } else {
+            ct.attribute_wildcard
+                .as_ref()
+                .map(EffectiveWildcard::from_wildcard)
+        }
+    }
+
+    #[inline]
+    fn derive_effective_particles(
+        ct: &ComplexTypeDef,
+        base: Option<(&ComplexTypeDef, &ComplexTypeCache)>,
+    ) -> Option<Arc<SegList<Particle>>> {
+        if ct.derived_by_extension != Some(true) {
+            return None;
+        }
+        let (base_ct, base_cache) = base?;
+        let base_particles = match &base_cache.effective_particles {
+            Some(merged) => Arc::clone(merged),
+            // No further merging needed: the base type's own particles.
+            None => base_cache
+                .own_sequence
+                .get_or_init(|| match &base_ct.content {
+                    ContentModel::Sequence(particles, _, _) => {
+                        Some(SegList::root(particles.clone()))
+                    }
+                    ContentModel::Empty => Some(SegList::root(Vec::new())),
+                    _ => None, // Can't merge non-sequence base content
+                })
+                .clone()?,
+        };
+        let own_particles = match &ct.content {
+            ContentModel::Sequence(particles, _, _) => particles.clone(),
+            ContentModel::Empty => Vec::new(),
+            _ => return None,
+        };
+        Some(SegList::extend(&base_particles, own_particles))
+    }
+
+    /// Active (`!prohibited`) attribute uses, keeping only the first use of
+    /// each expanded name, in order.
+    fn dedup_active_attribute_uses(attrs: &[AttributeDecl]) -> Vec<AttributeDecl> {
         let mut seen: HashSet<(Option<&str>, &str)> = HashSet::with_capacity(attrs.len());
         attrs
             .iter()
-            .filter(|a| seen.insert((a.namespace.as_deref(), a.name.as_str())))
+            .filter(|a| seen.insert((a.namespace.as_deref(), a.name.as_str())) && !a.prohibited)
             .cloned()
             .collect()
     }
@@ -380,74 +805,6 @@ impl XsdValidator {
     #[inline]
     pub(super) fn inline_cache_key(ct: &ComplexTypeDef) -> usize {
         ct as *const ComplexTypeDef as usize
-    }
-
-    /// Build the cache of the inline complex type behind `type_ref` (and of
-    /// the inline types nested in it).
-    ///
-    /// A cache that holds content particles is kept in the validator-owned
-    /// `inline_caches` table rather than on the type: particles own the inline
-    /// types declared in them, so a cache stored on an inline type whose
-    /// particles (inherited from the named type that contains it, or its own)
-    /// reach that same type would form an `Arc` cycle and leak the schema. A
-    /// cache without particles owns only attribute uses, cannot reach a complex
-    /// type, and stays on the type where validation reads it directly.
-    fn populate_inline_caches_in_type_ref(
-        type_ref: &TypeRef,
-        types: &HashMap<(Option<String>, String), TypeDef>,
-        inline_caches: &mut InlineCacheTable,
-    ) {
-        if let TypeRef::Inline(td) = type_ref {
-            if let TypeDef::Complex(ct) = &**td {
-                let key = Self::inline_cache_key(ct);
-                if ct.cache.get().is_some() || inline_caches.contains_key(&key) {
-                    return; // shared inline type already visited
-                }
-                let cache = Self::complex_type_cache(ct, types, false);
-                if cache.effective_particles.is_some() {
-                    inline_caches.insert(key, (Arc::clone(td), cache));
-                } else {
-                    let _ = ct.cache.set(cache);
-                }
-                Self::populate_inline_caches_in_content_model(&ct.content, types, inline_caches);
-            }
-        }
-    }
-
-    fn populate_inline_caches_in_content_model(
-        content: &ContentModel,
-        types: &HashMap<(Option<String>, String), TypeDef>,
-        inline_caches: &mut InlineCacheTable,
-    ) {
-        match content {
-            ContentModel::Sequence(particles, _, _)
-            | ContentModel::Choice(particles, _, _)
-            | ContentModel::All(particles) => {
-                Self::populate_inline_caches_in_particles(particles, types, inline_caches);
-            }
-            ContentModel::SimpleContent(tr) => {
-                Self::populate_inline_caches_in_type_ref(tr, types, inline_caches);
-            }
-            ContentModel::Empty | ContentModel::Any => {}
-        }
-    }
-
-    fn populate_inline_caches_in_particles(
-        particles: &[Particle],
-        types: &HashMap<(Option<String>, String), TypeDef>,
-        inline_caches: &mut InlineCacheTable,
-    ) {
-        for p in particles {
-            match &p.kind {
-                ParticleKind::Element(decl) => {
-                    Self::populate_inline_caches_in_type_ref(&decl.type_ref, types, inline_caches);
-                }
-                ParticleKind::Sequence(subs) | ParticleKind::Choice(subs) => {
-                    Self::populate_inline_caches_in_particles(subs, types, inline_caches);
-                }
-                ParticleKind::Any { .. } => {}
-            }
-        }
     }
 
     #[inline]
@@ -504,6 +861,14 @@ impl XsdValidator {
         self.global_attributes.get(&key)
     }
 
+    #[inline]
+    fn effective_validation_threads(&self) -> usize {
+        match self.validation_threads {
+            0 => validation_worker_threads(),
+            n => n,
+        }
+    }
+
     /// Validate a document against this schema.
     ///
     /// Finds the root element, looks up its global element declaration, and
@@ -539,7 +904,10 @@ impl XsdValidator {
 
         match decl {
             Some(decl) => {
-                self.validate_element_impl(doc, doc_elem, decl, &mut errors, true);
+                // Only enable child batching when at least 2 workers are
+                // available so single-core hosts skip building job lists.
+                let allow_parallel = self.effective_validation_threads() >= 2;
+                self.validate_element_impl(doc, doc_elem, decl, &mut errors, allow_parallel);
             }
             None => {
                 errors.push(ValidationError {
@@ -1227,7 +1595,7 @@ impl XsdValidator {
         // Single-pass zero-materialization attribute validation.
         if !doc.has_attributes(node) {
             if cache.has_required_attr {
-                effective_attrs.for_each_indexed(|_, attr_decl| {
+                effective_attrs.for_each_active(|attr_decl| {
                     if attr_decl.required {
                         let display = attr_decl
                             .namespace
@@ -1243,27 +1611,45 @@ impl XsdValidator {
                 });
             }
         } else {
+            let has_restriction = effective_attrs.has_restriction();
             let mut found_mask: u64 = 0;
-            let mut found_wide: Vec<bool> = if cache.has_required_attr && effective_attrs.len() > 64
-            {
-                vec![false; effective_attrs.len()]
-            } else {
-                Vec::new()
-            };
+            let mut found_wide: Vec<bool> =
+                if !has_restriction && cache.has_required_attr && effective_attrs.len() > 64 {
+                    vec![false; effective_attrs.len()]
+                } else {
+                    Vec::new()
+                };
+            let mut found_req_names: HashSet<(Option<&str>, &str)> =
+                if has_restriction && cache.has_required_attr {
+                    HashSet::with_capacity(effective_attrs.required_count().min(16))
+                } else {
+                    HashSet::new()
+                };
             let errors_before_attrs = errors.len();
 
             doc.for_each_attribute_full(node, |attr_ns, attr_prefix, attr_local, attr_val| {
                 // Match against explicit attribute declarations first so schemas
                 // that explicitly declare e.g. `p:xmlns` or `xsi:schemaLocation`
                 // enforce required presence and datatype validation.
-                if let Some((idx, attr_decl)) = effective_attrs
-                    .find_indexed(|ad| attr_parts_match_decl(attr_ns, attr_local, ad))
-                {
-                    if idx < 64 {
-                        found_mask |= 1u64 << idx;
-                    } else if idx < found_wide.len() {
-                        found_wide[idx] = true;
-                    }
+                let matched = if !has_restriction {
+                    effective_attrs
+                        .find_disjoint_indexed(attr_ns, attr_local)
+                        .map(|(idx, decl)| {
+                            if idx < 64 {
+                                found_mask |= 1u64 << idx;
+                            } else if idx < found_wide.len() {
+                                found_wide[idx] = true;
+                            }
+                            decl
+                        })
+                } else {
+                    effective_attrs.find_attr(attr_ns, attr_local).inspect(|decl| {
+                        if decl.required {
+                            found_req_names.insert((decl.namespace.as_deref(), decl.name.as_str()));
+                        }
+                    })
+                };
+                if let Some(attr_decl) = matched {
                     let resolved_type_ref = if attr_decl.is_ref {
                         self.lookup_global_attr(attr_decl.namespace.as_deref(), &attr_decl.name)
                             .map(|g| &g.type_ref)
@@ -1340,28 +1726,50 @@ impl XsdValidator {
 
             if cache.has_required_attr {
                 let mut missing: Vec<ValidationError> = Vec::new();
-                effective_attrs.for_each_indexed(|idx, attr_decl| {
-                    if !attr_decl.required {
-                        return;
-                    }
-                    let present = if idx < 64 {
-                        (found_mask & (1u64 << idx)) != 0
-                    } else {
-                        found_wide.get(idx).copied().unwrap_or(false)
-                    };
-                    if !present {
-                        let display = attr_decl
-                            .namespace
-                            .as_ref()
-                            .map(|uri| format!("{{{}}}{}", uri, attr_decl.name))
-                            .unwrap_or_else(|| attr_decl.name.clone());
-                        missing.push(ValidationError {
-                            message: format!("Required attribute '{}' is missing", display),
-                            line: Some(doc.node_line(node)),
-                            column: Some(doc.node_column(node)),
-                        });
-                    }
-                });
+                if !has_restriction {
+                    effective_attrs.for_each_disjoint_indexed(|idx, attr_decl| {
+                        if !attr_decl.required {
+                            return;
+                        }
+                        let present = if idx < 64 {
+                            (found_mask & (1u64 << idx)) != 0
+                        } else {
+                            found_wide.get(idx).copied().unwrap_or(false)
+                        };
+                        if !present {
+                            let display = attr_decl
+                                .namespace
+                                .as_ref()
+                                .map(|uri| format!("{{{}}}{}", uri, attr_decl.name))
+                                .unwrap_or_else(|| attr_decl.name.clone());
+                            missing.push(ValidationError {
+                                message: format!("Required attribute '{}' is missing", display),
+                                line: Some(doc.node_line(node)),
+                                column: Some(doc.node_column(node)),
+                            });
+                        }
+                    });
+                } else if found_req_names.len() < effective_attrs.required_count() {
+                    effective_attrs.for_each_active(|attr_decl| {
+                        if !attr_decl.required {
+                            return;
+                        }
+                        if !found_req_names
+                            .contains(&(attr_decl.namespace.as_deref(), attr_decl.name.as_str()))
+                        {
+                            let display = attr_decl
+                                .namespace
+                                .as_ref()
+                                .map(|uri| format!("{{{}}}{}", uri, attr_decl.name))
+                                .unwrap_or_else(|| attr_decl.name.clone());
+                            missing.push(ValidationError {
+                                message: format!("Required attribute '{}' is missing", display),
+                                line: Some(doc.node_line(node)),
+                                column: Some(doc.node_column(node)),
+                            });
+                        }
+                    });
+                }
                 if !missing.is_empty() {
                     errors.splice(errors_before_attrs..errors_before_attrs, missing);
                 }
@@ -1639,10 +2047,7 @@ impl XsdValidator {
             }
             return;
         }
-        let n_threads = match self.validation_threads {
-            0 => validation_worker_threads(),
-            n => n,
-        };
+        let n_threads = self.effective_validation_threads();
         if n_threads < 2 {
             for &(child, decl) in jobs {
                 self.validate_element(doc, child, decl, errors);
@@ -1650,24 +2055,55 @@ impl XsdValidator {
             return;
         }
         #[cfg(test)]
-        PARALLEL_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PARALLEL_BATCHES.with(|c| c.set(c.get() + 1));
+
+        enum ChunkTask<'scope, 'a> {
+            Spawned(std::thread::ScopedJoinHandle<'scope, Vec<ValidationError>>),
+            Local(&'a [(NodeId, &'a ElementDecl)]),
+        }
+
         let chunk_size = jobs.len().div_ceil(n_threads);
         let mut per_chunk: Vec<Vec<ValidationError>> = std::thread::scope(|s| {
-            let handles: Vec<_> = jobs
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    s.spawn(move || {
-                        let mut local_errors = Vec::new();
-                        for &(child, decl) in chunk {
-                            self.validate_element(doc, child, decl, &mut local_errors);
-                        }
-                        local_errors
-                    })
-                })
-                .collect();
-            handles
+            let mut tasks: Vec<ChunkTask<'_, '_>> = Vec::with_capacity(n_threads);
+            let mut spawn_failed = false;
+            for chunk in jobs.chunks(chunk_size) {
+                if spawn_failed {
+                    tasks.push(ChunkTask::Local(chunk));
+                    continue;
+                }
+                match spawn_validation_worker(s, move || {
+                    let mut local_errors = Vec::new();
+                    for &(child, decl) in chunk {
+                        self.validate_element(doc, child, decl, &mut local_errors);
+                    }
+                    local_errors
+                }) {
+                    Ok(handle) => tasks.push(ChunkTask::Spawned(handle)),
+                    Err(_) => {
+                        spawn_failed = true;
+                        tasks.push(ChunkTask::Local(chunk));
+                    }
+                }
+            }
+            // Validate any chunks whose thread failed to spawn on the caller
+            // thread while started workers run, keeping errors in chunk order.
+            let mut local_results: Vec<Option<Vec<ValidationError>>> = vec![None; tasks.len()];
+            for (slot, task) in local_results.iter_mut().zip(tasks.iter()) {
+                if let ChunkTask::Local(chunk) = task {
+                    let mut local_errors = Vec::new();
+                    for &(child, decl) in *chunk {
+                        self.validate_element(doc, child, decl, &mut local_errors);
+                    }
+                    *slot = Some(local_errors);
+                }
+            }
+            tasks
                 .into_iter()
-                .map(|h| h.join().expect("XSD validation worker panicked"))
+                .zip(local_results)
+                .map(|(task, local)| match task {
+                    ChunkTask::Spawned(h) => h.join().expect("XSD validation worker panicked"),
+                    ChunkTask::Local(_) => local.expect("local chunk already validated"),
+                })
                 .collect()
         });
         for chunk_errs in per_chunk.drain(..) {
@@ -1743,6 +2179,8 @@ impl XsdValidator {
                             && children.len().saturating_sub(child_idx)
                                 >= PARALLEL_VALIDATE_THRESHOLD
                         {
+                            #[cfg(test)]
+                            BATCH_COLLECTED.with(|c| c.set(c.get() + 1));
                             let mut jobs: Vec<(NodeId, &ElementDecl)> = Vec::new();
                             while child_idx < children.len() && count < max {
                                 let child = children[child_idx];
@@ -1976,6 +2414,8 @@ impl XsdValidator {
                 .iter()
                 .all(|p| matches!(p.kind, ParticleKind::Element(_)))
         {
+            #[cfg(test)]
+            BATCH_COLLECTED.with(|c| c.set(c.get() + 1));
             let mut child_idx = 0usize;
             let mut choice_reps = 0u64;
             let mut jobs: Vec<(NodeId, &ElementDecl)> = Vec::with_capacity(children.len());

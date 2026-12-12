@@ -244,7 +244,10 @@ impl XmlWriter {
     /// pre-validate content.
     pub fn cdata(&mut self, content: &str) {
         self.buf.push_str("<![CDATA[");
-        self.buf.push_str(&split_cdata_content(content));
+        let _ = stream_split_cdata_content(content, |part| {
+            self.buf.push_str(part);
+            Ok::<(), std::convert::Infallible>(())
+        });
         self.buf.push_str("]]>");
     }
 
@@ -258,7 +261,10 @@ impl XmlWriter {
     /// markup.
     pub fn comment(&mut self, content: &str) {
         self.buf.push_str("<!--");
-        self.buf.push_str(&sanitize_comment_content(content));
+        let _ = stream_sanitize_comment_content(content, |part| {
+            self.buf.push_str(part);
+            Ok::<(), std::convert::Infallible>(())
+        });
         self.buf.push_str("-->");
     }
 
@@ -274,7 +280,10 @@ impl XmlWriter {
         self.buf.push_str(&sanitize_pi_target(target));
         if let Some(d) = data {
             self.buf.push(' ');
-            self.buf.push_str(&sanitize_pi_data(d));
+            let _ = stream_sanitize_pi_data(d, |part| {
+                self.buf.push_str(part);
+                Ok::<(), std::convert::Infallible>(())
+            });
         }
         self.buf.push_str("?>");
     }
@@ -335,6 +344,166 @@ impl std::fmt::Display for XmlWriter {
 // is needed. Shared between `XmlWriter` and the DOM serializer so both
 // entry points close the same hole.
 
+/// Stream sanitized comment content directly to `emit` without allocating a
+/// full-node temporary string. Produces output identical to
+/// `sanitize_comment_content`: separates consecutive `-` with a space, pads a
+/// trailing `-`, and replaces forbidden XML characters with `U+FFFD`.
+pub(crate) fn stream_sanitize_comment_content<E>(
+    s: &str,
+    mut emit: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    let bytes = s.as_bytes();
+    let mut run_start = 0;
+    let mut prev_was_dash = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b == b'-' {
+                if prev_was_dash {
+                    if run_start < i {
+                        emit(&s[run_start..i])?;
+                    }
+                    emit(" ")?;
+                    run_start = i;
+                }
+                prev_was_dash = true;
+                i += 1;
+            } else if b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r' {
+                if run_start < i {
+                    emit(&s[run_start..i])?;
+                }
+                emit("\u{FFFD}")?;
+                prev_was_dash = false;
+                i += 1;
+                run_start = i;
+            } else {
+                prev_was_dash = false;
+                i += 1;
+            }
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            let clen = ch.len_utf8();
+            if !is_xml_char(ch) {
+                if run_start < i {
+                    emit(&s[run_start..i])?;
+                }
+                emit("\u{FFFD}")?;
+                run_start = i + clen;
+            }
+            prev_was_dash = false;
+            i += clen;
+        }
+    }
+    if run_start < bytes.len() {
+        emit(&s[run_start..])?;
+    }
+    if prev_was_dash {
+        emit(" ")?;
+    }
+    Ok(())
+}
+
+/// Stream sanitized PI data directly to `emit` without allocating a full-node
+/// temporary string. Produces output identical to `sanitize_pi_data`: inserts
+/// a space between `?` and `>` and replaces forbidden XML characters with
+/// `U+FFFD`.
+pub(crate) fn stream_sanitize_pi_data<E>(
+    s: &str,
+    mut emit: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    let bytes = s.as_bytes();
+    let mut run_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b == b'?' && bytes.get(i + 1) == Some(&b'>') {
+                if run_start <= i {
+                    emit(&s[run_start..=i])?;
+                }
+                emit(" ")?;
+                i += 1;
+                run_start = i;
+            } else if b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r' {
+                if run_start < i {
+                    emit(&s[run_start..i])?;
+                }
+                emit("\u{FFFD}")?;
+                i += 1;
+                run_start = i;
+            } else {
+                i += 1;
+            }
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            let clen = ch.len_utf8();
+            if !is_xml_char(ch) {
+                if run_start < i {
+                    emit(&s[run_start..i])?;
+                }
+                emit("\u{FFFD}")?;
+                run_start = i + clen;
+            }
+            i += clen;
+        }
+    }
+    if run_start < bytes.len() {
+        emit(&s[run_start..])?;
+    }
+    Ok(())
+}
+
+/// Stream CDATA content split at every `]]>` directly to `emit` without
+/// allocating a full-node temporary string. Produces output identical to
+/// `split_cdata_content`: splits `]]>` into `]]]]><![CDATA[>` and replaces
+/// forbidden XML characters with `U+FFFD`.
+pub(crate) fn stream_split_cdata_content<E>(
+    s: &str,
+    mut emit: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    let bytes = s.as_bytes();
+    let mut run_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b == b']' && bytes[i..].starts_with(b"]]>") {
+                if run_start < i {
+                    emit(&s[run_start..i])?;
+                }
+                emit("]]]]><![CDATA[>")?;
+                i += 3;
+                run_start = i;
+            } else if b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r' {
+                if run_start < i {
+                    emit(&s[run_start..i])?;
+                }
+                emit("\u{FFFD}")?;
+                i += 1;
+                run_start = i;
+            } else {
+                i += 1;
+            }
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            let clen = ch.len_utf8();
+            if !is_xml_char(ch) {
+                if run_start < i {
+                    emit(&s[run_start..i])?;
+                }
+                emit("\u{FFFD}")?;
+                run_start = i + clen;
+            }
+            i += clen;
+        }
+    }
+    if run_start < bytes.len() {
+        emit(&s[run_start..])?;
+    }
+    Ok(())
+}
+
 /// Sanitize comment content so it cannot contain `--` or end with `-`,
 /// both of which would break XML 1.0 comment well-formedness (and in the
 /// adversarial case let the comment terminate early and smuggle markup).
@@ -343,6 +512,7 @@ impl std::fmt::Display for XmlWriter {
 /// gets a trailing space. The transform is reversible *semantically* (the
 /// intent of the text is preserved; a human reading the comment sees the
 /// same words) but byte-inequivalent.
+#[cfg(test)]
 pub(crate) fn sanitize_comment_content(s: &str) -> Cow<'_, str> {
     if !s.contains("--") && !s.ends_with('-') && s.chars().all(is_xml_char) {
         return Cow::Borrowed(s);
@@ -366,6 +536,7 @@ pub(crate) fn sanitize_comment_content(s: &str) -> Cow<'_, str> {
 /// Sanitize PI data so it cannot contain the PI terminator `?>`. A space
 /// is inserted between the `?` and `>` so the byte sequence no longer
 /// matches the parser's terminator scan.
+#[cfg(test)]
 pub(crate) fn sanitize_pi_data(s: &str) -> Cow<'_, str> {
     if !s.contains("?>") && s.chars().all(is_xml_char) {
         return Cow::Borrowed(s);
@@ -417,6 +588,7 @@ pub(crate) fn sanitize_pi_target(s: &str) -> Cow<'_, str> {
 /// the caller wraps that in `<![CDATA[ ... ]]>` the emitted document is
 /// `<![CDATA[hello]]]]><![CDATA[>world]]>`, which reparses as two adjacent
 /// CDATA sections concatenating to `"hello]]>world"`.
+#[cfg(test)]
 pub(crate) fn split_cdata_content(s: &str) -> Cow<'_, str> {
     if !s.contains("]]>") && s.chars().all(is_xml_char) {
         return Cow::Borrowed(s);
@@ -1245,5 +1417,72 @@ mod tests {
             "safe]]><injected/>more",
             "CDATA split must preserve the original text semantically"
         );
+    }
+
+    #[test]
+    fn streaming_sanitizers_match_allocating_oracles() {
+        let cases = [
+            "",
+            "plain ascii text",
+            "unicode ÅÄÖ 日本語 🎉",
+            "]",
+            "]]",
+            "]]>",
+            "]]]>",
+            "]]]]]>",
+            "]]>]]>",
+            "a]]>b]]]>c",
+            "a\0]]>\x01b\u{FFFE}]]>\u{FFFF}c",
+            "-",
+            "--",
+            "---",
+            "-->",
+            "a--b",
+            "a---b",
+            "foo-",
+            "a--",
+            "-\0-",
+            "-\u{FFFE}--",
+            "?",
+            "?>",
+            "??>",
+            "?>?>",
+            "a?>b??>c",
+            "\0?>\x0b?>\u{FFFF}",
+            "\t\n\r\x7f",
+        ];
+        for s in cases {
+            let mut cdata_out = String::new();
+            stream_split_cdata_content(s, |p| {
+                cdata_out.push_str(p);
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .unwrap();
+            assert_eq!(
+                cdata_out,
+                split_cdata_content(s),
+                "cdata mismatch for {s:?}"
+            );
+
+            let mut comment_out = String::new();
+            stream_sanitize_comment_content(s, |p| {
+                comment_out.push_str(p);
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .unwrap();
+            assert_eq!(
+                comment_out,
+                sanitize_comment_content(s),
+                "comment mismatch for {s:?}"
+            );
+
+            let mut pi_out = String::new();
+            stream_sanitize_pi_data(s, |p| {
+                pi_out.push_str(p);
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .unwrap();
+            assert_eq!(pi_out, sanitize_pi_data(s), "pi mismatch for {s:?}");
+        }
     }
 }

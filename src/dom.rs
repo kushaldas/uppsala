@@ -51,11 +51,56 @@ const PARALLEL_BYTES_WAVE_TARGET: usize = 8 * 1024 * 1024;
 /// would push a worker buffer past this limit is rolled back and streamed
 /// directly in bounded chunks in document order.
 const PARALLEL_WORKER_HARD_CAP: usize = 4 * 1024 * 1024;
+/// Hard upper bound on the number of direct child IDs collected for one
+/// parallel serialization wave, so flat documents with many siblings never
+/// allocate a child-ID vector proportional to the entire document.
+const PARALLEL_MAX_WAVE_CHILDREN: usize = 4096;
 /// Flush threshold for serial/oversized bounded streaming writes.
 const STREAM_CHUNK_FLUSH_BYTES: usize = 64 * 1024;
 /// Maximum raw input slice escaped in a single step on the bounded streaming
 /// path (8 KiB * 6x max XML/charref expansion <= 48 KiB < 64 KiB).
 const STREAM_MAX_STR_SLICE: usize = 8 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// When `Some(n)`, the next `n` scoped serializer worker spawns succeed and
+    /// subsequent ones fail with an `io::Error` (for deterministic testing of
+    /// `Builder::spawn_scoped` fallback paths).
+    static TEST_SERIALIZE_SPAWN_BUDGET: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    /// Peak per-wave child-ID vector length observed on this thread.
+    static TEST_SERIALIZE_PEAK_WAVE_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Spawn a scoped worker thread via `Builder::spawn_scoped`, returning an error
+/// instead of panicking if the OS refuses to create a thread.
+fn spawn_scoped_worker<'scope, 'env, F, T>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    f: F,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    #[cfg(test)]
+    {
+        let blocked = TEST_SERIALIZE_SPAWN_BUDGET.with(|cell| match cell.get() {
+            Some(0) => true,
+            Some(n) => {
+                cell.set(Some(n - 1));
+                false
+            }
+            None => false,
+        });
+        if blocked {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "simulated worker spawn failure",
+            ));
+        }
+    }
+    std::thread::Builder::new().spawn_scoped(scope, f)
+}
 
 /// Worker threads used by parallel compact serialization (1..=4). The OS is
 /// asked for its available parallelism once per process: the query reads
@@ -1301,7 +1346,7 @@ impl<'a> Document<'a> {
                     Some((local, ns))
                 } else if n.kind == KIND_ATTRIBUTE {
                     let a = t.attrs[n.aux1 as usize];
-                    let local = a.local_name_in(self.input, &t.owned_strings);
+                    let local = a.local_name_in(self.input, &t.owned_strings, t.edit_str());
                     let ns_id = a.ns_id();
                     let ns = if ns_id == NS_NONE {
                         None
@@ -1337,7 +1382,7 @@ impl<'a> Document<'a> {
                     KIND_DOCUMENT | KIND_ELEMENT => self.text_content_deep(id),
                     KIND_TEXT | KIND_CDATA | KIND_COMMENT => t.text_str(n, self.input).to_string(),
                     KIND_ATTRIBUTE => t.attrs[n.aux1 as usize]
-                        .value_str(self.input, &t.owned_strings)
+                        .value_str(self.input, &t.owned_strings, t.edit_str())
                         .to_string(),
                     KIND_PI => t
                         .pi_data_str(n, self.input)
@@ -1615,9 +1660,9 @@ impl<'a> Document<'a> {
                 };
                 for &a in t.elem_attrs(n) {
                     if a.ns_id() == target_ns
-                        && a.local_name_in(self.input, &t.owned_strings) == local_name
+                        && a.local_name_in(self.input, &t.owned_strings, t.edit_str()) == local_name
                     {
-                        return Some(a.value_str(self.input, &t.owned_strings));
+                        return Some(a.value_str(self.input, &t.owned_strings, t.edit_str()));
                     }
                 }
                 None
@@ -1643,7 +1688,11 @@ impl<'a> Document<'a> {
             DocStorage::Compact(t) => {
                 let n = *t.nodes.get(id.0)?;
                 if n.kind == KIND_ATTRIBUTE {
-                    Some(t.attrs[n.aux1 as usize].value_str(self.input, &t.owned_strings))
+                    Some(t.attrs[n.aux1 as usize].value_str(
+                        self.input,
+                        &t.owned_strings,
+                        t.edit_str(),
+                    ))
                 } else {
                     None
                 }
@@ -1715,8 +1764,8 @@ impl<'a> Document<'a> {
                     } else {
                         t.namespaces.get(ns_id as usize).map(|c| c.as_ref())
                     };
-                    let local = a.local_name_in(self.input, &t.owned_strings);
-                    let val = a.value_str(self.input, &t.owned_strings);
+                    let local = a.local_name_in(self.input, &t.owned_strings, t.edit_str());
+                    let val = a.value_str(self.input, &t.owned_strings, t.edit_str());
                     f(ns, local, val);
                 }
             }
@@ -1755,9 +1804,9 @@ impl<'a> Document<'a> {
                     } else {
                         t.namespaces.get(ns_id as usize).map(|c| c.as_ref())
                     };
-                    let pfx = a.prefix_in(self.input, &t.owned_strings);
-                    let local = a.local_name_in(self.input, &t.owned_strings);
-                    let val = a.value_str(self.input, &t.owned_strings);
+                    let pfx = a.prefix_in(self.input, &t.owned_strings, t.edit_str());
+                    let local = a.local_name_in(self.input, &t.owned_strings, t.edit_str());
+                    let val = a.value_str(self.input, &t.owned_strings, t.edit_str());
                     f(ns, pfx, local, val);
                 }
             }
@@ -2290,12 +2339,15 @@ impl<'a> Document<'a> {
                     let mut ok = false;
                     for &a in t.elem_attrs(n) {
                         if a.ns_id() == ans_id {
-                            let al = a.local_name_in(self.input, &t.owned_strings).as_bytes();
+                            let al = a
+                                .local_name_in(self.input, &t.owned_strings, t.edit_str())
+                                .as_bytes();
                             if al.len() == alocal_b.len() && al == alocal_b {
                                 ok = match aval_b {
                                     None => true,
                                     Some(expected) => {
-                                        a.value_str(self.input, &t.owned_strings).as_bytes()
+                                        a.value_str(self.input, &t.owned_strings, t.edit_str())
+                                            .as_bytes()
                                             == expected
                                     }
                                 };
@@ -3010,8 +3062,8 @@ impl<'a> Document<'a> {
                     return None;
                 }
                 for &a in t.elem_attrs(n) {
-                    if a.local_name_in(self.input, &t.owned_strings) == local_name {
-                        return Some(a.value_str(self.input, &t.owned_strings));
+                    if a.local_name_in(self.input, &t.owned_strings, t.edit_str()) == local_name {
+                        return Some(a.value_str(self.input, &t.owned_strings, t.edit_str()));
                     }
                 }
                 None
@@ -3038,9 +3090,9 @@ impl<'a> Document<'a> {
                 let target_ns = t.find_namespace_id(namespace_uri)?;
                 for &a in t.elem_attrs(n) {
                     if a.ns_id() == target_ns
-                        && a.local_name_in(self.input, &t.owned_strings) == local_name
+                        && a.local_name_in(self.input, &t.owned_strings, t.edit_str()) == local_name
                     {
-                        return Some(a.value_str(self.input, &t.owned_strings));
+                        return Some(a.value_str(self.input, &t.owned_strings, t.edit_str()));
                     }
                 }
                 None
@@ -4166,16 +4218,14 @@ impl<'a> Document<'a> {
         if let DocStorage::Compact(t) = &self.storage {
             if t.compact_serializable && id.0 < t.nodes.len() {
                 if opts.indent.is_none() && t.namespace_aware {
-                    if let Some(children) = self.collect_parallel_children(t, id.0 as u32) {
+                    if self.can_parallel_serialize(t, id.0 as u32) {
                         self.write_compact_subtree_bytes_parallel(
                             t,
                             id.0 as u32,
-                            &children,
                             out,
                             opts,
                             &missing,
                             ascii_charrefs,
-                            hint,
                             PARALLEL_BYTES_WAVE_TARGET,
                             serialize_worker_threads(),
                         );
@@ -4252,11 +4302,10 @@ impl<'a> Document<'a> {
                 && opts.indent.is_none()
                 && t.namespace_aware
             {
-                if let Some(children) = self.collect_parallel_children(t, id.0 as u32) {
+                if self.can_parallel_serialize(t, id.0 as u32) {
                     return self.write_compact_subtree_parallel_to_writer(
                         t,
                         id.0 as u32,
-                        &children,
                         opts,
                         &missing,
                         ascii_charrefs,
@@ -4289,21 +4338,21 @@ impl<'a> Document<'a> {
         bridge.finish()
     }
 
-    /// Return the direct children of `idx` if `idx` qualifies for parallel
-    /// compact serialization (large compact tree, fast-writable non-empty root
-    /// element with at least `PARALLEL_SERIALIZE_MIN_CHILDREN` direct children,
-    /// and more than 1 available CPU core).
+    /// Return `true` if `idx` qualifies for parallel compact serialization
+    /// (large compact tree, fast-writable non-empty root element with at least
+    /// `PARALLEL_SERIALIZE_MIN_CHILDREN` direct children, and more than 1
+    /// available CPU core).
     ///
-    /// The sibling count is checked first, without allocating, so callers
-    /// serializing many small subtrees of a large document never query the OS
-    /// for its parallelism or build a child vector.
-    fn collect_parallel_children(&self, t: &CompactTree<'a>, idx: u32) -> Option<Vec<u32>> {
+    /// Performs no allocation and walks at most `PARALLEL_SERIALIZE_MIN_CHILDREN`
+    /// sibling links; child IDs are collected per wave inside the parallel
+    /// serializers.
+    fn can_parallel_serialize(&self, t: &CompactTree<'a>, idx: u32) -> bool {
         if t.nodes.len() < PARALLEL_SERIALIZE_MIN_NODES {
-            return None;
+            return false;
         }
         let n = t.nodes[idx as usize];
         if n.kind != KIND_ELEMENT || n.first_child == IDX_NONE {
-            return None;
+            return false;
         }
         let mut seen = 0usize;
         let mut c = n.first_child;
@@ -4311,19 +4360,9 @@ impl<'a> Document<'a> {
             seen += 1;
             c = t.nodes[c as usize].next_sibling;
         }
-        if seen < PARALLEL_SERIALIZE_MIN_CHILDREN
-            || !compact_elem_can_fast_write(t, n, self.input)
-            || serialize_worker_threads() <= 1
-        {
-            return None;
-        }
-        let mut children = Vec::with_capacity(PARALLEL_SERIALIZE_MIN_CHILDREN * 2);
-        let mut c = n.first_child;
-        while c != IDX_NONE {
-            children.push(c);
-            c = t.nodes[c as usize].next_sibling;
-        }
-        Some(children)
+        seen >= PARALLEL_SERIALIZE_MIN_CHILDREN
+            && compact_elem_can_fast_write(t, n, self.input)
+            && serialize_worker_threads() > 1
     }
 
     /// Write the opening start tag `<name xmlns... attrs... extra_root_ns...>`
@@ -4430,7 +4469,7 @@ impl<'a> Document<'a> {
             }
         }
         for &a in t.elem_attrs(n) {
-            let a_raw = a.raw_name_in(input, owned);
+            let a_raw = a.raw_name_in(input, owned, t.edit_str());
             let ab = a_raw.as_bytes();
             if !ASCII || ab.is_ascii() {
                 fb.ensure(ab.len() + 3);
@@ -4444,7 +4483,11 @@ impl<'a> Document<'a> {
                 fb.ensure(2);
                 fb.put_bytes(b"=\"");
             }
-            fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(a.value_str(input, owned));
+            fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(a.value_str(
+                input,
+                owned,
+                t.edit_str(),
+            ));
             fb.ensure(1);
             fb.put_byte(b'"');
         }
@@ -4514,52 +4557,63 @@ impl<'a> Document<'a> {
         &self,
         t: &CompactTree<'a>,
         idx: u32,
-        children: &[u32],
         out: &mut Vec<u8>,
         opts: &XmlWriteOptions,
         extra_root_ns: &[(&str, &str)],
         ascii_charrefs: bool,
-        size_hint: usize,
         wave_target_bytes: usize,
         worker_threads: usize,
     ) {
-        let num_threads = worker_threads.clamp(1, children.len().max(1));
+        let num_threads = worker_threads.max(1);
         self.write_compact_root_open_tag(t, idx, extra_root_ns, ascii_charrefs, out);
 
-        // Serialize in waves of roughly `wave_target_bytes` per
-        // worker instead of holding every worker's full output next to `out`.
+        // Serialize in waves of roughly `wave_target_bytes` per worker instead
+        // of holding every worker's full output next to `out`. Only the child
+        // IDs for the current wave are collected (bounded by
+        // `PARALLEL_MAX_WAVE_CHILDREN`), keeping extra memory bounded even on
+        // very flat documents.
+        //
         // The first slice of each wave is written straight into `out` by this
         // thread; only the other workers buffer, and their buffers are reused.
-        //
-        // The wave size is only an estimate, so each side buffer is hard
-        // capped at twice the target: a child that would push a buffer past
-        // the cap is rolled back and, with the rest of that worker's slice,
-        // written straight into `out` in document order.
+        // Each side buffer is hard-capped at twice the target: a child that
+        // would push a buffer past the cap (or any slice whose worker thread
+        // could not be spawned) is rolled back / left empty and written
+        // straight into `out` in document order.
         let side_cap = wave_target_bytes.saturating_mul(2);
         let mut side_bufs: Vec<Vec<u8>> = (1..num_threads).map(|_| Vec::new()).collect();
         let mut side_done: Vec<usize> = vec![0; num_threads - 1];
-        let mut batch_per_worker = if size_hint == 0 {
-            PARALLEL_SERIALIZE_MIN_CHILDREN
-        } else {
-            (wave_target_bytes / (size_hint / children.len()).max(1)).max(1)
-        };
-        let mut pos = 0usize;
-        while pos < children.len() {
-            let wave_len = num_threads
+        let mut wave: Vec<u32> = Vec::new();
+        let mut batch_per_worker = PARALLEL_SERIALIZE_MIN_CHILDREN;
+        let mut cursor = t.nodes[idx as usize].first_child;
+        while cursor != IDX_NONE {
+            wave.clear();
+            let wave_limit = num_threads
                 .saturating_mul(batch_per_worker)
-                .min(children.len() - pos);
-            let wave = &children[pos..pos + wave_len];
+                .clamp(1, PARALLEL_MAX_WAVE_CHILDREN);
+            while cursor != IDX_NONE && wave.len() < wave_limit {
+                wave.push(cursor);
+                cursor = t.nodes[cursor as usize].next_sibling;
+            }
+            #[cfg(test)]
+            TEST_SERIALIZE_PEAK_WAVE_LEN.with(|c| c.set(c.get().max(wave.len())));
+            let wave_len = wave.len();
             let sub_size = wave_len.div_ceil(num_threads);
             let mut slices = wave.chunks(sub_size);
             let first = slices.next().unwrap_or(&[]);
             let out_before = out.len();
+            let mut spawn_failed = false;
+            let mut spawned_any = false;
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(num_threads - 1);
                 for ((chunk, buf), done_slot) in
                     slices.zip(side_bufs.iter_mut()).zip(side_done.iter_mut())
                 {
-                    handles.push(s.spawn(move || {
-                        buf.clear();
+                    buf.clear();
+                    *done_slot = 0;
+                    if spawn_failed {
+                        continue;
+                    }
+                    match spawn_scoped_worker(s, move || {
                         let mut done = 0usize;
                         for &cid in chunk {
                             let saved_len = buf.len();
@@ -4578,7 +4632,15 @@ impl<'a> Document<'a> {
                             }
                         }
                         *done_slot = done;
-                    }));
+                    }) {
+                        Ok(handle) => {
+                            spawned_any = true;
+                            handles.push(handle);
+                        }
+                        Err(_) => {
+                            spawn_failed = true;
+                        }
+                    }
                 }
                 for &cid in first {
                     self.write_compact_subtree_bytes_fast(t, cid, out, opts, &[], ascii_charrefs);
@@ -4595,8 +4657,8 @@ impl<'a> Document<'a> {
             {
                 debug_assert!(buf.len() <= side_cap);
                 out.extend_from_slice(buf);
-                // Children the worker gave up on (the one that hit the cap
-                // and everything after it) go directly into `out`.
+                // Children the worker gave up on (or whose worker failed to
+                // spawn) go directly into `out` in exact document order.
                 for &cid in &chunk[done..] {
                     self.write_compact_subtree_bytes_fast(t, cid, out, opts, &[], ascii_charrefs);
                 }
@@ -4606,30 +4668,46 @@ impl<'a> Document<'a> {
                     *buf = Vec::new();
                 }
             }
+            if spawn_failed && !spawned_any {
+                // OS could not spawn any worker: finish remaining siblings
+                // serially rather than retrying failed spawns on every wave.
+                while cursor != IDX_NONE {
+                    self.write_compact_subtree_bytes_fast(
+                        t,
+                        cursor,
+                        out,
+                        opts,
+                        &[],
+                        ascii_charrefs,
+                    );
+                    cursor = t.nodes[cursor as usize].next_sibling;
+                }
+                break;
+            }
             let wave_bytes = out.len() - out_before;
-            batch_per_worker = (wave_target_bytes / (wave_bytes / wave_len).max(1)).max(1);
-            pos += wave_len;
+            batch_per_worker = (wave_target_bytes / (wave_bytes / wave_len).max(1))
+                .clamp(1, PARALLEL_MAX_WAVE_CHILDREN);
         }
         self.write_compact_root_close_tag(t, idx, ascii_charrefs, out);
     }
 
     /// Stream `idx` in byte-bounded parallel waves directly into `writer`.
     /// Each worker buffer is hard-capped at `PARALLEL_WORKER_HARD_CAP`; any
-    /// oversized child (or tail of an overflowing worker slice) is rolled back
-    /// and streamed directly in bounded 64 KiB chunks in exact document order.
+    /// oversized child, tail of an overflowing worker slice, or slice whose
+    /// worker thread could not be spawned is streamed directly in bounded
+    /// 64 KiB chunks in exact document order.
     #[allow(clippy::too_many_arguments)]
     fn write_compact_subtree_parallel_to_writer<W: std::io::Write>(
         &self,
         t: &CompactTree<'a>,
         idx: u32,
-        children: &[u32],
         opts: &XmlWriteOptions,
         extra_root_ns: &[(&str, &str)],
         ascii_charrefs: bool,
         writer: &mut W,
         worker_threads: usize,
     ) -> std::io::Result<()> {
-        let num_threads = worker_threads.clamp(1, children.len().max(1));
+        let num_threads = worker_threads.max(1);
 
         // Stream the root start tag through the bounded chunk buffer: nothing
         // caps the size of the root's attribute or namespace values.
@@ -4643,15 +4721,26 @@ impl<'a> Document<'a> {
 
         let mut bufs: Vec<Vec<u8>> = (0..num_threads).map(|_| Vec::new()).collect();
         let mut done_counts: Vec<usize> = vec![0; num_threads];
+        let mut wave: Vec<u32> = Vec::new();
         let mut batch_per_worker: usize = 128;
-        let mut pos = 0usize;
+        let mut cursor = t.nodes[idx as usize].first_child;
 
-        while pos < children.len() {
-            let wave_len = (num_threads * batch_per_worker).min(children.len() - pos);
-            let wave = &children[pos..pos + wave_len];
+        while cursor != IDX_NONE {
+            wave.clear();
+            let wave_limit = num_threads
+                .saturating_mul(batch_per_worker)
+                .clamp(1, PARALLEL_MAX_WAVE_CHILDREN);
+            while cursor != IDX_NONE && wave.len() < wave_limit {
+                wave.push(cursor);
+                cursor = t.nodes[cursor as usize].next_sibling;
+            }
+            #[cfg(test)]
+            TEST_SERIALIZE_PEAK_WAVE_LEN.with(|c| c.set(c.get().max(wave.len())));
             let sub_size = wave.len().div_ceil(num_threads);
             let active = wave.len().div_ceil(sub_size);
 
+            let mut spawn_failed = false;
+            let mut spawned_any = false;
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(active);
                 for ((chunk, buf), done_slot) in wave
@@ -4659,8 +4748,12 @@ impl<'a> Document<'a> {
                     .zip(bufs.iter_mut())
                     .zip(done_counts.iter_mut())
                 {
-                    handles.push(s.spawn(move || {
-                        buf.clear();
+                    buf.clear();
+                    *done_slot = 0;
+                    if spawn_failed {
+                        continue;
+                    }
+                    match spawn_scoped_worker(s, move || {
                         let mut done = 0usize;
                         for &cid in chunk {
                             let saved_len = buf.len();
@@ -4679,7 +4772,15 @@ impl<'a> Document<'a> {
                             }
                         }
                         *done_slot = done;
-                    }));
+                    }) {
+                        Ok(handle) => {
+                            spawned_any = true;
+                            handles.push(handle);
+                        }
+                        Err(_) => {
+                            spawn_failed = true;
+                        }
+                    }
                 }
                 for h in handles {
                     h.join()
@@ -4716,13 +4817,29 @@ impl<'a> Document<'a> {
                 }
             }
 
+            if spawn_failed && !spawned_any {
+                // OS could not spawn any worker: stream remaining siblings
+                // serially rather than shrinking waves and retrying failed spawns.
+                while cursor != IDX_NONE {
+                    self.write_compact_subtree_streamed_to_writer(
+                        t,
+                        cursor,
+                        opts,
+                        &[],
+                        ascii_charrefs,
+                        writer,
+                    )?;
+                    cursor = t.nodes[cursor as usize].next_sibling;
+                }
+                break;
+            }
+
             if wave_done > 0 && wave_bytes > 0 {
                 let avg = (wave_bytes / wave_done).max(1);
                 batch_per_worker = (PARALLEL_WORKER_TARGET_BYTES / avg).clamp(1, 256);
             } else {
                 batch_per_worker = (batch_per_worker / 2).max(1);
             }
-            pos += wave_len;
         }
 
         tag_buf.clear();
@@ -4774,9 +4891,20 @@ impl<'a> Document<'a> {
 
         for &a in t.elem_attrs(n) {
             buf.push(b' ');
-            write_raw_or_ascii(buf, writer, a.raw_name_in(input, owned), ascii_charrefs)?;
+            write_raw_or_ascii(
+                buf,
+                writer,
+                a.raw_name_in(input, owned, t.edit_str()),
+                ascii_charrefs,
+            )?;
             buf.extend_from_slice(b"=\"");
-            write_escaped_chunked(buf, writer, a.value_str(input, owned), true, ascii_charrefs)?;
+            write_escaped_chunked(
+                buf,
+                writer,
+                a.value_str(input, owned, t.edit_str()),
+                true,
+                ascii_charrefs,
+            )?;
             buf.push(b'"');
             flush_if_full(buf, writer)?;
         }
@@ -4878,17 +5006,19 @@ impl<'a> Document<'a> {
                 }
                 KIND_CDATA => {
                     is_root = false;
-                    let content = crate::writer::split_cdata_content(t.text_str(n, input));
                     buf.extend_from_slice(b"<![CDATA[");
-                    write_raw_or_ascii(&mut buf, writer, &content, ascii_charrefs)?;
+                    crate::writer::stream_split_cdata_content(t.text_str(n, input), |part| {
+                        write_raw_or_ascii(&mut buf, writer, part, ascii_charrefs)
+                    })?;
                     buf.extend_from_slice(b"]]>");
                     flush_if_full(&mut buf, writer)?;
                 }
                 KIND_COMMENT => {
                     is_root = false;
-                    let content = crate::writer::sanitize_comment_content(t.text_str(n, input));
                     buf.extend_from_slice(b"<!--");
-                    write_raw_or_ascii(&mut buf, writer, &content, ascii_charrefs)?;
+                    crate::writer::stream_sanitize_comment_content(t.text_str(n, input), |part| {
+                        write_raw_or_ascii(&mut buf, writer, part, ascii_charrefs)
+                    })?;
                     buf.extend_from_slice(b"-->");
                     flush_if_full(&mut buf, writer)?;
                 }
@@ -4898,9 +5028,10 @@ impl<'a> Document<'a> {
                     buf.extend_from_slice(b"<?");
                     write_raw_or_ascii(&mut buf, writer, &target, ascii_charrefs)?;
                     if let Some(data) = t.pi_data_str(n, input) {
-                        let sdata = crate::writer::sanitize_pi_data(data);
                         buf.push(b' ');
-                        write_raw_or_ascii(&mut buf, writer, &sdata, ascii_charrefs)?;
+                        crate::writer::stream_sanitize_pi_data(data, |part| {
+                            write_raw_or_ascii(&mut buf, writer, part, ascii_charrefs)
+                        })?;
                     }
                     buf.extend_from_slice(b"?>");
                     flush_if_full(&mut buf, writer)?;
@@ -5123,9 +5254,12 @@ impl<'a> Document<'a> {
                 // Emit attributes directly from `CompactTree::attrs`.
                 for &a in t.elem_attrs(n) {
                     out.write_char(' ')?;
-                    out.write_str(a.raw_name_in(self.input, &t.owned_strings))?;
+                    out.write_str(a.raw_name_in(self.input, &t.owned_strings, t.edit_str()))?;
                     out.write_str("=\"")?;
-                    write_escaped_attr(out, a.value_str(self.input, &t.owned_strings))?;
+                    write_escaped_attr(
+                        out,
+                        a.value_str(self.input, &t.owned_strings, t.edit_str()),
+                    )?;
                     out.write_char('"')?;
                 }
 
@@ -5176,9 +5310,9 @@ impl<'a> Document<'a> {
             }
             KIND_CDATA => {
                 out.write_str("<![CDATA[")?;
-                out.write_str(&crate::writer::split_cdata_content(
-                    t.text_str(n, self.input),
-                ))?;
+                crate::writer::stream_split_cdata_content(t.text_str(n, self.input), |part| {
+                    out.write_str(part)
+                })?;
                 out.write_str("]]>")?;
             }
             KIND_COMMENT => {
@@ -5186,9 +5320,10 @@ impl<'a> Document<'a> {
                     write_indent(out, opts, depth)?;
                 }
                 out.write_str("<!--")?;
-                out.write_str(&crate::writer::sanitize_comment_content(
+                crate::writer::stream_sanitize_comment_content(
                     t.text_str(n, self.input),
-                ))?;
+                    |part| out.write_str(part),
+                )?;
                 out.write_str("-->")?;
                 if indent_self {
                     out.write_char('\n')?;
@@ -5203,7 +5338,7 @@ impl<'a> Document<'a> {
                 out.write_str(&crate::writer::sanitize_pi_target(target))?;
                 if let Some(data) = t.pi_data_str(n, self.input) {
                     out.write_char(' ')?;
-                    out.write_str(&crate::writer::sanitize_pi_data(data))?;
+                    crate::writer::stream_sanitize_pi_data(data, |part| out.write_str(part))?;
                 }
                 out.write_str("?>")?;
                 if indent_self {
@@ -5520,9 +5655,9 @@ impl<'a> Document<'a> {
                         }
 
                         for &a in t.elem_attrs(n) {
-                            let a_raw = a.raw_name_in(input, owned);
+                            let a_raw = a.raw_name_in(input, owned, t.edit_str());
                             let ab = a_raw.as_bytes();
-                            let a_val = a.value_str(input, owned);
+                            let a_val = a.value_str(input, owned, t.edit_str());
                             if CAPPED
                                 && fb.len.saturating_add(
                                     ab.len().saturating_add(a_val.len()).saturating_mul(6) + 6,
@@ -5619,24 +5754,36 @@ impl<'a> Document<'a> {
                 KIND_CDATA => {
                     is_root = false;
                     let raw = t.text_str(n, input);
-                    if CAPPED && fb.len.saturating_add(raw.len().saturating_mul(6) + 16) > max_bytes
-                    {
-                        return false;
-                    }
-                    let content = crate::writer::split_cdata_content(raw);
-                    if CAPPED
-                        && fb.len.saturating_add(content.len().saturating_mul(4) + 12) > max_bytes
-                    {
+                    if CAPPED && fb.len.saturating_add(raw.len() + 12) > max_bytes {
                         return false;
                     }
                     fb.ensure(9);
                     fb.put_bytes(b"<![CDATA[");
-                    if ASCII {
-                        fb.write_ascii_charrefs(&content);
-                    } else {
-                        let cb = content.as_bytes();
-                        fb.ensure(cb.len());
-                        fb.put_bytes(cb);
+                    let ok = crate::writer::stream_split_cdata_content(raw, |part| {
+                        if CAPPED {
+                            let worst = if ASCII {
+                                part.len().saturating_mul(8)
+                            } else {
+                                part.len()
+                            };
+                            if fb.len.saturating_add(worst + 3) > max_bytes {
+                                return Err(());
+                            }
+                        }
+                        if ASCII {
+                            fb.write_ascii_charrefs(part);
+                        } else {
+                            let pb = part.as_bytes();
+                            fb.ensure(pb.len());
+                            fb.put_bytes(pb);
+                        }
+                        if CAPPED && fb.len.saturating_add(3) > max_bytes {
+                            return Err(());
+                        }
+                        Ok(())
+                    });
+                    if ok.is_err() {
+                        return false;
                     }
                     fb.ensure(3);
                     fb.put_bytes(b"]]>");
@@ -5644,24 +5791,36 @@ impl<'a> Document<'a> {
                 KIND_COMMENT => {
                     is_root = false;
                     let raw = t.text_str(n, input);
-                    if CAPPED && fb.len.saturating_add(raw.len().saturating_mul(6) + 16) > max_bytes
-                    {
-                        return false;
-                    }
-                    let content = crate::writer::sanitize_comment_content(raw);
-                    if CAPPED
-                        && fb.len.saturating_add(content.len().saturating_mul(4) + 8) > max_bytes
-                    {
+                    if CAPPED && fb.len.saturating_add(raw.len() + 7) > max_bytes {
                         return false;
                     }
                     fb.ensure(4);
                     fb.put_bytes(b"<!--");
-                    if ASCII {
-                        fb.write_ascii_charrefs(&content);
-                    } else {
-                        let cb = content.as_bytes();
-                        fb.ensure(cb.len());
-                        fb.put_bytes(cb);
+                    let ok = crate::writer::stream_sanitize_comment_content(raw, |part| {
+                        if CAPPED {
+                            let worst = if ASCII {
+                                part.len().saturating_mul(8)
+                            } else {
+                                part.len()
+                            };
+                            if fb.len.saturating_add(worst + 3) > max_bytes {
+                                return Err(());
+                            }
+                        }
+                        if ASCII {
+                            fb.write_ascii_charrefs(part);
+                        } else {
+                            let pb = part.as_bytes();
+                            fb.ensure(pb.len());
+                            fb.put_bytes(pb);
+                        }
+                        if CAPPED && fb.len.saturating_add(3) > max_bytes {
+                            return Err(());
+                        }
+                        Ok(())
+                    });
+                    if ok.is_err() {
+                        return false;
                     }
                     fb.ensure(3);
                     fb.put_bytes(b"-->");
@@ -5671,17 +5830,24 @@ impl<'a> Document<'a> {
                     let raw_target = t.pi_target_str(n, input);
                     let raw_data_len = t.pi_data_str(n, input).map_or(0, str::len);
                     if CAPPED
-                        && fb.len.saturating_add(
-                            raw_target
-                                .len()
-                                .saturating_add(raw_data_len)
-                                .saturating_mul(6)
-                                + 12,
-                        ) > max_bytes
+                        && fb
+                            .len
+                            .saturating_add(raw_target.len().saturating_add(raw_data_len) + 5)
+                            > max_bytes
                     {
                         return false;
                     }
                     let target = crate::writer::sanitize_pi_target(raw_target);
+                    if CAPPED {
+                        let worst_t = if ASCII {
+                            target.len().saturating_mul(8)
+                        } else {
+                            target.len()
+                        };
+                        if fb.len.saturating_add(worst_t + 5) > max_bytes {
+                            return false;
+                        }
+                    }
                     fb.ensure(2);
                     fb.put_bytes(b"<?");
                     if !ASCII || target.is_ascii() {
@@ -5692,15 +5858,36 @@ impl<'a> Document<'a> {
                         fb.write_ascii_charrefs(&target);
                     }
                     if let Some(data) = t.pi_data_str(n, input) {
-                        let sdata = crate::writer::sanitize_pi_data(data);
+                        if CAPPED && fb.len.saturating_add(3) > max_bytes {
+                            return false;
+                        }
                         fb.ensure(1);
                         fb.put_byte(b' ');
-                        if ASCII {
-                            fb.write_ascii_charrefs(&sdata);
-                        } else {
-                            let db = sdata.as_bytes();
-                            fb.ensure(db.len());
-                            fb.put_bytes(db);
+                        let ok = crate::writer::stream_sanitize_pi_data(data, |part| {
+                            if CAPPED {
+                                let worst = if ASCII {
+                                    part.len().saturating_mul(8)
+                                } else {
+                                    part.len()
+                                };
+                                if fb.len.saturating_add(worst + 2) > max_bytes {
+                                    return Err(());
+                                }
+                            }
+                            if ASCII {
+                                fb.write_ascii_charrefs(part);
+                            } else {
+                                let pb = part.as_bytes();
+                                fb.ensure(pb.len());
+                                fb.put_bytes(pb);
+                            }
+                            if CAPPED && fb.len.saturating_add(2) > max_bytes {
+                                return Err(());
+                            }
+                            Ok(())
+                        });
+                        if ok.is_err() {
+                            return false;
                         }
                     }
                     fb.ensure(2);
@@ -5844,13 +6031,13 @@ impl<'a> Document<'a> {
                     out.push(b' ');
                     write_name_bytes(
                         out,
-                        a.raw_name_in(self.input, &t.owned_strings),
+                        a.raw_name_in(self.input, &t.owned_strings, t.edit_str()),
                         ascii_charrefs,
                     );
                     out.extend_from_slice(b"=\"");
                     write_escaped_bytes(
                         out,
-                        a.value_str(self.input, &t.owned_strings),
+                        a.value_str(self.input, &t.owned_strings, t.edit_str()),
                         true,
                         ascii_charrefs,
                     );
@@ -5932,12 +6119,15 @@ impl<'a> Document<'a> {
             }
             KIND_CDATA => {
                 out.extend_from_slice(b"<![CDATA[");
-                let content = crate::writer::split_cdata_content(t.text_str(n, self.input));
-                if ascii_charrefs {
-                    write_ascii_charrefs_into(&content, out);
-                } else {
-                    out.extend_from_slice(content.as_bytes());
-                }
+                let _ =
+                    crate::writer::stream_split_cdata_content(t.text_str(n, self.input), |part| {
+                        if ascii_charrefs {
+                            write_ascii_charrefs_into(part, out);
+                        } else {
+                            out.extend_from_slice(part.as_bytes());
+                        }
+                        Ok::<(), std::convert::Infallible>(())
+                    });
                 out.extend_from_slice(b"]]>");
             }
             KIND_COMMENT => {
@@ -5950,12 +6140,17 @@ impl<'a> Document<'a> {
                     }
                 }
                 out.extend_from_slice(b"<!--");
-                let content = crate::writer::sanitize_comment_content(t.text_str(n, self.input));
-                if ascii_charrefs {
-                    write_ascii_charrefs_into(&content, out);
-                } else {
-                    out.extend_from_slice(content.as_bytes());
-                }
+                let _ = crate::writer::stream_sanitize_comment_content(
+                    t.text_str(n, self.input),
+                    |part| {
+                        if ascii_charrefs {
+                            write_ascii_charrefs_into(part, out);
+                        } else {
+                            out.extend_from_slice(part.as_bytes());
+                        }
+                        Ok::<(), std::convert::Infallible>(())
+                    },
+                );
                 out.extend_from_slice(b"-->");
                 if indent_self {
                     out.push(b'\n');
@@ -5974,13 +6169,15 @@ impl<'a> Document<'a> {
                 out.extend_from_slice(b"<?");
                 write_name_bytes(out, &target, ascii_charrefs);
                 if let Some(data) = t.pi_data_str(n, self.input) {
-                    let sdata = crate::writer::sanitize_pi_data(data);
                     out.push(b' ');
-                    if ascii_charrefs {
-                        write_ascii_charrefs_into(&sdata, out);
-                    } else {
-                        out.extend_from_slice(sdata.as_bytes());
-                    }
+                    let _ = crate::writer::stream_sanitize_pi_data(data, |part| {
+                        if ascii_charrefs {
+                            write_ascii_charrefs_into(part, out);
+                        } else {
+                            out.extend_from_slice(part.as_bytes());
+                        }
+                        Ok::<(), std::convert::Infallible>(())
+                    });
                 }
                 out.extend_from_slice(b"?>");
                 if indent_self {
@@ -6252,7 +6449,7 @@ impl<'a> Document<'a> {
                 // CDATA sections so attacker-crafted DOM nodes cannot
                 // smuggle markup through the serializer.
                 out.write_str("<![CDATA[")?;
-                out.write_str(&crate::writer::split_cdata_content(text))?;
+                crate::writer::stream_split_cdata_content(text, |part| out.write_str(part))?;
                 out.write_str("]]>")?;
             }
             Some(NodeKind::Comment(text)) => {
@@ -6263,7 +6460,7 @@ impl<'a> Document<'a> {
                 // XML 1.0 comment well-formedness and terminate the
                 // comment early.
                 out.write_str("<!--")?;
-                out.write_str(&crate::writer::sanitize_comment_content(text))?;
+                crate::writer::stream_sanitize_comment_content(text, |part| out.write_str(part))?;
                 out.write_str("-->")?;
                 if indent_self {
                     out.write_char('\n')?;
@@ -6281,7 +6478,7 @@ impl<'a> Document<'a> {
                 out.write_str(&crate::writer::sanitize_pi_target(&pi.target))?;
                 if let Some(data) = &pi.data {
                     out.write_char(' ')?;
-                    out.write_str(&crate::writer::sanitize_pi_data(data))?;
+                    crate::writer::stream_sanitize_pi_data(data, |part| out.write_str(part))?;
                 }
                 out.write_str("?>")?;
                 if indent_self {
@@ -7461,7 +7658,7 @@ fn compact_elem_can_fast_write(t: &CompactTree<'_>, n: CompactNode, input: &str)
         return false;
     }
     for &a in t.elem_attrs(n) {
-        let a_raw = a.raw_name_in(input, &t.owned_strings);
+        let a_raw = a.raw_name_in(input, &t.owned_strings, t.edit_str());
         let a_col = a.colon_off();
         let a_col_usize = if a_col == 0xFF {
             COLON_NONE as usize
@@ -8640,11 +8837,6 @@ mod dom_tests {
         // of the oversized child.
         let mixed_tree = compact_tree(&mixed_doc);
         assert!(mixed_tree.nodes.len() < PARALLEL_SERIALIZE_MIN_NODES);
-        let mixed_children: Vec<u32> = mixed_doc
-            .children(mixed_root)
-            .iter()
-            .map(|c| c.0 as u32)
-            .collect();
         for threads in [1, 2, 4] {
             let mut rec_par = RecordingWriter {
                 out: Vec::new(),
@@ -8655,7 +8847,6 @@ mod dom_tests {
                 .write_compact_subtree_parallel_to_writer(
                     mixed_tree,
                     mixed_root.0 as u32,
-                    &mixed_children,
                     &opts,
                     &[],
                     false,
@@ -8901,7 +9092,7 @@ mod dom_tests {
             t.set_attribute_compact(b, input, "k", None, None, &v)
                 .unwrap();
         }
-        let before = t.owned_strings.len();
+        let before = t.edit_str().len();
         assert!(t.edit_dead_bytes > 0);
 
         // A limit the live strings fit under but the garbage does not: the
@@ -8913,9 +9104,9 @@ mod dom_tests {
             Ok(Some("x".repeat(40)))
         );
         assert!(
-            t.owned_strings.len() < before / 4,
+            t.edit_str().len() < before / 4,
             "garbage was not reclaimed: {} of {before} bytes left",
-            t.owned_strings.len()
+            t.edit_str().len()
         );
 
         // Dead attribute slots are reclaimed the same way.
@@ -9181,19 +9372,15 @@ mod dom_tests {
         let t = compact_tree(&doc);
         assert!(t.nodes.len() >= PARALLEL_SERIALIZE_MIN_NODES);
         let root = doc.document_element().unwrap();
-        assert!(doc.collect_parallel_children(t, root.0 as u32).is_none());
+        assert!(!doc.can_parallel_serialize(t, root.0 as u32));
         let kids = doc.children(root);
         for &g in &kids[..40] {
-            assert!(doc.collect_parallel_children(t, g.0 as u32).is_none());
+            assert!(!doc.can_parallel_serialize(t, g.0 as u32));
             let leaf = doc.first_child(g).unwrap();
-            assert!(doc.collect_parallel_children(t, leaf.0 as u32).is_none());
+            assert!(!doc.can_parallel_serialize(t, leaf.0 as u32));
         }
-        let wide = doc.collect_parallel_children(t, kids[40].0 as u32);
-        if serialize_worker_threads() > 1 {
-            assert_eq!(wide.map(|c| c.len()), Some(64));
-        } else {
-            assert!(wide.is_none());
-        }
+        let wide = doc.can_parallel_serialize(t, kids[40].0 as u32);
+        assert_eq!(wide, serialize_worker_threads() > 1);
     }
 
     #[test]
@@ -9233,34 +9420,25 @@ mod dom_tests {
             let mut prefixed = b"PREFIX".to_vec();
             doc.write_node_standalone_bytes(root, &opts, ascii, &mut prefixed);
             assert!(prefixed[..6] == *b"PREFIX" && prefixed[6..] == serial[..]);
-            // Many small waves, with and without a size hint, a target
-            // smaller than any child, and one wave holding everything.
-            // The worker count is injected, so the threaded path is covered
-            // on single-CPU hosts as well.
-            let children: Vec<u32> = doc.children(root).iter().map(|c| c.0 as u32).collect();
+            // Many small waves, a target smaller than any child, and one wave
+            // holding everything. The worker count is injected, so the
+            // threaded path is covered on single-CPU hosts as well.
             for threads in [1, 2, 4] {
-                for (hint, target) in [
-                    (serial.len(), 16 * 1024),
-                    (0, 16 * 1024),
-                    (serial.len(), 1),
-                    (0, 1 << 30),
-                ] {
+                for target in [16 * 1024, 1, 1 << 30] {
                     let mut waves = Vec::new();
                     doc.write_compact_subtree_bytes_parallel(
                         t,
                         root.0 as u32,
-                        &children,
                         &mut waves,
                         &opts,
                         &[],
                         ascii,
-                        hint,
                         target,
                         threads,
                     );
                     assert!(
                         waves == serial,
-                        "wave output differs (ascii={ascii} hint={hint} target={target} threads={threads})"
+                        "wave output differs (ascii={ascii} target={target} threads={threads})"
                     );
                 }
             }
@@ -9465,7 +9643,6 @@ mod dom_tests {
             let doc = Parser::new().parse(&xml).unwrap();
             let root = doc.document_element().unwrap();
             let t = compact_tree(&doc);
-            let children: Vec<u32> = doc.children(root).iter().map(|c| c.0 as u32).collect();
             for ascii in [false, true] {
                 let mut serial = Vec::new();
                 doc.write_compact_subtree_bytes_fast(
@@ -9477,17 +9654,15 @@ mod dom_tests {
                     ascii,
                 );
                 for threads in [2, 3, 4] {
-                    for (hint, target) in [(serial.len(), 4096), (0, 4096), (0, 64 * 1024)] {
+                    for target in [4096, 64 * 1024] {
                         let mut out = Vec::new();
                         doc.write_compact_subtree_bytes_parallel(
                             t,
                             root.0 as u32,
-                            &children,
                             &mut out,
                             &opts,
                             &[],
                             ascii,
-                            hint,
                             target,
                             threads,
                         );
@@ -9813,5 +9988,504 @@ mod dom_tests {
         assert_eq!(compact_tree(&second).namespaces.len(), 41);
         assert_eq!(compact_tree(&cached).namespaces.len(), 602);
         assert_eq!(compact_tree(&clone).namespaces.len(), 602);
+    }
+
+    struct SerializeSpawnBudgetGuard;
+
+    impl SerializeSpawnBudgetGuard {
+        fn new(budget: usize) -> Self {
+            TEST_SERIALIZE_SPAWN_BUDGET.with(|c| c.set(Some(budget)));
+            Self
+        }
+    }
+
+    impl Drop for SerializeSpawnBudgetGuard {
+        fn drop(&mut self) {
+            TEST_SERIALIZE_SPAWN_BUDGET.with(|c| c.set(None));
+        }
+    }
+
+    #[test]
+    fn compact_attribute_remove_triggers_gc_without_subsequent_sets() {
+        // PR #83 review (#4901016312): removing many non-tail attributes and
+        // then only reading or importing left dead slots and dead edit bytes
+        // uncollected because only `set_attribute_compact` checked GC.
+        //
+        // Case 1: dead attribute slots cross ATTR_GC_MIN_DEAD_SLOTS via removal.
+        let mut xml = String::from("<r>");
+        for i in 0..1600 {
+            xml.push_str(&format!("<e a=\"v{i}\" b=\"keep{i}\"/>"));
+        }
+        xml.push_str("<tail z=\"anchor\"/></r>");
+        let mut doc = Parser::new().parse(&xml).unwrap();
+        let root = doc.document_element().unwrap();
+        let kids = doc.children(root);
+        let initial_attrs = compact_tree(&doc).attrs.len();
+        for &kid in &kids[..1600] {
+            assert!(doc
+                .remove_attribute_compact(kid, "a", None)
+                .unwrap()
+                .is_some());
+        }
+        let t = compact_tree(&doc);
+        assert!(
+            t.attrs.len() < initial_attrs - 1000,
+            "removals alone did not compact dead slots: {} -> {}",
+            initial_attrs,
+            t.attrs.len()
+        );
+        assert!(
+            t.dead_attr_slots < 1024,
+            "dead_attr_slots={}",
+            t.dead_attr_slots
+        );
+        for (i, &kid) in kids[..1600].iter().enumerate() {
+            assert_eq!(doc.get_attribute(kid, "a"), None);
+            assert_eq!(
+                doc.get_attribute(kid, "b"),
+                Some(format!("keep{i}").as_str())
+            );
+        }
+        assert_eq!(doc.get_attribute(kids[1600], "z"), Some("anchor"));
+
+        // Case 2: dead edit bytes cross ATTR_GC_MIN_DEAD_BYTES via removal of
+        // non-tail edited values (with a tail edited attribute pinning the end).
+        let mut doc2 = Parser::new().parse("<r><a/><b/><tail/></r>").unwrap();
+        let root2 = doc2.document_element().unwrap();
+        let kids2 = doc2.children(root2);
+        let big = "x".repeat(8192);
+        doc2.set_attribute_compact(kids2[0], "big", None, None, &big)
+            .unwrap();
+        doc2.set_attribute_compact(kids2[2], "pin", None, None, "tail")
+            .unwrap();
+        assert!(compact_tree(&doc2).edit_str().len() >= 8192);
+        assert_eq!(
+            doc2.remove_attribute_compact(kids2[0], "big", None)
+                .unwrap(),
+            Some(big)
+        );
+        let t2 = compact_tree(&doc2);
+        assert!(
+            t2.edit_str().len() < 128,
+            "removed non-tail edited value was not reclaimed: {} bytes left",
+            t2.edit_str().len()
+        );
+        assert_eq!(t2.edit_dead_bytes, 0);
+        assert_eq!(doc2.get_attribute(kids2[2], "pin"), Some("tail"));
+        assert_eq!(
+            doc2.node_to_xml(root2),
+            "<r><a/><b/><tail pin=\"tail\"/></r>"
+        );
+
+        // Case 3: replacing a large non-tail attribute value with "" reclaims
+        // it immediately without waiting for another edit, and removing a large
+        // tail attribute drops the oversized empty edit buffer.
+        let mut doc3 = Parser::new().parse("<r><a/><tail/></r>").unwrap();
+        let root3 = doc3.document_element().unwrap();
+        let kids3 = doc3.children(root3);
+        doc3.set_attribute_compact(kids3[0], "big", None, None, &"q".repeat(16_384))
+            .unwrap();
+        doc3.set_attribute_compact(kids3[1], "pin", None, None, "tail")
+            .unwrap();
+        doc3.set_attribute_compact(kids3[0], "big", None, None, "")
+            .unwrap();
+        assert!(
+            compact_tree(&doc3).edit_str().len() < 128,
+            "single large replacement did not trigger GC: {} bytes left",
+            compact_tree(&doc3).edit_str().len()
+        );
+        doc3.set_attribute_compact(kids3[1], "huge", None, None, &"w".repeat(16_384))
+            .unwrap();
+        assert!(doc3
+            .remove_attribute_compact(kids3[1], "huge", None)
+            .unwrap()
+            .is_some());
+        assert!(doc3
+            .remove_attribute_compact(kids3[1], "pin", None)
+            .unwrap()
+            .is_some());
+        assert!(doc3
+            .remove_attribute_compact(kids3[0], "big", None)
+            .unwrap()
+            .is_some());
+        assert!(
+            compact_tree(&doc3).edit_strings.is_none(),
+            "empty oversized edit buffer was not released"
+        );
+    }
+
+    #[test]
+    fn compact_attribute_edits_reclaim_storage_across_interleaved_imports() {
+        // PR #83 review (#4901016331): sealing the edit region on every import
+        // made prior attribute-edit strings permanently unreclaimable, so a
+        // bulk import loop updating a large attribute between small imports
+        // retained every prior value.
+        let src = Parser::new()
+            .parse("<s><item k=\"v\">ok</item></s>")
+            .unwrap();
+        let item = src.first_child(src.document_element().unwrap()).unwrap();
+        let mut dst = Document::create_compact_root_element("agg", None, None, &[]);
+        let root = dst.document_element().unwrap();
+        let mut cache = CompactImportCache::new();
+
+        // Sub-case A: single large attribute updated between 300 small imports.
+        let payload_len = 4096;
+        for i in 0..300 {
+            let val = format!("{i:04}{}", "A".repeat(payload_len - 4));
+            dst.set_attribute_compact(root, "big", None, None, &val)
+                .unwrap();
+            dst.import_subtree_with_ns_cached(&src, item, true, Some(root), &mut cache)
+                .unwrap();
+        }
+        assert!(matches!(dst.storage, DocStorage::Compact(_)));
+        let t = compact_tree(&dst);
+        assert!(
+            t.edit_str().len() <= payload_len + 16,
+            "edit_strings grew across imports: {} bytes",
+            t.edit_str().len()
+        );
+        assert!(
+            t.owned_strings.len() < 300 * 64,
+            "old edit values leaked into owned_strings: {} bytes",
+            t.owned_strings.len()
+        );
+        let expected_last = format!("{:04}{}", 299, "A".repeat(payload_len - 4));
+        assert_eq!(dst.get_attribute(root, "big"), Some(expected_last.as_str()));
+
+        // Sub-case B: two alternating large attributes between imports under a
+        // tight edit_limit that fits the live values but not uncollected history.
+        let mut dst2 = Document::create_compact_root_element("agg", None, None, &[]);
+        let root2 = dst2.document_element().unwrap();
+        let mut cache2 = CompactImportCache::new();
+        let edit_limit = 64 * 1024;
+        for i in 0..100 {
+            let va = format!("a{i:03}{}", "x".repeat(2048));
+            let vb = format!("b{i:03}{}", "y".repeat(2048));
+            let input = dst2.input;
+            compact_tree_mut(&mut dst2)
+                .set_attribute_compact_with_limits(
+                    root2.0,
+                    input,
+                    "a",
+                    None,
+                    None,
+                    &va,
+                    edit_limit,
+                    usize::MAX,
+                )
+                .unwrap();
+            dst2.import_subtree_with_ns_cached(&src, item, true, Some(root2), &mut cache2)
+                .unwrap();
+            let input = dst2.input;
+            compact_tree_mut(&mut dst2)
+                .set_attribute_compact_with_limits(
+                    root2.0,
+                    input,
+                    "b",
+                    None,
+                    None,
+                    &vb,
+                    edit_limit,
+                    usize::MAX,
+                )
+                .unwrap();
+        }
+        assert!(compact_tree(&dst2).edit_str().len() < edit_limit);
+        let last_a = format!("a099{}", "x".repeat(2048));
+        let last_b = format!("b099{}", "y".repeat(2048));
+        assert_eq!(dst2.get_attribute(root2, "a"), Some(last_a.as_str()));
+        assert_eq!(dst2.get_attribute(root2, "b"), Some(last_b.as_str()));
+
+        // Importing a compact document that has live strings in `edit_strings`
+        // (WholeOwned + SourceRange + PerString paths) preserves every attribute.
+        let mut third = Document::create_compact_root_element("wrap", None, None, &[]);
+        let wroot = third.document_element().unwrap();
+        let imported_whole = third
+            .import_subtree_with_ns(&dst2, root2, true, Some(wroot))
+            .unwrap();
+        assert_eq!(
+            third.get_attribute(imported_whole, "a"),
+            Some(last_a.as_str())
+        );
+        assert_eq!(
+            third.get_attribute(imported_whole, "b"),
+            Some(last_b.as_str())
+        );
+        // Also verify parsed source with an edited attribute (SourceRange path).
+        let mut parsed_src = Parser::new().parse("<s orig=\"1\"><c/></s>").unwrap();
+        let ps_root = parsed_src.document_element().unwrap();
+        parsed_src
+            .set_attribute_compact(ps_root, "edited", None, None, "from-edit-arena")
+            .unwrap();
+        let imported_src = third
+            .import_subtree_with_ns(&parsed_src, ps_root, true, Some(wroot))
+            .unwrap();
+        assert_eq!(third.get_attribute(imported_src, "orig"), Some("1"));
+        assert_eq!(
+            third.get_attribute(imported_src, "edited"),
+            Some("from-edit-arena")
+        );
+        // Materializing an element with edited attributes works too.
+        let elem = third.element(imported_whole).unwrap();
+        assert_eq!(elem.get_attribute("a"), Some(last_a.as_str()));
+        assert_eq!(elem.get_attribute("b"), Some(last_b.as_str()));
+        // Reparse round-trip check.
+        let xml_out = third.node_to_xml(wroot);
+        let reparsed = Parser::new().parse(&xml_out).unwrap();
+        assert_eq!(
+            reparsed.get_attribute(
+                reparsed.children(reparsed.document_element().unwrap())[0],
+                "a"
+            ),
+            Some(last_a.as_str())
+        );
+    }
+
+    #[test]
+    fn streaming_writer_bounds_large_cdata_comment_and_pi_sanitization() {
+        // PR #83 review (#4901016346): streaming fallback and compact writer
+        // must stream CDATA splitting, comment sanitization, and PI data
+        // sanitization directly without buffering a full-node copy.
+        struct MaxWrite {
+            out: Vec<u8>,
+            max: usize,
+            calls: usize,
+        }
+        impl std::io::Write for MaxWrite {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.max = self.max.max(buf.len());
+                self.calls += 1;
+                self.out.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut doc = Document::new();
+        let outer = doc.create_element(QName {
+            namespace_uri: Some(Cow::Borrowed("urn:outer")),
+            prefix: Some(Cow::Borrowed("o")),
+            local_name: Cow::Borrowed("outer"),
+        });
+        if let Some(NodeKind::Element(e)) = doc.node_kind_mut(outer) {
+            e.namespace_declarations
+                .push((Cow::Borrowed("o"), Cow::Borrowed("urn:outer")));
+        }
+        let root = doc.root();
+        doc.append_child(root, outer);
+        let inner = doc.create_element(QName::local("inner"));
+        doc.append_child(outer, inner);
+
+        let cdata_payload = format!("{}]]>\0{}", "c".repeat(120_000), "d".repeat(120_000));
+        let comment_payload = format!("{}--\u{FFFE}{}-", "m".repeat(120_000), "n".repeat(120_000));
+        let pi_payload = format!("{}?>\x01{}", "p".repeat(120_000), "q".repeat(120_000));
+        let cdata_node = doc.create_cdata(cdata_payload);
+        let comment_node = doc.create_comment(comment_payload);
+        let pi_node = doc.create_processing_instruction("target", Some(pi_payload.into()));
+        doc.append_child(inner, cdata_node);
+        doc.append_child(inner, comment_node);
+        doc.append_child(inner, pi_node);
+
+        let opts = XmlWriteOptions::compact();
+        for ascii in [false, true] {
+            let mut expected = Vec::new();
+            doc.write_node_standalone_bytes(inner, &opts, ascii, &mut expected);
+            let mut sink = MaxWrite {
+                out: Vec::new(),
+                max: 0,
+                calls: 0,
+            };
+            doc.write_node_standalone_to_writer(inner, &opts, ascii, &mut sink)
+                .unwrap();
+            assert_eq!(sink.out, expected, "ascii={ascii}");
+            assert!(
+                sink.max <= STREAM_CHUNK_FLUSH_BYTES + STREAM_MAX_STR_SLICE * 6 + 64,
+                "ascii={ascii}: chunk {} exceeded streaming bound",
+                sink.max
+            );
+            assert!(
+                sink.calls >= 8,
+                "ascii={ascii}: expected multiple streamed chunks, got {}",
+                sink.calls
+            );
+            // Output must be well-formed XML (no unsplit `]]>`, `--`, `?>`).
+            let text = std::str::from_utf8(&sink.out).unwrap();
+            Parser::new().parse(text).unwrap();
+        }
+    }
+
+    #[test]
+    fn parallel_serializers_bound_wave_child_id_collection() {
+        // PR #83 review (#4901016360): parallel serializers must collect child
+        // IDs one bounded wave at a time via a sibling cursor rather than
+        // collecting every direct child ID upfront.
+        let count = PARALLEL_MAX_WAVE_CHILDREN + 1500;
+        let mut xml = String::with_capacity(count * 16 + 16);
+        xml.push_str("<r>");
+        for i in 0..count {
+            xml.push_str(&format!("<c i=\"{i}\"/>"));
+        }
+        xml.push_str("</r>");
+        let doc = Parser::new().parse(&xml).unwrap();
+        let root = doc.document_element().unwrap();
+        let t = compact_tree(&doc);
+        let opts = XmlWriteOptions::compact();
+
+        let mut serial = Vec::new();
+        doc.write_compact_subtree_bytes_fast(t, root.0 as u32, &mut serial, &opts, &[], false);
+
+        // 1. Parallel bytes path with a huge wave target (so only
+        //    PARALLEL_MAX_WAVE_CHILDREN caps the wave vector).
+        TEST_SERIALIZE_PEAK_WAVE_LEN.with(|c| c.set(0));
+        let mut par_bytes = Vec::new();
+        doc.write_compact_subtree_bytes_parallel(
+            t,
+            root.0 as u32,
+            &mut par_bytes,
+            &opts,
+            &[],
+            false,
+            1 << 30,
+            4,
+        );
+        let peak_bytes = TEST_SERIALIZE_PEAK_WAVE_LEN.with(|c| c.get());
+        assert_eq!(par_bytes, serial);
+        assert!(peak_bytes > 0);
+        assert!(
+            peak_bytes <= PARALLEL_MAX_WAVE_CHILDREN,
+            "bytes serializer collected {peak_bytes} IDs in one wave (> {PARALLEL_MAX_WAVE_CHILDREN})"
+        );
+
+        // 2. Parallel streaming writer path.
+        TEST_SERIALIZE_PEAK_WAVE_LEN.with(|c| c.set(0));
+        let mut par_stream = Vec::new();
+        doc.write_compact_subtree_parallel_to_writer(
+            t,
+            root.0 as u32,
+            &opts,
+            &[],
+            false,
+            &mut par_stream,
+            4,
+        )
+        .unwrap();
+        let peak_stream = TEST_SERIALIZE_PEAK_WAVE_LEN.with(|c| c.get());
+        assert_eq!(par_stream, serial);
+        assert!(peak_stream > 0);
+        assert!(
+            peak_stream <= PARALLEL_MAX_WAVE_CHILDREN,
+            "streaming serializer collected {peak_stream} IDs in one wave (> {PARALLEL_MAX_WAVE_CHILDREN})"
+        );
+    }
+
+    #[test]
+    fn parallel_bytes_serializer_falls_back_serially_when_worker_spawn_fails() {
+        // PR #83 review (#4901016373): if the OS refuses to create a worker
+        // thread, `write_compact_subtree_bytes_parallel` must not panic and
+        // must replay unstarted chunks serially in exact document order.
+        let mut xml = String::from("<r xmlns:n=\"urn:n\">");
+        for i in 0..320 {
+            if i == 77 {
+                xml.push_str(&format!("<big>{}</big>", "z".repeat(40_000)));
+            } else {
+                xml.push_str(&format!("<n:e i=\"{i}\">Å{i}</n:e>"));
+            }
+        }
+        xml.push_str("</r>");
+        let doc = Parser::new().parse(&xml).unwrap();
+        let root = doc.document_element().unwrap();
+        let t = compact_tree(&doc);
+        let opts = XmlWriteOptions::compact();
+
+        for ascii in [false, true] {
+            let mut serial = Vec::new();
+            doc.write_compact_subtree_bytes_fast(t, root.0 as u32, &mut serial, &opts, &[], ascii);
+            for budget in [0usize, 1, 2, 4] {
+                let _guard = SerializeSpawnBudgetGuard::new(budget);
+                let mut out = Vec::new();
+                doc.write_compact_subtree_bytes_parallel(
+                    t,
+                    root.0 as u32,
+                    &mut out,
+                    &opts,
+                    &[],
+                    ascii,
+                    8 * 1024,
+                    4,
+                );
+                assert_eq!(
+                    out, serial,
+                    "spawn failure fallback mismatch (ascii={ascii}, budget={budget})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_writer_serializer_falls_back_serially_when_worker_spawn_fails() {
+        // PR #83 review (#4901016382): if the OS refuses to create a worker
+        // thread, `write_compact_subtree_parallel_to_writer` must not panic
+        // and must stream unstarted chunks directly in exact document order.
+        struct MaxWrite {
+            out: Vec<u8>,
+            max: usize,
+        }
+        impl std::io::Write for MaxWrite {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.max = self.max.max(buf.len());
+                self.out.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut xml = String::from("<r xmlns:n=\"urn:n\">");
+        for i in 0..320 {
+            if i == 111 {
+                xml.push_str(&format!("<big>{}</big>", "q".repeat(120_000)));
+            } else {
+                xml.push_str(&format!("<n:e i=\"{i}\">é{i}</n:e>"));
+            }
+        }
+        xml.push_str("</r>");
+        let doc = Parser::new().parse(&xml).unwrap();
+        let root = doc.document_element().unwrap();
+        let t = compact_tree(&doc);
+        let opts = XmlWriteOptions::compact();
+
+        for ascii in [false, true] {
+            let mut serial = Vec::new();
+            doc.write_compact_subtree_bytes_fast(t, root.0 as u32, &mut serial, &opts, &[], ascii);
+            for budget in [0usize, 1, 2, 4] {
+                let _guard = SerializeSpawnBudgetGuard::new(budget);
+                let mut sink = MaxWrite {
+                    out: Vec::new(),
+                    max: 0,
+                };
+                doc.write_compact_subtree_parallel_to_writer(
+                    t,
+                    root.0 as u32,
+                    &opts,
+                    &[],
+                    ascii,
+                    &mut sink,
+                    4,
+                )
+                .unwrap();
+                assert_eq!(
+                    sink.out, serial,
+                    "streaming spawn failure fallback mismatch (ascii={ascii}, budget={budget})"
+                );
+                assert!(
+                    sink.max <= PARALLEL_WORKER_HARD_CAP,
+                    "write {} exceeded worker hard cap (budget={budget})",
+                    sink.max
+                );
+            }
+        }
     }
 }

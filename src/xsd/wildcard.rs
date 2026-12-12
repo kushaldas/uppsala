@@ -146,6 +146,7 @@ pub(super) fn intersect_namespace_constraints(
 /// Used when computing the effective wildcard for complex type extensions —
 /// the derived type's wildcard is unioned with the base type's wildcard.
 /// Falls back to `Any` for combinations that don't have a more specific result.
+#[cfg(test)]
 pub(super) fn union_namespace_constraints(
     a: &NamespaceConstraint,
     b: &NamespaceConstraint,
@@ -271,6 +272,7 @@ fn finite_namespaces(constraint: &NamespaceConstraint) -> Option<Vec<Option<Stri
     }
 }
 
+#[cfg(test)]
 fn finite_includes_local(constraint: &NamespaceConstraint) -> bool {
     finite_namespaces(constraint).is_some_and(|namespaces| namespaces.contains(&None))
 }
@@ -344,10 +346,12 @@ fn any_except_constraint(excluded: Vec<String>) -> NamespaceConstraint {
     }
 }
 
+#[cfg(test)]
 fn common_exclusions(a: &[String], b: &[String]) -> Vec<String> {
     a.iter().filter(|u| b.contains(u)).cloned().collect()
 }
 
+#[cfg(test)]
 fn union_other_with_finite(
     excluded: &Option<String>,
     finite: Vec<Option<String>>,
@@ -378,6 +382,7 @@ fn union_other_with_finite(
     }
 }
 
+#[cfg(test)]
 fn union_notlocal_with_finite(finite: Vec<Option<String>>) -> NamespaceConstraint {
     if finite.contains(&None) {
         NamespaceConstraint::Any
@@ -386,6 +391,7 @@ fn union_notlocal_with_finite(finite: Vec<Option<String>>) -> NamespaceConstrain
     }
 }
 
+#[cfg(test)]
 fn union_not_with_finite(excluded: &[String], finite: Vec<Option<String>>) -> NamespaceConstraint {
     let includes_local = finite.contains(&None);
     let mut reduced = excluded.to_vec();
@@ -399,6 +405,7 @@ fn union_not_with_finite(excluded: &[String], finite: Vec<Option<String>>) -> Na
     }
 }
 
+#[cfg(test)]
 fn union_any_except_with_finite(
     excluded: &[String],
     finite: Vec<Option<String>>,
