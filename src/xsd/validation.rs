@@ -11,7 +11,7 @@
 //! - Substitution group matching for element declarations
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::dom::{Document, NodeId, NodeKindTag};
 use crate::error::ValidationError;
@@ -60,6 +60,18 @@ fn with_element_text<R>(doc: &Document, node: NodeId, f: impl FnOnce(&str) -> R)
 /// Minimum number of matched sibling elements before spawning parallel workers.
 const PARALLEL_VALIDATE_THRESHOLD: usize = 64;
 
+/// Worker threads used for parallel sibling validation (1..=4), queried from
+/// the OS once per process rather than once per validated batch.
+fn validation_worker_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+    })
+}
+
 /// Result of resolving an `xsi:type` attribute on an element.
 ///
 /// When an instance element carries `xsi:type`, the validator resolves it to one of:
@@ -79,41 +91,30 @@ impl XsdValidator {
     /// Precompute per-`ComplexTypeDef` inheritance caches and zero-allocation
     /// local-name lookup indices once at the end of schema construction.
     pub(super) fn finalize_validation_caches(&mut self) {
-        // Phase 1: populate inline complex-type caches inside named types first
-        // so that cloned `effective_particles` inherit populated inline caches.
-        let type_keys: Vec<(Option<String>, String)> = self.types.keys().cloned().collect();
-        let types_snapshot = self.types.clone();
-
-        for key in &type_keys {
-            if let Some(TypeDef::Complex(ct)) = self.types.get_mut(key) {
-                Self::populate_inline_caches_in_content_model_with_types(
-                    &mut ct.content,
-                    &types_snapshot,
-                );
+        // Phase 1: (re)build the cache of every named complex type, base types
+        // first. Resolution is iterative and each cache shares its inherited
+        // attributes and particles with its base type's cache.
+        for td in self.types.values_mut() {
+            if let TypeDef::Complex(ct) = td {
+                ct.cache = OnceLock::new();
+            }
+        }
+        for td in self.types.values() {
+            if let TypeDef::Complex(ct) = td {
+                Self::complex_type_cache(ct, &self.types, true);
             }
         }
 
-        // Phase 2: compute and attach caches for every named ComplexTypeDef.
-        let mut computed: Vec<((Option<String>, String), ComplexTypeCache)> =
-            Vec::with_capacity(type_keys.len());
-        for key in &type_keys {
-            if let Some(TypeDef::Complex(ct)) = self.types.get(key) {
-                computed.push((key.clone(), self.build_complex_type_cache(ct)));
+        // Phase 2: attach caches to the inline complex types nested in named
+        // types and in global elements. Inline types are `Arc`-shared with the
+        // particle lists built in phase 1, so those see the caches too.
+        for td in self.types.values() {
+            if let TypeDef::Complex(ct) = td {
+                Self::populate_inline_caches_in_content_model(&ct.content, &self.types);
             }
         }
-        for (key, cache) in computed {
-            if let Some(TypeDef::Complex(ct)) = self.types.get_mut(&key) {
-                ct.cache = Some(Arc::new(cache));
-            }
-        }
-
-        // Phase 3: populate inline complex-type caches inside global elements.
-        let types_snapshot2 = self.types.clone();
-        for decl in self.elements.values_mut() {
-            Self::populate_inline_caches_in_type_ref_with_types(
-                &mut decl.type_ref,
-                &types_snapshot2,
-            );
+        for decl in self.elements.values() {
+            Self::populate_inline_caches_in_type_ref(&decl.type_ref, &self.types);
         }
 
         // Phase 4: build zero-allocation local-name lookup tables.
@@ -159,70 +160,233 @@ impl XsdValidator {
         }
     }
 
-    fn build_complex_type_cache(&self, ct: &ComplexTypeDef) -> ComplexTypeCache {
-        Self::build_complex_type_cache_with_types(ct, &self.types)
-    }
-
-    fn build_complex_type_cache_with_types(
+    /// Return `ct`'s validation cache, building it (and, base types first,
+    /// the cache of every not-yet-cached type it derives from) when missing.
+    ///
+    /// The derivation chain is walked with an explicit stack, so a long chain
+    /// cannot overflow the call stack, and each type's cache is derived from
+    /// its base type's finished cache instead of re-walking the chain. With
+    /// `store`, every cache built is attached to its type.
+    fn complex_type_cache(
         ct: &ComplexTypeDef,
         types: &HashMap<(Option<String>, String), TypeDef>,
+        store: bool,
+    ) -> Arc<ComplexTypeCache> {
+        if let Some(cache) = ct.cache.get() {
+            return Arc::clone(cache);
+        }
+
+        // Walk up to the first cached (or root) type, recording the path.
+        let mut path: Vec<&ComplexTypeDef> = vec![ct];
+        let mut on_path: HashSet<*const ComplexTypeDef> = HashSet::new();
+        on_path.insert(ct as *const ComplexTypeDef);
+        let mut base: Option<(&ComplexTypeDef, Arc<ComplexTypeCache>)> = None;
+        let mut has_cycle = false;
+        while let Some(base_key) = &path[path.len() - 1].base_type {
+            let Some(TypeDef::Complex(base_ct)) = types.get(base_key) else {
+                break;
+            };
+            if let Some(cache) = base_ct.cache.get() {
+                has_cycle = cache.has_cycle;
+                base = Some((base_ct, Arc::clone(cache)));
+                break;
+            }
+            if !on_path.insert(base_ct as *const ComplexTypeDef) {
+                has_cycle = true;
+                break;
+            }
+            path.push(base_ct);
+        }
+
+        // Build the caches back down the path, base types first.
+        for &cur in path.iter().rev() {
+            let cache = Arc::new(if has_cycle {
+                // Validation stops at the cycle error and reads nothing else.
+                ComplexTypeCache {
+                    has_cycle: true,
+                    effective_attributes: SegList::root(Vec::new()),
+                    has_required_attr: false,
+                    effective_wildcard: None,
+                    effective_particles: None,
+                    own_sequence: OnceLock::new(),
+                }
+            } else {
+                Self::derive_complex_type_cache(cur, base.as_ref().map(|(c, k)| (*c, &**k)))
+            });
+            if store {
+                let _ = cur.cache.set(Arc::clone(&cache));
+            }
+            base = Some((cur, cache));
+        }
+        match base {
+            Some((_, cache)) => cache,
+            None => unreachable!("the derivation path always holds `ct`"),
+        }
+    }
+
+    /// Build the cache of a complex type from the finished cache of its
+    /// complex base type (`None` when it has no complex base type).
+    fn derive_complex_type_cache(
+        ct: &ComplexTypeDef,
+        base: Option<(&ComplexTypeDef, &ComplexTypeCache)>,
     ) -> ComplexTypeCache {
-        let has_cycle = Self::has_complex_derivation_cycle_in(ct, types);
-        let effective_attributes = Self::compute_effective_attributes_in(ct, types);
-        let has_required_attr = effective_attributes.iter().any(|a| a.required);
-        let effective_wildcard = Self::compute_effective_wildcard_in(ct, types);
-        let effective_particles = Self::compute_effective_particles_in(ct, types);
+        // Attribute wildcard: for extension, the union of the base type's
+        // effective wildcard and this type's own; otherwise just its own.
+        let effective_wildcard = if ct.derived_by_extension == Some(true) {
+            let base_wildcard = base.and_then(|(_, c)| c.effective_wildcard.clone());
+            match (base_wildcard, &ct.attribute_wildcard) {
+                (Some(base_wc), Some(derived_wc)) => Some(Arc::new(base_wc.union(derived_wc))),
+                (Some(base_wc), None) => Some(base_wc),
+                (None, Some(derived_wc)) => Some(Arc::new(derived_wc.clone())),
+                (None, None) => None,
+            }
+        } else {
+            ct.attribute_wildcard.clone().map(Arc::new)
+        };
+
+        // Attribute declarations are namespace-aware: merge and override by
+        // expanded name, not local name, so declarations that share a local
+        // name across namespaces are kept distinct.
+        let same_expanded_name =
+            |a: &AttributeDecl, b: &AttributeDecl| a.name == b.name && a.namespace == b.namespace;
+        let base_attrs = base
+            .map(|(_, c)| (&c.effective_attributes, c.has_required_attr))
+            .filter(|(attrs, _)| !attrs.is_empty());
+        let (effective_attributes, has_required_attr) = match (base_attrs, ct.derived_by_extension)
+        {
+            // Not derived, or nothing inherited: just the type's own attributes.
+            (None, _) | (_, None) => (
+                SegList::root(ct.attributes.clone()),
+                ct.attributes.iter().any(|a| a.required),
+            ),
+            // Extension: the base attributes (shared) + new derived attributes.
+            (Some((base_list, base_required)), Some(true)) => {
+                let inherited = base_list.segments();
+                let mut added: Vec<AttributeDecl> = Vec::new();
+                for attr in &ct.attributes {
+                    if !inherited.iter().any(|a| same_expanded_name(a, attr))
+                        && !added.iter().any(|a| same_expanded_name(a, attr))
+                    {
+                        added.push(attr.clone());
+                    }
+                }
+                let required = base_required || added.iter().any(|a| a.required);
+                (SegList::extend(base_list, added), required)
+            }
+            // Restriction: start with base attributes, then apply overrides.
+            // Attributes explicitly declared in the restriction replace base
+            // attributes; `use="prohibited"` removes the attribute.
+            (Some((base_list, _)), Some(false)) => {
+                let mut result: Vec<AttributeDecl> = Vec::new();
+                for base_attr in base_list.segments().iter() {
+                    let override_attr = ct
+                        .attributes
+                        .iter()
+                        .find(|a| same_expanded_name(a, base_attr));
+                    if let Some(oa) = override_attr {
+                        if !oa.prohibited {
+                            result.push(oa.clone());
+                        }
+                    } else {
+                        // Not mentioned in restriction: inherit from base
+                        result.push(base_attr.clone());
+                    }
+                }
+                // Also add any new attributes from the restriction that aren't
+                // in base (unusual but technically possible).
+                for attr in &ct.attributes {
+                    if !attr.prohibited && !result.iter().any(|a| same_expanded_name(a, attr)) {
+                        result.push(attr.clone());
+                    }
+                }
+                let required = result.iter().any(|a| a.required);
+                (SegList::root(result), required)
+            }
+        };
+
+        // Effective content model of an extension of a sequence (or empty)
+        // base: the base type's particles (shared) followed by this type's
+        // own. `None` if the type is not an extension or cannot be merged.
+        let effective_particles = (|| {
+            if ct.derived_by_extension != Some(true) {
+                return None;
+            }
+            let (base_ct, base_cache) = base?;
+            let base_particles = match &base_cache.effective_particles {
+                Some(merged) => Arc::clone(merged),
+                // No further merging needed: the base type's own particles.
+                None => base_cache
+                    .own_sequence
+                    .get_or_init(|| match &base_ct.content {
+                        ContentModel::Sequence(particles, _, _) => {
+                            Some(SegList::root(particles.clone()))
+                        }
+                        ContentModel::Empty => Some(SegList::root(Vec::new())),
+                        _ => None, // Can't merge non-sequence base content
+                    })
+                    .clone()?,
+            };
+            let own_particles = match &ct.content {
+                ContentModel::Sequence(particles, _, _) => particles.clone(),
+                ContentModel::Empty => Vec::new(),
+                _ => return None,
+            };
+            Some(SegList::extend(&base_particles, own_particles))
+        })();
+
         ComplexTypeCache {
-            has_cycle,
+            has_cycle: false,
             effective_attributes,
             has_required_attr,
             effective_wildcard,
             effective_particles,
+            own_sequence: OnceLock::new(),
         }
     }
 
-    fn populate_inline_caches_in_type_ref_with_types(
-        type_ref: &mut TypeRef,
+    fn populate_inline_caches_in_type_ref(
+        type_ref: &TypeRef,
         types: &HashMap<(Option<String>, String), TypeDef>,
     ) {
         if let TypeRef::Inline(td) = type_ref {
-            if let TypeDef::Complex(ct) = Arc::make_mut(td) {
-                Self::populate_inline_caches_in_content_model_with_types(&mut ct.content, types);
-                ct.cache = Some(Arc::new(Self::build_complex_type_cache_with_types(
-                    ct, types,
-                )));
+            if let TypeDef::Complex(ct) = &**td {
+                if ct.cache.get().is_some() {
+                    return; // shared inline type already visited
+                }
+                Self::complex_type_cache(ct, types, true);
+                Self::populate_inline_caches_in_content_model(&ct.content, types);
             }
         }
     }
 
-    fn populate_inline_caches_in_content_model_with_types(
-        content: &mut ContentModel,
+    fn populate_inline_caches_in_content_model(
+        content: &ContentModel,
         types: &HashMap<(Option<String>, String), TypeDef>,
     ) {
         match content {
             ContentModel::Sequence(particles, _, _)
             | ContentModel::Choice(particles, _, _)
             | ContentModel::All(particles) => {
-                Self::populate_inline_caches_in_particles_with_types(particles, types);
+                Self::populate_inline_caches_in_particles(particles, types);
             }
             ContentModel::SimpleContent(tr) => {
-                Self::populate_inline_caches_in_type_ref_with_types(tr.as_mut(), types);
+                Self::populate_inline_caches_in_type_ref(tr, types);
             }
             ContentModel::Empty | ContentModel::Any => {}
         }
     }
 
-    fn populate_inline_caches_in_particles_with_types(
-        particles: &mut [Particle],
+    fn populate_inline_caches_in_particles(
+        particles: &[Particle],
         types: &HashMap<(Option<String>, String), TypeDef>,
     ) {
         for p in particles {
-            match &mut p.kind {
+            match &p.kind {
                 ParticleKind::Element(decl) => {
-                    Self::populate_inline_caches_in_type_ref_with_types(&mut decl.type_ref, types);
+                    Self::populate_inline_caches_in_type_ref(&decl.type_ref, types);
                 }
                 ParticleKind::Sequence(subs) | ParticleKind::Choice(subs) => {
-                    Self::populate_inline_caches_in_particles_with_types(subs, types);
+                    Self::populate_inline_caches_in_particles(subs, types);
                 }
                 ParticleKind::Any { .. } => {}
             }
@@ -649,223 +813,6 @@ impl XsdValidator {
         false
     }
 
-    /// Compute the effective attribute wildcard for a complex type.
-    ///
-    /// For types derived by extension, this is the union of the base type's
-    /// effective wildcard and the derived type's own wildcard.
-    /// For restriction types or types not derived, this is just the type's own wildcard.
-    fn compute_effective_wildcard_in(
-        ct: &ComplexTypeDef,
-        types: &HashMap<(Option<String>, String), TypeDef>,
-    ) -> Option<AttributeWildcard> {
-        Self::compute_effective_wildcard_inner(ct, types, &mut HashSet::new())
-    }
-
-    fn compute_effective_wildcard_inner(
-        ct: &ComplexTypeDef,
-        types: &HashMap<(Option<String>, String), TypeDef>,
-        seen: &mut HashSet<(Option<String>, String)>,
-    ) -> Option<AttributeWildcard> {
-        if ct.derived_by_extension == Some(true) {
-            // Get the base type's effective wildcard (recursively)
-            let base_wildcard = if let Some(ref base_key) = ct.base_type {
-                if !seen.insert(base_key.clone()) {
-                    return None;
-                }
-                if let Some(TypeDef::Complex(base_ct)) = types.get(base_key) {
-                    Self::compute_effective_wildcard_inner(base_ct, types, seen)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            // Union of base wildcard and derived wildcard
-            match (&base_wildcard, &ct.attribute_wildcard) {
-                (Some(base_wc), Some(derived_wc)) => Some(base_wc.union(derived_wc)),
-                (Some(base_wc), None) => Some(base_wc.clone()),
-                (None, Some(derived_wc)) => Some(derived_wc.clone()),
-                (None, None) => None,
-            }
-        } else {
-            // Restriction or not derived: use the type's own wildcard
-            ct.attribute_wildcard.clone()
-        }
-    }
-
-    /// Compute effective attributes for a complex type, including inherited attributes
-    /// from the base type chain.
-    ///
-    /// - **Extension**: base attributes + derived attributes (derived can add new ones)
-    /// - **Restriction**: derived attributes override base; attributes not mentioned in
-    ///   the restriction are inherited; prohibited attributes are removed
-    /// - **Not derived**: just the type's own attributes
-    fn compute_effective_attributes_in(
-        ct: &ComplexTypeDef,
-        types: &HashMap<(Option<String>, String), TypeDef>,
-    ) -> Vec<AttributeDecl> {
-        Self::compute_effective_attributes_inner(ct, types, &mut HashSet::new())
-    }
-
-    fn compute_effective_attributes_inner(
-        ct: &ComplexTypeDef,
-        types: &HashMap<(Option<String>, String), TypeDef>,
-        seen: &mut HashSet<(Option<String>, String)>,
-    ) -> Vec<AttributeDecl> {
-        // Get base type's effective attributes
-        let base_attrs = if let Some(ref base_key) = ct.base_type {
-            if !seen.insert(base_key.clone()) {
-                return Vec::new();
-            }
-            if let Some(TypeDef::Complex(base_ct)) = types.get(base_key) {
-                Self::compute_effective_attributes_inner(base_ct, types, seen)
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-
-        if base_attrs.is_empty() {
-            return ct.attributes.clone();
-        }
-
-        // Attribute declarations are namespace-aware: merge and override by
-        // expanded name, not local name, so declarations that share a local
-        // name across namespaces are kept distinct.
-        let same_expanded_name =
-            |a: &AttributeDecl, b: &AttributeDecl| a.name == b.name && a.namespace == b.namespace;
-
-        match ct.derived_by_extension {
-            Some(true) => {
-                // Extension: base attributes + derived attributes
-                let mut result = base_attrs;
-                for attr in &ct.attributes {
-                    if !result.iter().any(|a| same_expanded_name(a, attr)) {
-                        result.push(attr.clone());
-                    }
-                }
-                result
-            }
-            Some(false) => {
-                // Restriction: start with base attributes, then apply overrides
-                // Attributes explicitly declared in restriction replace base attrs.
-                // Attributes with use="prohibited" remove the attribute.
-                let mut result = Vec::new();
-                for base_attr in &base_attrs {
-                    // Check if the restriction overrides or prohibits this attribute
-                    let override_attr = ct
-                        .attributes
-                        .iter()
-                        .find(|a| same_expanded_name(a, base_attr));
-                    if let Some(oa) = override_attr {
-                        // Use the overridden version (but check if prohibited)
-                        if !oa.prohibited {
-                            result.push(oa.clone());
-                        }
-                        // If prohibited, skip it (don't add to result)
-                    } else {
-                        // Not mentioned in restriction: inherit from base
-                        result.push(base_attr.clone());
-                    }
-                }
-                // Also add any new attributes from restriction that aren't in base
-                // (unusual but technically possible)
-                for attr in &ct.attributes {
-                    if !attr.prohibited && !result.iter().any(|a| same_expanded_name(a, attr)) {
-                        result.push(attr.clone());
-                    }
-                }
-                result
-            }
-            None => {
-                // Not derived
-                ct.attributes.clone()
-            }
-        }
-    }
-
-    /// Compute the effective content model for a complex type, merging base type
-    /// particles for extension types.
-    ///
-    /// For a type derived by extension from another complex type with a sequence
-    /// content model, the effective content is the base type's particles followed
-    /// by the extension's particles. This recursively walks the extension chain.
-    ///
-    /// Returns `None` if the type is not an extension or cannot be merged.
-    fn compute_effective_particles_in(
-        ct: &ComplexTypeDef,
-        types: &HashMap<(Option<String>, String), TypeDef>,
-    ) -> Option<Vec<Particle>> {
-        Self::compute_effective_particles_inner(ct, types, &mut HashSet::new())
-    }
-
-    fn compute_effective_particles_inner(
-        ct: &ComplexTypeDef,
-        types: &HashMap<(Option<String>, String), TypeDef>,
-        seen: &mut HashSet<(Option<String>, String)>,
-    ) -> Option<Vec<Particle>> {
-        if ct.derived_by_extension != Some(true) {
-            return None;
-        }
-        let (base_ns, base_name) = ct.base_type.as_ref()?;
-        let key = (base_ns.clone(), base_name.clone());
-        if !seen.insert(key.clone()) {
-            return None;
-        }
-        let base_type = types.get(&key)?;
-        if let TypeDef::Complex(base_ct) = base_type {
-            // Recursively get the base type's effective particles
-            let base_particles = if let Some(recursive) =
-                Self::compute_effective_particles_inner(base_ct, types, seen)
-            {
-                recursive
-            } else {
-                // No further merging needed, just get the base type's own particles
-                match &base_ct.content {
-                    ContentModel::Sequence(particles, _, _) => particles.clone(),
-                    ContentModel::Empty => Vec::new(),
-                    _ => return None, // Can't merge non-sequence base content
-                }
-            };
-
-            // Get the extension's own particles
-            let ext_particles = match &ct.content {
-                ContentModel::Sequence(particles, _, _) => particles.clone(),
-                ContentModel::Empty => Vec::new(),
-                _ => return None,
-            };
-
-            // Merge: base particles followed by extension particles
-            let mut merged = base_particles;
-            merged.extend(ext_particles);
-            Some(merged)
-        } else {
-            None
-        }
-    }
-
-    fn has_complex_derivation_cycle_in(
-        ct: &ComplexTypeDef,
-        types: &HashMap<(Option<String>, String), TypeDef>,
-    ) -> bool {
-        let mut seen = HashSet::new();
-        let mut current = ct;
-
-        while let Some(base_key) = &current.base_type {
-            if !seen.insert(base_key.clone()) {
-                return true;
-            }
-            match types.get(base_key) {
-                Some(TypeDef::Complex(base_ct)) => current = base_ct,
-                _ => return false,
-            }
-        }
-
-        false
-    }
-
     /// Validate a single element against its element declaration.
     ///
     /// This is the main per-element validation entry point. It handles:
@@ -1195,10 +1142,10 @@ impl XsdValidator {
         // Use precomputed schema cache when available; compute dynamically only
         // for uncached test-constructed ComplexTypeDefs.
         let fallback_cache;
-        let cache: &ComplexTypeCache = match ct.cache.as_deref() {
+        let cache: &ComplexTypeCache = match ct.cache.get() {
             Some(c) => c,
             None => {
-                fallback_cache = self.build_complex_type_cache(ct);
+                fallback_cache = Self::complex_type_cache(ct, &self.types, false);
                 &fallback_cache
             }
         };
@@ -1212,13 +1159,13 @@ impl XsdValidator {
             return;
         }
 
-        let effective_attrs = &cache.effective_attributes;
-        let effective_wildcard = cache.effective_wildcard.as_ref();
+        let effective_attrs = &*cache.effective_attributes;
+        let effective_wildcard = cache.effective_wildcard.as_deref();
 
         // Single-pass zero-materialization attribute validation.
         if !doc.has_attributes(node) {
             if cache.has_required_attr {
-                for attr_decl in effective_attrs {
+                effective_attrs.for_each_indexed(|_, attr_decl| {
                     if attr_decl.required {
                         let display = attr_decl
                             .namespace
@@ -1231,7 +1178,7 @@ impl XsdValidator {
                             column: Some(doc.node_column(node)),
                         });
                     }
-                }
+                });
             }
         } else {
             let mut found_mask: u64 = 0;
@@ -1248,9 +1195,7 @@ impl XsdValidator {
                 // that explicitly declare e.g. `p:xmlns` or `xsi:schemaLocation`
                 // enforce required presence and datatype validation.
                 if let Some((idx, attr_decl)) = effective_attrs
-                    .iter()
-                    .enumerate()
-                    .find(|(_, ad)| attr_parts_match_decl(attr_ns, attr_local, ad))
+                    .find_indexed(|ad| attr_parts_match_decl(attr_ns, attr_local, ad))
                 {
                     if idx < 64 {
                         found_mask |= 1u64 << idx;
@@ -1333,9 +1278,9 @@ impl XsdValidator {
 
             if cache.has_required_attr {
                 let mut missing: Vec<ValidationError> = Vec::new();
-                for (idx, attr_decl) in effective_attrs.iter().enumerate() {
+                effective_attrs.for_each_indexed(|idx, attr_decl| {
                     if !attr_decl.required {
-                        continue;
+                        return;
                     }
                     let present = if idx < 64 {
                         (found_mask & (1u64 << idx)) != 0
@@ -1354,7 +1299,7 @@ impl XsdValidator {
                             column: Some(doc.node_column(node)),
                         });
                     }
-                }
+                });
                 if !missing.is_empty() {
                     errors.splice(errors_before_attrs..errors_before_attrs, missing);
                 }
@@ -1397,16 +1342,33 @@ impl XsdValidator {
 
         // For extension types, use the precomputed merged particles
         if let Some(ref merged_particles) = cache.effective_particles {
-            let consumed = self.validate_sequence(
-                doc,
-                &child_elements,
-                merged_particles,
-                1,
-                &MaxOccurs::Bounded(1),
-                node,
-                errors,
-                allow_parallel,
-            );
+            let consumed = match merged_particles.as_slice() {
+                Some(particles) => self.validate_sequence(
+                    doc,
+                    &child_elements,
+                    particles,
+                    1,
+                    &MaxOccurs::Bounded(1),
+                    node,
+                    errors,
+                    allow_parallel,
+                ),
+                // Inherited particles are shared with the base types: walk
+                // the segments in place instead of flattening them.
+                None => {
+                    let segments = merged_particles.segments();
+                    self.validate_sequence_over(
+                        doc,
+                        &child_elements,
+                        segments.iter(),
+                        1,
+                        &MaxOccurs::Bounded(1),
+                        node,
+                        errors,
+                        allow_parallel,
+                    )
+                }
+            };
             for &remaining in &child_elements[consumed..] {
                 if let Some((_, _, local)) = doc.element_qname_parts(remaining) {
                     errors.push(ValidationError {
@@ -1615,10 +1577,7 @@ impl XsdValidator {
             }
             return;
         }
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 4);
+        let n_threads = validation_worker_threads();
         if n_threads < 2 {
             for &(child, decl) in jobs {
                 self.validate_element(doc, child, decl, errors);
@@ -1650,6 +1609,7 @@ impl XsdValidator {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn validate_sequence(
         &self,
         doc: &Document,
@@ -1661,6 +1621,36 @@ impl XsdValidator {
         errors: &mut Vec<ValidationError>,
         allow_parallel: bool,
     ) -> usize {
+        self.validate_sequence_over(
+            doc,
+            children,
+            particles.iter(),
+            compositor_min,
+            compositor_max,
+            parent,
+            errors,
+            allow_parallel,
+        )
+    }
+
+    /// `validate_sequence` over any re-iterable run of particles, so the
+    /// merged content of an extension type can be validated straight from the
+    /// particle segments it shares with its base types.
+    #[allow(clippy::too_many_arguments)]
+    fn validate_sequence_over<'p, I>(
+        &'p self,
+        doc: &Document,
+        children: &[NodeId],
+        particles: I,
+        compositor_min: u64,
+        compositor_max: &MaxOccurs,
+        parent: NodeId,
+        errors: &mut Vec<ValidationError>,
+        allow_parallel: bool,
+    ) -> usize
+    where
+        I: Iterator<Item = &'p Particle> + Clone,
+    {
         let max_reps = match compositor_max {
             MaxOccurs::Bounded(n) => *n,
             MaxOccurs::Unbounded => u64::MAX,
@@ -1672,7 +1662,7 @@ impl XsdValidator {
         'outer: while seq_reps < max_reps {
             let start_idx = child_idx;
 
-            for particle in particles {
+            for particle in particles.clone() {
                 let mut count = 0u64;
                 let max = match particle.max_occurs {
                     MaxOccurs::Bounded(n) => n,
@@ -1922,7 +1912,10 @@ impl XsdValidator {
             let mut child_idx = 0usize;
             let mut choice_reps = 0u64;
             let mut jobs: Vec<(NodeId, &ElementDecl)> = Vec::with_capacity(children.len());
-            let mut structural_errors: Vec<ValidationError> = Vec::new();
+            // Structural errors, each tagged with the number of jobs matched
+            // before it so it is reported exactly where serial validation
+            // would report it: after the errors of those children.
+            let mut structural_errors: Vec<(usize, ValidationError)> = Vec::new();
 
             while choice_reps < max_reps && child_idx < children.len() {
                 let current_child = children[child_idx];
@@ -1966,14 +1959,17 @@ impl XsdValidator {
                             }
                         }
                         if count < p.min_occurs as usize {
-                            structural_errors.push(ValidationError {
-                                message: format!(
-                                    "Expected at least {} occurrence(s) of element '{}' in choice, found {}",
-                                    p.min_occurs, decl.name, count
-                                ),
-                                line: Some(doc.node_line(current_child)),
-                                column: Some(doc.node_column(current_child)),
-                            });
+                            structural_errors.push((
+                                jobs.len(),
+                                ValidationError {
+                                    message: format!(
+                                        "Expected at least {} occurrence(s) of element '{}' in choice, found {}",
+                                        p.min_occurs, decl.name, count
+                                    ),
+                                    line: Some(doc.node_line(current_child)),
+                                    column: Some(doc.node_column(current_child)),
+                                },
+                            ));
                         }
                         matched_any = true;
                         break;
@@ -1982,22 +1978,32 @@ impl XsdValidator {
                 if !matched_any {
                     let nullable = particles.iter().any(Self::particle_is_nullable);
                     if choice_reps < compositor_min && !nullable {
-                        structural_errors.push(ValidationError {
-                            message: format!(
-                                "Element '{}' does not match any choice alternative",
-                                elem_local
-                            ),
-                            line: Some(doc.node_line(current_child)),
-                            column: Some(doc.node_column(current_child)),
-                        });
+                        structural_errors.push((
+                            jobs.len(),
+                            ValidationError {
+                                message: format!(
+                                    "Element '{}' does not match any choice alternative",
+                                    elem_local
+                                ),
+                                line: Some(doc.node_line(current_child)),
+                                column: Some(doc.node_column(current_child)),
+                            },
+                        ));
                     }
                     break;
                 }
                 choice_reps += 1;
             }
 
-            self.validate_matched_batch(doc, &jobs, errors, true);
-            errors.extend(structural_errors);
+            // Validate the matched children in batches split at each
+            // structural error (none in a valid document: one batch).
+            let mut validated = 0usize;
+            for (at, error) in structural_errors {
+                self.validate_matched_batch(doc, &jobs[validated..at], errors, true);
+                validated = at;
+                errors.push(error);
+            }
+            self.validate_matched_batch(doc, &jobs[validated..], errors, true);
 
             if choice_reps < compositor_min && child_idx == 0 && errors.is_empty() {
                 let nullable = particles.iter().any(Self::particle_is_nullable);

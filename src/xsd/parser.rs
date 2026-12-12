@@ -725,7 +725,7 @@ pub(super) fn parse_complex_type(
         block_restriction: block_rst,
         group_ref,
         attribute_group_refs,
-        cache: None,
+        cache: std::sync::OnceLock::new(),
     }))
 }
 

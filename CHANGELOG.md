@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.3] - 2026-12-13
+
+### Added
+
+- Add `Document::set_attribute_compact` and
+  `Document::remove_attribute_compact` so unnamespaced attribute updates and
+  removals stay in compact storage without promoting large parsed documents to
+  `Mutable`. Source positions of other nodes are preserved, and repeated edits
+  keep storage bounded: replaced values reuse their own bytes, and abandoned
+  bytes and attribute slots are compacted once they dominate and before
+  compact overflow is reported.
+- Add `CompactImportCache`, `Document::import_subtree_with_ns_cached`,
+  `Document::reserve_for_compact_imports`, and
+  `Document::compact_import_size_hint` for bulk compact subtree imports with
+  cached namespace interning and single-allocation reservation.
+- Add `Document::write_node_standalone_to_writer` to stream standalone node
+  serialization into any `std::io::Write` sink in bounded chunks, including
+  the root start tag and inherited namespace declarations.
+
+### Changed
+
+- Speed up XSD validation of large documents: per-complex-type attributes,
+  wildcards, and particles are resolved once at schema build time, validation
+  reads compact trees without materializing nodes, and large runs of sibling
+  elements are validated on up to 4 threads with errors reported in the same
+  order as serial validation.
+- Build XSD complex-type caches iteratively in dependency order and share
+  inherited attributes and particles with the base type, so a long derivation
+  chain neither overflows the stack nor retains quadratic copies.
+- Return `Cow<str>` from XSD whitespace normalization and scan
+  `xs:base64Binary` / `xs:hexBinary` values without allocating.
+- Serialize large compact non-indented elements in
+  `Document::write_node_standalone_bytes` on up to 4 threads, in bounded waves
+  that produce byte-identical output without holding a second full copy of the
+  document.
+- Check the sibling count before considering parallel serialization and query
+  OS parallelism once per process, so serializing many small subtrees of a
+  large document pays no per-call overhead.
+- Skip redundant namespace-repair and node-counting walks when importing a
+  self-contained compact root, and count only live attribute records before
+  rejecting an import at the attribute arena limit.
+
+### Fixed
+
+- Match explicitly declared attributes such as `p:xmlns` and
+  `xsi:schemaLocation` against their schema declarations before applying the
+  namespace-declaration and `xsi:*` exemptions, so required presence and
+  datatype are enforced.
+
 ## [0.12.2] - 2026-12-05
 
 ### Added

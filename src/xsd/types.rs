@@ -8,7 +8,7 @@
 //! parsing (builder/parser) through validation.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::wildcard::{
     intersect_namespace_constraints, stricter_process_contents, union_namespace_constraints,
@@ -294,16 +294,203 @@ pub(crate) struct ModelGroupDef {
     pub(super) content: ContentModel,
 }
 
+/// Number of list segments [`Segs`] holds without a heap allocation; deeper
+/// derivation chains than this are rare in practice.
+const SEG_INLINE: usize = 6;
+
+/// An immutable list built by appending a type's own items to its base type's
+/// list, sharing the base list instead of copying it.
+///
+/// A derivation chain of N types that each add one item therefore retains N
+/// items in total rather than the N²/2 a flattened copy per type would, and
+/// building or dropping a list never recurses along the chain.
+#[derive(Debug)]
+pub(crate) struct SegList<T> {
+    /// The inherited prefix (always non-empty when present).
+    base: Option<Arc<SegList<T>>>,
+    /// Items this list appends after `base` (empty only for an empty list).
+    own: Vec<T>,
+    /// Total number of items, inherited ones included.
+    len: usize,
+    /// Number of segments, inherited ones included.
+    nsegs: usize,
+}
+
+impl<T> SegList<T> {
+    /// A list holding exactly `own`.
+    pub(super) fn root(own: Vec<T>) -> Arc<Self> {
+        let len = own.len();
+        Arc::new(SegList {
+            base: None,
+            own,
+            len,
+            nsegs: usize::from(len != 0),
+        })
+    }
+
+    /// The list `base` followed by `own`, sharing `base`.
+    pub(super) fn extend(base: &Arc<Self>, own: Vec<T>) -> Arc<Self> {
+        if own.is_empty() {
+            return Arc::clone(base);
+        }
+        if base.len == 0 {
+            return Self::root(own);
+        }
+        Arc::new(SegList {
+            len: base.len + own.len(),
+            nsegs: base.nsegs + 1,
+            base: Some(Arc::clone(base)),
+            own,
+        })
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether this list's inherited prefix is `other` itself (shared, not
+    /// copied).
+    #[cfg(test)]
+    pub(super) fn shares_base(&self, other: &Arc<Self>) -> bool {
+        self.base.as_ref().is_some_and(|b| Arc::ptr_eq(b, other))
+    }
+
+    /// Number of items this list stores itself, inherited ones excluded.
+    #[cfg(test)]
+    pub(super) fn own_len(&self) -> usize {
+        self.own.len()
+    }
+
+    /// The whole list as one slice when nothing is inherited (the common
+    /// case, and the allocation-free fast path of validation).
+    #[inline]
+    pub(super) fn as_slice(&self) -> Option<&[T]> {
+        if self.base.is_none() {
+            Some(&self.own)
+        } else {
+            None
+        }
+    }
+
+    /// Find an item and its index in list order. Segments are searched from
+    /// the most derived one, so this needs no [`Segs`] view; callers rely on
+    /// at most one item matching `pred` across segments.
+    #[inline]
+    pub(super) fn find_indexed(&self, mut pred: impl FnMut(&T) -> bool) -> Option<(usize, &T)> {
+        let mut node = self;
+        loop {
+            let offset = node.len - node.own.len();
+            if let Some(i) = node.own.iter().position(&mut pred) {
+                return Some((offset + i, &node.own[i]));
+            }
+            node = node.base.as_deref()?;
+        }
+    }
+
+    /// Call `f` with every item and its index, in list order.
+    #[inline]
+    pub(super) fn for_each_indexed<'s>(&'s self, mut f: impl FnMut(usize, &'s T)) {
+        match self.as_slice() {
+            Some(items) => items.iter().enumerate().for_each(|(i, item)| f(i, item)),
+            None => self
+                .segments()
+                .iter()
+                .enumerate()
+                .for_each(|(i, item)| f(i, item)),
+        }
+    }
+
+    /// The list's segments in order (inherited items first).
+    #[inline]
+    pub(super) fn segments(&self) -> Segs<'_, T> {
+        let mut segs = Segs {
+            inline: [&[]; SEG_INLINE],
+            heap: Vec::new(),
+            n: self.nsegs,
+        };
+        if self.nsegs > SEG_INLINE {
+            segs.heap = vec![&[][..]; self.nsegs];
+        }
+        let slots: &mut [&[T]] = if self.nsegs > SEG_INLINE {
+            &mut segs.heap
+        } else {
+            &mut segs.inline[..self.nsegs]
+        };
+        let mut node = self;
+        for slot in slots.iter_mut().rev() {
+            *slot = &node.own;
+            match node.base.as_deref() {
+                Some(base) => node = base,
+                None => break,
+            }
+        }
+        segs
+    }
+}
+
+impl<T> Drop for SegList<T> {
+    fn drop(&mut self) {
+        // Unlink the inherited chain iteratively: the default recursive drop
+        // would overflow the stack on a long derivation chain.
+        let mut next = self.base.take();
+        while let Some(node) = next {
+            next = match Arc::into_inner(node) {
+                Some(mut sole) => sole.base.take(),
+                None => None,
+            };
+        }
+    }
+}
+
+/// The ordered segments of a [`SegList`], borrowed for one validation call.
+pub(crate) struct Segs<'s, T> {
+    inline: [&'s [T]; SEG_INLINE],
+    heap: Vec<&'s [T]>,
+    n: usize,
+}
+
+impl<'s, T> Segs<'s, T> {
+    #[inline]
+    pub(super) fn as_slices(&self) -> &[&'s [T]] {
+        if self.heap.is_empty() {
+            &self.inline[..self.n]
+        } else {
+            &self.heap
+        }
+    }
+
+    /// Iterate every item in list order.
+    #[inline]
+    pub(super) fn iter(
+        &self,
+    ) -> std::iter::Flatten<std::iter::Copied<std::slice::Iter<'_, &'s [T]>>> {
+        self.as_slices().iter().copied().flatten()
+    }
+}
+
 /// Precomputed per-`ComplexTypeDef` validation metadata built once at schema
 /// finalization time so validation never re-walks inheritance chains or clones
 /// attribute/particle vectors per element instance.
+///
+/// Inherited attributes and particles are shared with the base type's cache
+/// (see [`SegList`]) rather than flattened into every derived type.
 #[derive(Debug, Clone)]
 pub(crate) struct ComplexTypeCache {
     pub(super) has_cycle: bool,
-    pub(super) effective_attributes: Vec<AttributeDecl>,
+    pub(super) effective_attributes: Arc<SegList<AttributeDecl>>,
     pub(super) has_required_attr: bool,
-    pub(super) effective_wildcard: Option<AttributeWildcard>,
-    pub(super) effective_particles: Option<Vec<Particle>>,
+    pub(super) effective_wildcard: Option<Arc<AttributeWildcard>>,
+    pub(super) effective_particles: Option<Arc<SegList<Particle>>>,
+    /// This type's own sequence particles as a shareable list (`None` inside
+    /// when its content is not a sequence or empty), built the first time a
+    /// type extending it needs them so every such extension shares one copy.
+    pub(super) own_sequence: OnceLock<Option<Arc<SegList<Particle>>>>,
 }
 
 /// A complex type definition.
@@ -331,8 +518,10 @@ pub(crate) struct ComplexTypeDef {
     /// Unresolved attribute group references (namespace, local_name) from xs:attributeGroup ref.
     /// Used to re-resolve after xs:redefine updates the attribute group definition.
     pub(super) attribute_group_refs: Vec<(Option<String>, String)>,
-    /// Precomputed inheritance-resolved validation cache (populated at build time).
-    pub(super) cache: Option<Arc<ComplexTypeCache>>,
+    /// Precomputed inheritance-resolved validation cache (populated at build
+    /// time). A `OnceLock` so it can be attached through the shared `Arc` of
+    /// an inline type: every clone of that `Arc` then sees the same cache.
+    pub(super) cache: OnceLock<Arc<ComplexTypeCache>>,
 }
 
 /// Content model for a complex type.
