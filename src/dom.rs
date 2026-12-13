@@ -37,7 +37,7 @@ impl CompactImportCache {
 /// Minimum direct children on the root element before parallelizing compact
 /// byte serialization across worker threads.
 const PARALLEL_SERIALIZE_MIN_CHILDREN: usize = 64;
-/// Minimum total arena nodes before parallelizing compact byte serialization.
+/// Minimum subtree size before parallelizing compact byte serialization.
 const PARALLEL_SERIALIZE_MIN_NODES: usize = 2048;
 
 /// Target buffered bytes per worker per parallel streaming wave.
@@ -63,6 +63,7 @@ const STREAM_MAX_STR_SLICE: usize = 8 * 1024;
 
 #[cfg(test)]
 thread_local! {
+    static TEST_IO_BRIDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// When `Some(n)`, the next `n` scoped serializer worker spawns succeed and
     /// subsequent ones fail with an `io::Error` (for deterministic testing of
     /// `Builder::spawn_scoped` fallback paths).
@@ -4111,6 +4112,7 @@ impl<'a> Document<'a> {
             false,
             &scope,
             &[],
+            false,
         )
         .unwrap();
         output
@@ -4143,8 +4145,9 @@ impl<'a> Document<'a> {
 
     /// Serialize a single node standalone (injecting ancestor-inherited
     /// namespace declarations directly into the root start tag) into `out`.
-    /// When `ascii_charrefs` is `true`, non-ASCII characters are emitted as
-    /// decimal character references (`&#NNN;`) inline in a single pass.
+    /// When `ascii_charrefs` is `true`, non-ASCII characters in text and
+    /// attribute values become decimal character references (`&#NNN;`).
+    /// Names, comments, CDATA and processing instructions retain UTF-8.
     ///
     /// Large compact non-indented elements are serialized by up to 4 threads
     /// in waves appended to `out` as they finish, so the memory held besides
@@ -4202,12 +4205,20 @@ impl<'a> Document<'a> {
                 return;
             }
         }
-        self.write_standalone_fallback(id, opts, ascii_charrefs, out, &missing)
-            .expect("writing to a Vec is infallible");
+        self.write_fragment(
+            id,
+            &mut IoWriteAdapter { inner: out },
+            opts,
+            &missing,
+            ascii_charrefs,
+        )
+        .expect("writing to a Vec is infallible");
     }
 
     /// Stream standalone node serialization directly into any `std::io::Write`
-    /// sink without buffering the entire document.
+    /// sink without buffering the entire document. As in
+    /// [`Self::write_node_standalone_bytes`], `ascii_charrefs` applies only
+    /// to text and attribute values.
     ///
     /// For large compact non-indented elements on multi-core hosts, child
     /// subtrees are serialized in byte-bounded parallel waves and oversized
@@ -4261,8 +4272,8 @@ impl<'a> Document<'a> {
         writer: &mut W,
         missing: &[(&str, &str)],
     ) -> std::io::Result<()> {
-        let mut bridge = FmtIoBridge::new(writer, ascii_charrefs);
-        let _ = self.write_fragment(id, &mut bridge, opts, missing);
+        let mut bridge = FmtIoBridge::new(writer);
+        let _ = self.write_fragment(id, &mut bridge, opts, missing, ascii_charrefs);
         bridge.finish()
     }
 
@@ -4356,15 +4367,11 @@ impl<'a> Document<'a> {
         let mut fb = FastBuf::new(out);
         let raw_name = t.elem_raw_name(n, input);
         let rb = raw_name.as_bytes();
-        if !ASCII || rb.is_ascii() {
-            fb.ensure(rb.len() + 2);
-            fb.put_byte(b'<');
-            fb.put_bytes(rb);
-        } else {
-            fb.ensure(2);
-            fb.put_byte(b'<');
-            fb.write_ascii_charrefs(raw_name);
-        }
+
+        fb.ensure(rb.len() + 2);
+        fb.put_byte(b'<');
+        fb.put_bytes(rb);
+
         if (n.flags & FLAG_HAS_NS_DECLS) != 0 {
             for &d in t.elem_ns_decls(idx, n) {
                 let pfx = d.prefix_in(input, owned);
@@ -4378,18 +4385,11 @@ impl<'a> Document<'a> {
                     fb.put_bytes(b" xmlns=\"");
                 } else {
                     let pb = pfx.as_bytes();
-                    if !ASCII || pb.is_ascii() {
-                        fb.ensure(pb.len() + 9);
-                        fb.put_bytes(b" xmlns:");
-                        fb.put_bytes(pb);
-                        fb.put_bytes(b"=\"");
-                    } else {
-                        fb.ensure(9);
-                        fb.put_bytes(b" xmlns:");
-                        fb.write_ascii_charrefs(pfx);
-                        fb.ensure(2);
-                        fb.put_bytes(b"=\"");
-                    }
+
+                    fb.ensure(pb.len() + 9);
+                    fb.put_bytes(b" xmlns:");
+                    fb.put_bytes(pb);
+                    fb.put_bytes(b"=\"");
                 }
                 fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(uri);
                 fb.ensure(1);
@@ -4399,18 +4399,12 @@ impl<'a> Document<'a> {
         for &a in t.elem_attrs(n) {
             let a_raw = a.raw_name_in(input, owned, t.edit_str());
             let ab = a_raw.as_bytes();
-            if !ASCII || ab.is_ascii() {
-                fb.ensure(ab.len() + 3);
-                fb.put_byte(b' ');
-                fb.put_bytes(ab);
-                fb.put_bytes(b"=\"");
-            } else {
-                fb.ensure(1);
-                fb.put_byte(b' ');
-                fb.write_ascii_charrefs(a_raw);
-                fb.ensure(2);
-                fb.put_bytes(b"=\"");
-            }
+
+            fb.ensure(ab.len() + 3);
+            fb.put_byte(b' ');
+            fb.put_bytes(ab);
+            fb.put_bytes(b"=\"");
+
             fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(a.value_str(
                 input,
                 owned,
@@ -4425,18 +4419,11 @@ impl<'a> Document<'a> {
                 fb.put_bytes(b" xmlns=\"");
             } else {
                 let pb = pfx.as_bytes();
-                if !ASCII || pb.is_ascii() {
-                    fb.ensure(pb.len() + 9);
-                    fb.put_bytes(b" xmlns:");
-                    fb.put_bytes(pb);
-                    fb.put_bytes(b"=\"");
-                } else {
-                    fb.ensure(7);
-                    fb.put_bytes(b" xmlns:");
-                    fb.write_ascii_charrefs(pfx);
-                    fb.ensure(2);
-                    fb.put_bytes(b"=\"");
-                }
+
+                fb.ensure(pb.len() + 9);
+                fb.put_bytes(b" xmlns:");
+                fb.put_bytes(pb);
+                fb.put_bytes(b"=\"");
             }
             fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(uri);
             fb.ensure(1);
@@ -4447,35 +4434,13 @@ impl<'a> Document<'a> {
     }
 
     /// Write the closing tag `</name>` of a compact element.
-    fn write_compact_root_close_tag(
-        &self,
-        t: &CompactTree<'a>,
-        idx: u32,
-        ascii_charrefs: bool,
-        out: &mut Vec<u8>,
-    ) {
-        let n = t.nodes[idx as usize];
-        let raw_name = t.elem_raw_name(n, self.input);
-        let rb = raw_name.as_bytes();
-        let mut fb = FastBuf::new(out);
-        if !ascii_charrefs || rb.is_ascii() {
-            fb.ensure(rb.len() + 3);
-            // SAFETY: `ensure(rb.len() + 3)` just reserved enough capacity.
-            unsafe {
-                fb.put_bytes(b"</");
-                fb.put_bytes(rb);
-                fb.put_byte(b'>');
-            }
-        } else {
-            fb.ensure(2);
-            // SAFETY: `ensure` called before each write.
-            unsafe {
-                fb.put_bytes(b"</");
-                fb.write_ascii_charrefs(raw_name);
-                fb.ensure(1);
-                fb.put_byte(b'>');
-            }
-        }
+    fn write_compact_root_close_tag(&self, t: &CompactTree<'a>, idx: u32, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"</");
+        out.extend_from_slice(
+            t.elem_raw_name(t.nodes[idx as usize], self.input)
+                .as_bytes(),
+        );
+        out.push(b'>');
     }
 
     /// Serialize `idx` in parallel into `out` (byte-identical to serial
@@ -4612,7 +4577,7 @@ impl<'a> Document<'a> {
             batch_per_worker = (wave_target_bytes / (wave_bytes / wave_len).max(1))
                 .clamp(1, PARALLEL_MAX_WAVE_CHILDREN);
         }
-        self.write_compact_root_close_tag(t, idx, ascii_charrefs, out);
+        self.write_compact_root_close_tag(t, idx, out);
     }
 
     /// Stream `idx` in byte-bounded parallel waves directly into `writer`.
@@ -4766,11 +4731,10 @@ impl<'a> Document<'a> {
 
         tag_buf.clear();
         tag_buf.extend_from_slice(b"</");
-        write_raw_or_ascii(
+        write_raw_chunked(
             &mut tag_buf,
             writer,
             t.elem_raw_name(t.nodes[idx as usize], self.input),
-            ascii_charrefs,
         )?;
         tag_buf.push(b'>');
         writer.write_all(&tag_buf)
@@ -4795,7 +4759,7 @@ impl<'a> Document<'a> {
         let owned = &t.owned_strings;
         let n = t.nodes[idx as usize];
         buf.push(b'<');
-        write_raw_or_ascii(buf, writer, t.elem_raw_name(n, input), ascii_charrefs)?;
+        write_raw_chunked(buf, writer, t.elem_raw_name(n, input))?;
 
         if (n.flags & FLAG_HAS_NS_DECLS) != 0 {
             for &d in t.elem_ns_decls(idx, n) {
@@ -4809,7 +4773,7 @@ impl<'a> Document<'a> {
                     buf.extend_from_slice(b" xmlns=\"");
                 } else {
                     buf.extend_from_slice(b" xmlns:");
-                    write_raw_or_ascii(buf, writer, pfx, ascii_charrefs)?;
+                    write_raw_chunked(buf, writer, pfx)?;
                     buf.extend_from_slice(b"=\"");
                 }
                 write_escaped_chunked(buf, writer, uri, true, ascii_charrefs)?;
@@ -4820,12 +4784,7 @@ impl<'a> Document<'a> {
 
         for &a in t.elem_attrs(n) {
             buf.push(b' ');
-            write_raw_or_ascii(
-                buf,
-                writer,
-                a.raw_name_in(input, owned, t.edit_str()),
-                ascii_charrefs,
-            )?;
+            write_raw_chunked(buf, writer, a.raw_name_in(input, owned, t.edit_str()))?;
             buf.extend_from_slice(b"=\"");
             write_escaped_chunked(
                 buf,
@@ -4843,7 +4802,7 @@ impl<'a> Document<'a> {
                 buf.extend_from_slice(b" xmlns=\"");
             } else {
                 buf.extend_from_slice(b" xmlns:");
-                write_raw_or_ascii(buf, writer, pfx, ascii_charrefs)?;
+                write_raw_chunked(buf, writer, pfx)?;
                 buf.extend_from_slice(b"=\"");
             }
             write_escaped_chunked(buf, writer, uri, true, ascii_charrefs)?;
@@ -4884,9 +4843,17 @@ impl<'a> Document<'a> {
                             writer.write_all(&buf)?;
                             buf.clear();
                         }
-                        let mut bridge = FmtIoBridge::new(writer, ascii_charrefs);
-                        let _ =
-                            self.write_compact_node_to(t, cur, &mut bridge, opts, 0, false, extra);
+                        let mut bridge = FmtIoBridge::new(writer);
+                        let _ = self.write_compact_node_to(
+                            t,
+                            cur,
+                            &mut bridge,
+                            opts,
+                            0,
+                            false,
+                            extra,
+                            ascii_charrefs,
+                        );
                         bridge.finish()?;
                     } else {
                         let raw_name = t.elem_raw_name(n, input);
@@ -4904,7 +4871,7 @@ impl<'a> Document<'a> {
                         if n.first_child == IDX_NONE {
                             if expand_empty {
                                 buf.extend_from_slice(b"></");
-                                write_raw_or_ascii(&mut buf, writer, raw_name, ascii_charrefs)?;
+                                write_raw_chunked(&mut buf, writer, raw_name)?;
                                 buf.push(b'>');
                             } else {
                                 buf.extend_from_slice(b"/>");
@@ -4933,7 +4900,7 @@ impl<'a> Document<'a> {
                     is_root = false;
                     buf.extend_from_slice(b"<![CDATA[");
                     crate::writer::stream_split_cdata_content(t.text_str(n, input), |part| {
-                        write_raw_or_ascii(&mut buf, writer, part, ascii_charrefs)
+                        write_raw_chunked(&mut buf, writer, part)
                     })?;
                     buf.extend_from_slice(b"]]>");
                     flush_if_full(&mut buf, writer)?;
@@ -4942,7 +4909,7 @@ impl<'a> Document<'a> {
                     is_root = false;
                     buf.extend_from_slice(b"<!--");
                     crate::writer::stream_sanitize_comment_content(t.text_str(n, input), |part| {
-                        write_raw_or_ascii(&mut buf, writer, part, ascii_charrefs)
+                        write_raw_chunked(&mut buf, writer, part)
                     })?;
                     buf.extend_from_slice(b"-->");
                     flush_if_full(&mut buf, writer)?;
@@ -4951,11 +4918,11 @@ impl<'a> Document<'a> {
                     is_root = false;
                     let target = crate::writer::sanitize_pi_target(t.pi_target_str(n, input));
                     buf.extend_from_slice(b"<?");
-                    write_raw_or_ascii(&mut buf, writer, &target, ascii_charrefs)?;
+                    write_raw_chunked(&mut buf, writer, &target)?;
                     if let Some(data) = t.pi_data_str(n, input) {
                         buf.push(b' ');
                         crate::writer::stream_sanitize_pi_data(data, |part| {
-                            write_raw_or_ascii(&mut buf, writer, part, ascii_charrefs)
+                            write_raw_chunked(&mut buf, writer, part)
                         })?;
                     }
                     buf.extend_from_slice(b"?>");
@@ -4996,7 +4963,7 @@ impl<'a> Document<'a> {
                 if pn.kind == KIND_ELEMENT {
                     let raw_name = t.elem_raw_name(pn, input);
                     buf.extend_from_slice(b"</");
-                    write_raw_or_ascii(&mut buf, writer, raw_name, ascii_charrefs)?;
+                    write_raw_chunked(&mut buf, writer, raw_name)?;
                     buf.push(b'>');
                     flush_if_full(&mut buf, writer)?;
                 }
@@ -5039,7 +5006,7 @@ impl<'a> Document<'a> {
         out: &mut dyn fmt::Write,
         opts: &XmlWriteOptions,
     ) -> fmt::Result {
-        self.write_fragment(id, out, opts, &[])
+        self.write_fragment(id, out, opts, &[], false)
     }
 
     fn write_fragment(
@@ -5048,6 +5015,7 @@ impl<'a> Document<'a> {
         out: &mut dyn fmt::Write,
         opts: &XmlWriteOptions,
         extra_root_ns: &[(&str, &str)],
+        ascii_charrefs: bool,
     ) -> fmt::Result {
         if let DocStorage::Compact(t) = &self.storage {
             if t.compact_serializable && id.0 < t.nodes.len() {
@@ -5059,6 +5027,7 @@ impl<'a> Document<'a> {
                     0,
                     false,
                     extra_root_ns,
+                    ascii_charrefs,
                 );
             }
         }
@@ -5067,7 +5036,16 @@ impl<'a> Document<'a> {
             parent: None,
             local: &binds,
         };
-        self.write_node_to(id, out, opts, 0, false, &scope, extra_root_ns)
+        self.write_node_to(
+            id,
+            out,
+            opts,
+            0,
+            false,
+            &scope,
+            extra_root_ns,
+            ascii_charrefs,
+        )
     }
 
     /// Suggested buffer capacity for serializing `id`, for callers of
@@ -5126,7 +5104,16 @@ impl<'a> Document<'a> {
             if t.compact_serializable {
                 let mut c = t.nodes[self.root.0].first_child;
                 while c != IDX_NONE {
-                    self.write_compact_node_to(t, c, out, opts, 0, opts.indent.is_some(), &[])?;
+                    self.write_compact_node_to(
+                        t,
+                        c,
+                        out,
+                        opts,
+                        0,
+                        opts.indent.is_some(),
+                        &[],
+                        false,
+                    )?;
                     c = t.nodes[c as usize].next_sibling;
                 }
                 return Ok(());
@@ -5137,7 +5124,16 @@ impl<'a> Document<'a> {
             local: &[],
         };
         for child in self.children(self.root) {
-            self.write_node_to(child, out, opts, 0, opts.indent.is_some(), &root_scope, &[])?;
+            self.write_node_to(
+                child,
+                out,
+                opts,
+                0,
+                opts.indent.is_some(),
+                &root_scope,
+                &[],
+                false,
+            )?;
         }
         Ok(())
     }
@@ -5154,6 +5150,7 @@ impl<'a> Document<'a> {
         depth: usize,
         indent_self: bool,
         extra_root_ns: &[(&str, &str)],
+        ascii_charrefs: bool,
     ) -> fmt::Result {
         let n = t.nodes[idx as usize];
         match n.kind {
@@ -5176,6 +5173,7 @@ impl<'a> Document<'a> {
                         indent_self,
                         &scope,
                         extra_root_ns,
+                        ascii_charrefs,
                     );
                 }
                 let raw_name = t.elem_raw_name(n, self.input);
@@ -5200,7 +5198,7 @@ impl<'a> Document<'a> {
                         out.write_str(pfx)?;
                         out.write_str("=\"")?;
                     }
-                    write_escaped_attr(out, uri)?;
+                    write_escaped_attr(out, uri, ascii_charrefs)?;
                     out.write_char('"')?;
                 }
 
@@ -5212,6 +5210,7 @@ impl<'a> Document<'a> {
                     write_escaped_attr(
                         out,
                         a.value_str(self.input, &t.owned_strings, t.edit_str()),
+                        ascii_charrefs,
                     )?;
                     out.write_char('"')?;
                 }
@@ -5223,7 +5222,7 @@ impl<'a> Document<'a> {
                         out.write_str(prefix)?;
                     }
                     out.write_str("=\"")?;
-                    write_escaped_attr(out, uri)?;
+                    write_escaped_attr(out, uri, ascii_charrefs)?;
                     out.write_char('"')?;
                 }
 
@@ -5255,7 +5254,16 @@ impl<'a> Document<'a> {
                     }
                     let mut c = n.first_child;
                     while c != IDX_NONE {
-                        self.write_compact_node_to(t, c, out, opts, depth + 1, element_only, &[])?;
+                        self.write_compact_node_to(
+                            t,
+                            c,
+                            out,
+                            opts,
+                            depth + 1,
+                            element_only,
+                            &[],
+                            ascii_charrefs,
+                        )?;
                         c = t.nodes[c as usize].next_sibling;
                     }
                     if element_only {
@@ -5270,7 +5278,7 @@ impl<'a> Document<'a> {
                 }
             }
             KIND_TEXT => {
-                write_escaped_text(out, t.text_str(n, self.input))?;
+                write_escaped_text(out, t.text_str(n, self.input), ascii_charrefs)?;
             }
             KIND_CDATA => {
                 out.write_str("<![CDATA[")?;
@@ -5312,7 +5320,16 @@ impl<'a> Document<'a> {
             KIND_DOCUMENT => {
                 let mut c = n.first_child;
                 while c != IDX_NONE {
-                    self.write_compact_node_to(t, c, out, opts, depth, indent_self, &[])?;
+                    self.write_compact_node_to(
+                        t,
+                        c,
+                        out,
+                        opts,
+                        depth,
+                        indent_self,
+                        &[],
+                        ascii_charrefs,
+                    )?;
                     c = t.nodes[c as usize].next_sibling;
                 }
             }
@@ -5565,23 +5582,13 @@ impl<'a> Document<'a> {
                     } else {
                         let raw_name = t.elem_raw_name(n, input);
                         let rb = raw_name.as_bytes();
-                        if CAPPED
-                            && fb
-                                .len
-                                .saturating_add(rb.len().saturating_mul(6).saturating_add(4))
-                                > max_bytes
-                        {
+                        if CAPPED && fb.len.saturating_add(rb.len().saturating_add(2)) > max_bytes {
                             return false;
                         }
-                        if !ASCII || rb.is_ascii() {
-                            fb.ensure(rb.len() + 2);
-                            fb.put_byte(b'<');
-                            fb.put_bytes(rb);
-                        } else {
-                            fb.ensure(2);
-                            fb.put_byte(b'<');
-                            fb.write_ascii_charrefs(raw_name);
-                        }
+
+                        fb.ensure(rb.len() + 2);
+                        fb.put_byte(b'<');
+                        fb.put_bytes(rb);
 
                         if (n.flags & FLAG_HAS_NS_DECLS) != 0 {
                             for &d in t.elem_ns_decls(cur, n) {
@@ -5606,18 +5613,11 @@ impl<'a> Document<'a> {
                                     fb.put_bytes(b" xmlns=\"");
                                 } else {
                                     let pb = pfx.as_bytes();
-                                    if !ASCII || pb.is_ascii() {
-                                        fb.ensure(pb.len() + 9);
-                                        fb.put_bytes(b" xmlns:");
-                                        fb.put_bytes(pb);
-                                        fb.put_bytes(b"=\"");
-                                    } else {
-                                        fb.ensure(9);
-                                        fb.put_bytes(b" xmlns:");
-                                        fb.write_ascii_charrefs(pfx);
-                                        fb.ensure(2);
-                                        fb.put_bytes(b"=\"");
-                                    }
+
+                                    fb.ensure(pb.len() + 9);
+                                    fb.put_bytes(b" xmlns:");
+                                    fb.put_bytes(pb);
+                                    fb.put_bytes(b"=\"");
                                 }
                                 fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(uri);
                                 fb.ensure(1);
@@ -5639,18 +5639,12 @@ impl<'a> Document<'a> {
                             {
                                 return false;
                             }
-                            if !ASCII || ab.is_ascii() {
-                                fb.ensure(ab.len() + 3);
-                                fb.put_byte(b' ');
-                                fb.put_bytes(ab);
-                                fb.put_bytes(b"=\"");
-                            } else {
-                                fb.ensure(1);
-                                fb.put_byte(b' ');
-                                fb.write_ascii_charrefs(a_raw);
-                                fb.ensure(2);
-                                fb.put_bytes(b"=\"");
-                            }
+
+                            fb.ensure(ab.len() + 3);
+                            fb.put_byte(b' ');
+                            fb.put_bytes(ab);
+                            fb.put_bytes(b"=\"");
+
                             fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(a_val);
                             fb.ensure(1);
                             fb.put_byte(b'"');
@@ -5674,18 +5668,11 @@ impl<'a> Document<'a> {
                                     fb.put_bytes(b" xmlns=\"");
                                 } else {
                                     let pb = pfx.as_bytes();
-                                    if !ASCII || pb.is_ascii() {
-                                        fb.ensure(pb.len() + 9);
-                                        fb.put_bytes(b" xmlns:");
-                                        fb.put_bytes(pb);
-                                        fb.put_bytes(b"=\"");
-                                    } else {
-                                        fb.ensure(7);
-                                        fb.put_bytes(b" xmlns:");
-                                        fb.write_ascii_charrefs(pfx);
-                                        fb.ensure(2);
-                                        fb.put_bytes(b"=\"");
-                                    }
+
+                                    fb.ensure(pb.len() + 9);
+                                    fb.put_bytes(b" xmlns:");
+                                    fb.put_bytes(pb);
+                                    fb.put_bytes(b"=\"");
                                 }
                                 fb.write_escaped_dispatch::<true, ASCII, USE_AVX2>(uri);
                                 fb.ensure(1);
@@ -5696,9 +5683,7 @@ impl<'a> Document<'a> {
                         let terminator_bound = if n.first_child != IDX_NONE {
                             1
                         } else if expand_empty {
-                            rb.len()
-                                .saturating_mul(if ASCII { 4 } else { 1 })
-                                .saturating_add(4)
+                            rb.len().saturating_add(4)
                         } else {
                             2
                         };
@@ -5707,18 +5692,10 @@ impl<'a> Document<'a> {
                         }
                         if n.first_child == IDX_NONE {
                             if expand_empty {
-                                if !ASCII || rb.is_ascii() {
-                                    fb.ensure(rb.len() + 4);
-                                    fb.put_bytes(b"></");
-                                    fb.put_bytes(rb);
-                                    fb.put_byte(b'>');
-                                } else {
-                                    fb.ensure(3);
-                                    fb.put_bytes(b"></");
-                                    fb.write_ascii_charrefs(raw_name);
-                                    fb.ensure(1);
-                                    fb.put_byte(b'>');
-                                }
+                                fb.ensure(rb.len() + 4);
+                                fb.put_bytes(b"></");
+                                fb.put_bytes(rb);
+                                fb.put_byte(b'>');
                             } else {
                                 fb.ensure(2);
                                 fb.put_bytes(b"/>");
@@ -5749,26 +5726,14 @@ impl<'a> Document<'a> {
                     fb.ensure(9);
                     fb.put_bytes(b"<![CDATA[");
                     let ok = crate::writer::stream_split_cdata_content(raw, |part| {
-                        if CAPPED {
-                            let worst = if ASCII {
-                                part.len().saturating_mul(8)
-                            } else {
-                                part.len()
-                            };
-                            if fb.len.saturating_add(worst.saturating_add(3)) > max_bytes {
-                                return Err(());
-                            }
-                        }
-                        if ASCII {
-                            fb.write_ascii_charrefs(part);
-                        } else {
-                            let pb = part.as_bytes();
-                            fb.ensure(pb.len());
-                            fb.put_bytes(pb);
-                        }
-                        if CAPPED && fb.len.saturating_add(3) > max_bytes {
+                        if CAPPED && fb.len.saturating_add(part.len().saturating_add(3)) > max_bytes
+                        {
                             return Err(());
                         }
+
+                        let pb = part.as_bytes();
+                        fb.ensure(pb.len());
+                        fb.put_bytes(pb);
                         Ok(())
                     });
                     if ok.is_err() {
@@ -5786,26 +5751,14 @@ impl<'a> Document<'a> {
                     fb.ensure(4);
                     fb.put_bytes(b"<!--");
                     let ok = crate::writer::stream_sanitize_comment_content(raw, |part| {
-                        if CAPPED {
-                            let worst = if ASCII {
-                                part.len().saturating_mul(8)
-                            } else {
-                                part.len()
-                            };
-                            if fb.len.saturating_add(worst.saturating_add(3)) > max_bytes {
-                                return Err(());
-                            }
-                        }
-                        if ASCII {
-                            fb.write_ascii_charrefs(part);
-                        } else {
-                            let pb = part.as_bytes();
-                            fb.ensure(pb.len());
-                            fb.put_bytes(pb);
-                        }
-                        if CAPPED && fb.len.saturating_add(3) > max_bytes {
+                        if CAPPED && fb.len.saturating_add(part.len().saturating_add(3)) > max_bytes
+                        {
                             return Err(());
                         }
+
+                        let pb = part.as_bytes();
+                        fb.ensure(pb.len());
+                        fb.put_bytes(pb);
                         Ok(())
                     });
                     if ok.is_err() {
@@ -5829,25 +5782,16 @@ impl<'a> Document<'a> {
                         return false;
                     }
                     let target = crate::writer::sanitize_pi_target(raw_target);
-                    if CAPPED {
-                        let worst_t = if ASCII {
-                            target.len().saturating_mul(8)
-                        } else {
-                            target.len()
-                        };
-                        if fb.len.saturating_add(worst_t.saturating_add(5)) > max_bytes {
-                            return false;
-                        }
+                    if CAPPED && fb.len.saturating_add(target.len().saturating_add(5)) > max_bytes {
+                        return false;
                     }
                     fb.ensure(2);
                     fb.put_bytes(b"<?");
-                    if !ASCII || target.is_ascii() {
-                        let tb = target.as_bytes();
-                        fb.ensure(tb.len());
-                        fb.put_bytes(tb);
-                    } else {
-                        fb.write_ascii_charrefs(&target);
-                    }
+
+                    let tb = target.as_bytes();
+                    fb.ensure(tb.len());
+                    fb.put_bytes(tb);
+
                     if let Some(data) = t.pi_data_str(n, input) {
                         if CAPPED && fb.len.saturating_add(3) > max_bytes {
                             return false;
@@ -5855,26 +5799,15 @@ impl<'a> Document<'a> {
                         fb.ensure(1);
                         fb.put_byte(b' ');
                         let ok = crate::writer::stream_sanitize_pi_data(data, |part| {
-                            if CAPPED {
-                                let worst = if ASCII {
-                                    part.len().saturating_mul(8)
-                                } else {
-                                    part.len()
-                                };
-                                if fb.len.saturating_add(worst.saturating_add(2)) > max_bytes {
-                                    return Err(());
-                                }
-                            }
-                            if ASCII {
-                                fb.write_ascii_charrefs(part);
-                            } else {
-                                let pb = part.as_bytes();
-                                fb.ensure(pb.len());
-                                fb.put_bytes(pb);
-                            }
-                            if CAPPED && fb.len.saturating_add(2) > max_bytes {
+                            if CAPPED
+                                && fb.len.saturating_add(part.len().saturating_add(2)) > max_bytes
+                            {
                                 return Err(());
                             }
+
+                            let pb = part.as_bytes();
+                            fb.ensure(pb.len());
+                            fb.put_bytes(pb);
                             Ok(())
                         });
                         if ok.is_err() {
@@ -5914,26 +5847,14 @@ impl<'a> Document<'a> {
                 if pn.kind == KIND_ELEMENT {
                     let raw_name = t.elem_raw_name(pn, input);
                     let rb = raw_name.as_bytes();
-                    if CAPPED
-                        && fb
-                            .len
-                            .saturating_add(rb.len().saturating_mul(4).saturating_add(4))
-                            > max_bytes
-                    {
+                    if CAPPED && fb.len.saturating_add(rb.len().saturating_add(3)) > max_bytes {
                         return false;
                     }
-                    if !ASCII || rb.is_ascii() {
-                        fb.ensure(rb.len() + 3);
-                        fb.put_bytes(b"</");
-                        fb.put_bytes(rb);
-                        fb.put_byte(b'>');
-                    } else {
-                        fb.ensure(2);
-                        fb.put_bytes(b"</");
-                        fb.write_ascii_charrefs(raw_name);
-                        fb.ensure(1);
-                        fb.put_byte(b'>');
-                    }
+
+                    fb.ensure(rb.len() + 3);
+                    fb.put_bytes(b"</");
+                    fb.put_bytes(rb);
+                    fb.put_byte(b'>');
                 }
                 cur = parent_idx;
             }
@@ -5966,17 +5887,17 @@ impl<'a> Document<'a> {
                         parent: None,
                         local: &binds,
                     };
-                    let mut bridge = FmtIoBridge::new(out, ascii_charrefs);
-                    let _ = self.write_node_to(
+                    self.write_node_to(
                         nid,
-                        &mut bridge,
+                        &mut IoWriteAdapter { inner: out },
                         opts,
                         depth,
                         indent_self,
                         &scope,
                         extra_root_ns,
-                    );
-                    bridge.finish().expect("writing to a Vec is infallible");
+                        ascii_charrefs,
+                    )
+                    .expect("writing to a Vec is infallible");
                     return;
                 }
                 let raw_name = t.elem_raw_name(n, self.input);
@@ -5989,7 +5910,7 @@ impl<'a> Document<'a> {
                     }
                 }
                 out.push(b'<');
-                write_name_bytes(out, raw_name, ascii_charrefs);
+                out.extend_from_slice(raw_name.as_bytes());
 
                 // Stored namespace declarations.
                 for &d in t.elem_ns_decls(idx, n) {
@@ -6003,7 +5924,7 @@ impl<'a> Document<'a> {
                         out.extend_from_slice(b" xmlns=\"");
                     } else {
                         out.extend_from_slice(b" xmlns:");
-                        write_name_bytes(out, pfx, ascii_charrefs);
+                        out.extend_from_slice(pfx.as_bytes());
                         out.extend_from_slice(b"=\"");
                     }
                     write_escaped_bytes(out, uri, true, ascii_charrefs);
@@ -6013,10 +5934,9 @@ impl<'a> Document<'a> {
                 // Attributes.
                 for &a in t.elem_attrs(n) {
                     out.push(b' ');
-                    write_name_bytes(
-                        out,
-                        a.raw_name_in(self.input, &t.owned_strings, t.edit_str()),
-                        ascii_charrefs,
+                    out.extend_from_slice(
+                        a.raw_name_in(self.input, &t.owned_strings, t.edit_str())
+                            .as_bytes(),
                     );
                     out.extend_from_slice(b"=\"");
                     write_escaped_bytes(
@@ -6035,7 +5955,7 @@ impl<'a> Document<'a> {
                         out.extend_from_slice(b" xmlns=\"");
                     } else {
                         out.extend_from_slice(b" xmlns:");
-                        write_name_bytes(out, pfx, ascii_charrefs);
+                        out.extend_from_slice(pfx.as_bytes());
                         out.extend_from_slice(b"=\"");
                     }
                     write_escaped_bytes(out, uri, true, ascii_charrefs);
@@ -6045,7 +5965,7 @@ impl<'a> Document<'a> {
                 if n.first_child == IDX_NONE {
                     if opts.expand_empty_elements {
                         out.extend_from_slice(b"></");
-                        write_name_bytes(out, raw_name, ascii_charrefs);
+                        out.extend_from_slice(raw_name.as_bytes());
                         out.push(b'>');
                     } else {
                         out.extend_from_slice(b"/>");
@@ -6091,7 +6011,7 @@ impl<'a> Document<'a> {
                         }
                     }
                     out.extend_from_slice(b"</");
-                    write_name_bytes(out, raw_name, ascii_charrefs);
+                    out.extend_from_slice(raw_name.as_bytes());
                     out.push(b'>');
                 }
                 if indent_self {
@@ -6105,11 +6025,8 @@ impl<'a> Document<'a> {
                 out.extend_from_slice(b"<![CDATA[");
                 let _ =
                     crate::writer::stream_split_cdata_content(t.text_str(n, self.input), |part| {
-                        if ascii_charrefs {
-                            write_ascii_charrefs_into(part, out);
-                        } else {
-                            out.extend_from_slice(part.as_bytes());
-                        }
+                        out.extend_from_slice(part.as_bytes());
+
                         Ok::<(), std::convert::Infallible>(())
                     });
                 out.extend_from_slice(b"]]>");
@@ -6127,11 +6044,8 @@ impl<'a> Document<'a> {
                 let _ = crate::writer::stream_sanitize_comment_content(
                     t.text_str(n, self.input),
                     |part| {
-                        if ascii_charrefs {
-                            write_ascii_charrefs_into(part, out);
-                        } else {
-                            out.extend_from_slice(part.as_bytes());
-                        }
+                        out.extend_from_slice(part.as_bytes());
+
                         Ok::<(), std::convert::Infallible>(())
                     },
                 );
@@ -6151,15 +6065,12 @@ impl<'a> Document<'a> {
                 }
                 let target = crate::writer::sanitize_pi_target(t.pi_target_str(n, self.input));
                 out.extend_from_slice(b"<?");
-                write_name_bytes(out, &target, ascii_charrefs);
+                out.extend_from_slice(target.as_bytes());
                 if let Some(data) = t.pi_data_str(n, self.input) {
                     out.push(b' ');
                     let _ = crate::writer::stream_sanitize_pi_data(data, |part| {
-                        if ascii_charrefs {
-                            write_ascii_charrefs_into(part, out);
-                        } else {
-                            out.extend_from_slice(part.as_bytes());
-                        }
+                        out.extend_from_slice(part.as_bytes());
+
                         Ok::<(), std::convert::Infallible>(())
                     });
                 }
@@ -6223,11 +6134,12 @@ impl<'a> Document<'a> {
         indent_self: bool,
         scope: &NsScope,
         extra_root_ns: &[(&str, &str)],
+        ascii_charrefs: bool,
     ) -> fmt::Result {
         let transient;
         let kind = match &self.storage {
             DocStorage::Compact(t) if id.0 < t.nodes.len() => {
-                transient = t.materialize_node_kind(self.input, id.0);
+                transient = t.serialization_view(self.input, id.0);
                 Some(&transient)
             }
             _ => self.node_kind(id),
@@ -6341,7 +6253,7 @@ impl<'a> Document<'a> {
                     if i < inherited_count {
                         inherited.push((slot, uri));
                     } else {
-                        write_namespace_attribute(out, &seen_attrs[slot], uri)?;
+                        write_namespace_attribute(out, &seen_attrs[slot], uri, ascii_charrefs)?;
                     }
                 }
                 // Attributes. A namespaced attribute without a usable prefix
@@ -6376,13 +6288,13 @@ impl<'a> Document<'a> {
                         },
                     }
                     out.write_str("=\"")?;
-                    write_escaped_attr(out, &attr.value)?;
+                    write_escaped_attr(out, &attr.value, ascii_charrefs)?;
                     out.write_char('"')?;
                 }
                 // Keep inherited declarations at the end of the opening tag,
                 // as on the compact byte and streaming paths.
                 for (slot, uri) in inherited {
-                    write_namespace_attribute(out, &seen_attrs[slot], uri)?;
+                    write_namespace_attribute(out, &seen_attrs[slot], uri, ascii_charrefs)?;
                 }
                 // Child scope: the inherited scope extended with the bindings this
                 // element introduced (stored + synthesized).
@@ -6445,6 +6357,7 @@ impl<'a> Document<'a> {
                             element_only,
                             &child_scope,
                             &[],
+                            ascii_charrefs,
                         )?;
                         child = self.next_sibling(cid);
                     }
@@ -6461,7 +6374,7 @@ impl<'a> Document<'a> {
                 }
             }
             Some(NodeKind::Text(text)) => {
-                write_escaped_text(out, text)?;
+                write_escaped_text(out, text, ascii_charrefs)?;
             }
             Some(NodeKind::CData(text)) => {
                 // F-15: split content containing `]]>` across adjacent
@@ -6507,7 +6420,16 @@ impl<'a> Document<'a> {
             Some(NodeKind::Document) => {
                 let mut child = self.first_child(id);
                 while let Some(cid) = child {
-                    self.write_node_to(cid, out, opts, depth, indent_self, scope, &[])?;
+                    self.write_node_to(
+                        cid,
+                        out,
+                        opts,
+                        depth,
+                        indent_self,
+                        scope,
+                        &[],
+                        ascii_charrefs,
+                    )?;
                     child = self.next_sibling(cid);
                 }
             }
@@ -6685,11 +6607,16 @@ fn undeclare_default_ns(scope: &NsScope, child_local: &mut Vec<NsDecl<'_>>) {
     }
 }
 
-fn write_namespace_attribute(out: &mut dyn fmt::Write, name: &str, uri: &str) -> fmt::Result {
+fn write_namespace_attribute(
+    out: &mut dyn fmt::Write,
+    name: &str,
+    uri: &str,
+    ascii_charrefs: bool,
+) -> fmt::Result {
     out.write_char(' ')?;
     out.write_str(name)?;
     out.write_str("=\"")?;
-    write_escaped_attr(out, uri)?;
+    write_escaped_attr(out, uri, ascii_charrefs)?;
     out.write_char('"')
 }
 
@@ -6941,11 +6868,11 @@ fn write_indent(out: &mut dyn fmt::Write, opts: &XmlWriteOptions, depth: usize) 
 /// - `<` → `&lt;`
 /// - `>` → `&gt;`
 /// - `\r` → `&#xD;` (preserves CR on round-trip; XML parser normalizes CR)
-fn write_escaped_text(out: &mut dyn fmt::Write, s: &str) -> fmt::Result {
+fn write_escaped_text(out: &mut dyn fmt::Write, s: &str, ascii_charrefs: bool) -> fmt::Result {
     // Run-based: bulk-copies unescaped runs instead of a virtual write_char
     // per character (see writer::write_escaped_run_dyn). Byte-identical
     // output to the previous per-character loop.
-    crate::writer::write_escaped_run_dyn(out, s, false)
+    crate::writer::write_escaped_run_dyn(out, s, false, ascii_charrefs)
 }
 
 /// Write attribute value with XML escaping to a `fmt::Write` sink.
@@ -6958,9 +6885,9 @@ fn write_escaped_text(out: &mut dyn fmt::Write, s: &str) -> fmt::Result {
 /// - `\t` → `&#x9;` (preserves tab; XML parser normalizes to space)
 /// - `\n` → `&#xA;` (preserves newline; XML parser normalizes to space)
 /// - `\r` → `&#xD;` (preserves CR; XML parser normalizes CR)
-fn write_escaped_attr(out: &mut dyn fmt::Write, s: &str) -> fmt::Result {
+fn write_escaped_attr(out: &mut dyn fmt::Write, s: &str, ascii_charrefs: bool) -> fmt::Result {
     // Run-based; see write_escaped_text above.
-    crate::writer::write_escaped_run_dyn(out, s, true)
+    crate::writer::write_escaped_run_dyn(out, s, true, ascii_charrefs)
 }
 
 #[inline(always)]
@@ -6984,34 +6911,6 @@ fn push_decimal_charref(out: &mut Vec<u8>, ch: char) {
         out.push(digits[len]);
     }
     out.push(b';');
-}
-
-#[inline]
-fn write_ascii_charrefs_into(s: &str, out: &mut Vec<u8>) {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let start = i;
-        while i + 8 <= bytes.len() {
-            let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-            if word & 0x8080_8080_8080_8080 != 0 {
-                break;
-            }
-            i += 8;
-        }
-        while i < bytes.len() && bytes[i] < 0x80 {
-            i += 1;
-        }
-        if i > start {
-            out.extend_from_slice(&bytes[start..i]);
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let ch = s[i..].chars().next().unwrap();
-        push_decimal_charref(out, ch);
-        i += ch.len_utf8();
-    }
 }
 
 /// 256-byte L1-resident LUT: 1 iff byte passes through unescaped in XML text.
@@ -7072,19 +6971,14 @@ fn split_utf8_at_limit(s: &str, max_bytes: usize) -> (&str, &str) {
     s.split_at(end)
 }
 
-fn write_raw_or_ascii<W: std::io::Write>(
+fn write_raw_chunked<W: std::io::Write>(
     buf: &mut Vec<u8>,
     writer: &mut W,
     mut s: &str,
-    ascii_charrefs: bool,
 ) -> std::io::Result<()> {
     while !s.is_empty() {
         let (part, rest) = split_utf8_at_limit(s, STREAM_MAX_STR_SLICE);
-        if ascii_charrefs {
-            write_ascii_charrefs_into(part, buf);
-        } else {
-            buf.extend_from_slice(part.as_bytes());
-        }
+        buf.extend_from_slice(part.as_bytes());
         flush_if_full(buf, writer)?;
         s = rest;
     }
@@ -7134,16 +7028,16 @@ fn write_escaped_chunked<W: std::io::Write>(
 struct FmtIoBridge<'w, W: std::io::Write> {
     writer: &'w mut W,
     buf: Vec<u8>,
-    ascii_charrefs: bool,
     err: Option<std::io::Error>,
 }
 
 impl<'w, W: std::io::Write> FmtIoBridge<'w, W> {
-    fn new(writer: &'w mut W, ascii_charrefs: bool) -> Self {
+    fn new(writer: &'w mut W) -> Self {
+        #[cfg(test)]
+        TEST_IO_BRIDGES.with(|n| n.set(n.get() + 1));
         Self {
             writer,
             buf: Vec::with_capacity(STREAM_CHUNK_FLUSH_BYTES),
-            ascii_charrefs,
             err: None,
         }
     }
@@ -7164,11 +7058,7 @@ impl<'w, W: std::io::Write> FmtIoBridge<'w, W> {
     fn emit_str(&mut self, mut s: &str) -> fmt::Result {
         while !s.is_empty() {
             let (part, rest) = split_utf8_at_limit(s, STREAM_MAX_STR_SLICE);
-            if self.ascii_charrefs {
-                write_ascii_charrefs_into(part, &mut self.buf);
-            } else {
-                self.buf.extend_from_slice(part.as_bytes());
-            }
+            self.buf.extend_from_slice(part.as_bytes());
             if self.buf.len() >= STREAM_CHUNK_FLUSH_BYTES {
                 self.flush_chunk()?;
             }
@@ -7289,30 +7179,6 @@ impl<'b> FastBuf<'b> {
         self.put_byte(b'#');
         self.put_bytes(&digits[idx..10]);
         self.put_byte(b';');
-    }
-
-    #[cold]
-    #[inline(never)]
-    unsafe fn write_ascii_charrefs(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let start = i;
-            while i < bytes.len() && bytes[i] < 0x80 {
-                i += 1;
-            }
-            if i > start {
-                let run = &bytes[start..i];
-                self.ensure(run.len());
-                self.put_bytes(run);
-            }
-            if i >= bytes.len() {
-                break;
-            }
-            let ch = s[i..].chars().next().unwrap();
-            self.put_decimal_charref(ch);
-            i += ch.len_utf8();
-        }
     }
 
     #[inline(always)]
@@ -7626,15 +7492,6 @@ fn compact_elem_can_fast_write(t: &CompactTree<'_>, n: CompactNode, input: &str)
         }
     }
     true
-}
-
-#[inline(always)]
-fn write_name_bytes(out: &mut Vec<u8>, s: &str, ascii_charrefs: bool) {
-    if !ascii_charrefs || s.is_ascii() {
-        out.extend_from_slice(s.as_bytes());
-    } else {
-        write_ascii_charrefs_into(s, out);
-    }
 }
 
 /// Write XML-escaped text or attribute bytes directly into `out`, using SIMD
@@ -9312,6 +9169,175 @@ mod dom_tests {
     }
 
     #[test]
+    fn ascii_references_preserve_names_and_literal_content() {
+        let xml = format!(
+            "<outer xmlns:π='urn:é'><π:café π:clé='é'>é<!--é--><![CDATA[é]]><?tâche é?>{}</π:café></outer>",
+            "<π:été/>".repeat(2050)
+        );
+        let mut doc = Parser::new().parse(&xml).unwrap();
+        let root = doc.first_child(doc.document_element().unwrap()).unwrap();
+        let opts = XmlWriteOptions {
+            expand_empty_elements: true,
+            ..XmlWriteOptions::compact()
+        };
+        let mut expected = Vec::new();
+        let tree = compact_tree(&doc);
+        let missing = doc.inherited_ns_outermost_first(root);
+        doc.write_compact_subtree_bytes_fast(
+            tree,
+            root.0 as u32,
+            &mut expected,
+            &opts,
+            &missing,
+            true,
+        );
+        let text = std::str::from_utf8(&expected).unwrap();
+        assert!(text.starts_with(r#"<π:café π:clé="&#233;" xmlns:π="urn:&#233;">&#233;<!--é--><![CDATA[é]]><?tâche é?><π:été></π:été>"#));
+        assert!(text.ends_with("</π:café>"));
+        Parser::new().parse(text).unwrap();
+        let mut parallel = Vec::new();
+        doc.write_compact_subtree_bytes_parallel(
+            tree,
+            root.0 as u32,
+            &mut parallel,
+            &opts,
+            &missing,
+            true,
+            4096,
+            2,
+        );
+        assert!(parallel == expected);
+        parallel.clear();
+        doc.write_compact_subtree_parallel_to_writer(
+            tree,
+            root.0 as u32,
+            &opts,
+            &missing,
+            true,
+            &mut parallel,
+            2,
+        )
+        .unwrap();
+        assert!(parallel == expected);
+
+        for promote in [false, true] {
+            if promote {
+                doc.element_mut(root).unwrap();
+            }
+            for indent in [None, Some("  ".to_string())] {
+                let opts = XmlWriteOptions {
+                    indent,
+                    expand_empty_elements: true,
+                    ..XmlWriteOptions::compact()
+                };
+                let mut out = b"prefix".to_vec();
+                doc.write_node_standalone_bytes(root, &opts, true, &mut out);
+                assert_eq!(&out[..6], b"prefix");
+                assert!(out[6..] == expected);
+                let mut streamed = Vec::new();
+                doc.write_node_standalone_to_writer(root, &opts, true, &mut streamed)
+                    .unwrap();
+                assert!(streamed == expected);
+            }
+        }
+    }
+
+    #[test]
+    fn byte_fallback_reuses_the_output_without_an_io_bridge() {
+        let mut doc = Parser::new().parse("<r>é</r>").unwrap();
+        let root = doc.document_element().unwrap();
+        doc.element_mut(root).unwrap();
+        let mut out = Vec::with_capacity(256);
+        let before = TEST_IO_BRIDGES.with(|n| n.get());
+        for _ in 0..8 {
+            doc.write_node_standalone_bytes(root, &XmlWriteOptions::compact(), true, &mut out);
+        }
+        assert_eq!(out, b"<r>&#233;</r>".repeat(8));
+        assert_eq!(TEST_IO_BRIDGES.with(|n| n.get()), before);
+        doc.write_node_standalone_to_writer(root, &XmlWriteOptions::compact(), true, &mut out)
+            .unwrap();
+        assert_eq!(TEST_IO_BRIDGES.with(|n| n.get()), before + 1);
+    }
+
+    #[test]
+    fn edited_import_hint_counts_only_live_edit_bytes() {
+        let xml = "<r/>";
+        let mut source = Parser::new().parse(xml).unwrap();
+        let root = source.document_element().unwrap();
+        let large = "é".repeat(65536);
+        source
+            .set_attribute_compact(root, "first", None, None, "old")
+            .unwrap();
+        source
+            .set_attribute_compact(root, "last", None, None, "x")
+            .unwrap();
+        source
+            .set_attribute_compact(root, "first", None, None, &large)
+            .unwrap();
+        let (n, a, nd, nr, bytes) = source.compact_import_size_hint(root).unwrap();
+        assert_eq!(bytes, xml.len() + "firstlastx".len() + large.len());
+        let mut dst = Document::create_compact_root_element("dest", None, None, &[]);
+        let parent = dst.document_element();
+        dst.reserve_for_compact_imports(n, a, nd, nr, bytes);
+        let capacity = compact_tree(&dst).owned_strings.capacity();
+        let copied = dst
+            .import_subtree_with_ns(&source, root, false, parent)
+            .unwrap();
+        assert_eq!(compact_tree(&dst).owned_strings.capacity(), capacity);
+        assert_eq!(dst.get_attribute(copied, "first"), Some(large.as_str()));
+    }
+
+    #[test]
+    fn namespace_repair_borrows_imported_and_edited_payloads() {
+        let mut dst =
+            Document::create_compact_root_element("dest", Some("urn:d"), None, &[("", "urn:d")]);
+        let large = "é".repeat(65536);
+        let xml = format!("<r a='{large}'>{large}<!--é--><![CDATA[é]]><?pi é?></r>");
+        let source = Parser::new().parse(&xml).unwrap();
+        let copied = dst
+            .import_subtree_with_ns(
+                &source,
+                source.document_element().unwrap(),
+                false,
+                dst.document_element(),
+            )
+            .unwrap();
+        dst.set_attribute_compact(copied, "edited", None, None, &large)
+            .unwrap();
+        let t = compact_tree(&dst);
+        assert!(!t.compact_serializable);
+        let NodeKind::Element(elem) = t.serialization_view(dst.input, copied.0) else {
+            panic!()
+        };
+        assert_eq!(elem.attributes.len(), 2);
+        assert!(elem
+            .attributes
+            .iter()
+            .all(|a| matches!(a.value, Cow::Borrowed(_))));
+        let mut child = dst.first_child(copied);
+        while let Some(id) = child {
+            match t.serialization_view(dst.input, id.0) {
+                NodeKind::Text(Cow::Borrowed(_))
+                | NodeKind::Comment(Cow::Borrowed(_))
+                | NodeKind::CData(Cow::Borrowed(_)) => {}
+                NodeKind::ProcessingInstruction(pi) => {
+                    assert!(matches!(pi.target, Cow::Borrowed(_)));
+                    assert!(matches!(pi.data, Some(Cow::Borrowed(_))));
+                }
+                _ => panic!("expected borrowed payload"),
+            }
+            child = dst.next_sibling(id);
+        }
+        let mut out = Vec::new();
+        dst.write_node_standalone_to_writer(copied, &XmlWriteOptions::compact(), true, &mut out)
+            .unwrap();
+        assert!(t.view_cache.get().is_none());
+        let text = std::str::from_utf8(&out).unwrap();
+        assert_eq!(text.matches("&#233;").count(), 3 * 65536);
+        assert!(text.contains("<!--é--><![CDATA[é]]><?pi é?>"));
+    }
+
+    #[test]
     fn compact_namespace_repair_uses_transient_node_views() {
         let source = Parser::new()
             .parse("<o xmlns='urn:o' xmlns:p='urn:p'/>")
@@ -9525,7 +9551,7 @@ mod dom_tests {
         // a worker's hard cap) that needs escaping, and inherited namespaces.
         let big = "é<&\"x".repeat(1_000_000);
         let mut escaped = String::new();
-        write_escaped_attr(&mut escaped, &big).unwrap();
+        write_escaped_attr(&mut escaped, &big, false).unwrap();
         let mut xml =
             format!("<outer xmlns:p=\"urn:p\" xmlns=\"urn:d\"><p:root big=\"{escaped}\" z=\"1\">");
         for i in 0..2100 {
@@ -9576,7 +9602,7 @@ mod dom_tests {
         // buffered start tag. Covers the mutable and indented-compact paths.
         let value = "&<\">é".repeat(80_000);
         let mut escaped = String::new();
-        write_escaped_attr(&mut escaped, &value).unwrap();
+        write_escaped_attr(&mut escaped, &value, false).unwrap();
         let xml = format!(
             "<outer xmlns:p=\"urn:p\"><p:sub big=\"{escaped}\" s=\"a/\"><p:e/></p:sub><p:empty v=\"{escaped}\"/></outer>"
         );

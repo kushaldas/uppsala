@@ -586,6 +586,7 @@ fn test_extension_caches_match_flattened_inheritance_semantics() {
                     .iter()
                     .map(|p| match &p.kind {
                         ParticleKind::Element(decl) => decl.name.clone(),
+                        ParticleKind::Choice(_) => "choice".to_string(),
                         _ => "?".to_string(),
                     })
                     .collect()
@@ -605,7 +606,7 @@ fn test_extension_caches_match_flattened_inheritance_semantics() {
     assert_eq!(particles("Ext3").unwrap(), ["a", "b", "c"]);
     assert_eq!(particles("Restr"), None);
     assert_eq!(particles("FromEmpty").unwrap(), ["only"]);
-    assert_eq!(particles("FromChoice"), None);
+    assert_eq!(particles("FromChoice").unwrap(), ["choice", "r"]);
     // An extension that adds nothing shares its base's lists outright.
     let (ext, ext2) = (
         complex_cache(&validator, "Ext"),
@@ -853,8 +854,8 @@ fn test_parallel_batch_errors_match_serial_validation_exactly() {
         let before = super::validation::PARALLEL_BATCHES.with(|c| c.get());
         let threaded = run(threads);
         assert!(
-            super::validation::PARALLEL_BATCHES.with(|c| c.get()) >= before + 5,
-            "threads={threads}: the worker path was not taken for every run"
+            super::validation::PARALLEL_BATCHES.with(|c| c.get()) == before + 1,
+            "threads={threads}: expected one worker team across all five runs"
         );
         assert_eq!(threaded, serial, "threads={threads}");
     }
@@ -1541,4 +1542,250 @@ fn test_invalid_child_still_counts_as_one_choice_occurrence() {
     let errors = validator.validate(&doc);
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].message.contains("bad"), "{errors:?}");
+}
+
+#[test]
+fn base64_padding_requires_zero_unused_bits() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="v" type="xs:base64Binary"/>
+    </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = XsdValidator::from_schema(&schema).unwrap();
+    for (i, ch) in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        .chars()
+        .enumerate()
+    {
+        for ws in [" ", "\u{a0}"] {
+            for (value, valid) in [
+                (format!("A{ch}{ws}=="), i % 16 == 0),
+                (format!("AA{ch}{ws}="), i % 4 == 0),
+                (format!("AAA{ws}{ch}"), true),
+            ] {
+                let xml = format!("<v>{value}</v>");
+                assert_eq!(
+                    validator.validate(&parse(&xml).unwrap()).is_empty(),
+                    valid,
+                    "{xml}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn qualified_xmlns_is_an_ordinary_attribute() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="closed"><xs:complexType/></xs:element>
+      <xs:element name="open"><xs:complexType>
+        <xs:anyAttribute namespace="urn:p" processContents="skip"/>
+      </xs:complexType></xs:element>
+    </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = XsdValidator::from_schema(&schema).unwrap();
+    for (xml, valid) in [
+        ("<closed xmlns:p='urn:p'/>", true),
+        ("<closed xmlns:p='urn:p' p:xmlns='x'/>", false),
+        ("<open xmlns:p='urn:p' p:xmlns='x'/>", true),
+        ("<open xmlns:p='urn:q' p:xmlns='x'/>", false),
+    ] {
+        let errors = validator.validate(&parse(xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
+    }
+}
+
+#[test]
+fn disabled_alternatives_cannot_satisfy_required_choices() {
+    for (model, empty_ok) in [
+        ("<xs:choice>PARTS</xs:choice>", false),
+        ("<xs:choice><xs:choice>PARTS</xs:choice></xs:choice>", false),
+        (
+            "<xs:sequence><xs:choice>PARTS</xs:choice></xs:sequence>",
+            false,
+        ),
+        ("<xs:choice minOccurs='0'>PARTS</xs:choice>", true),
+        (
+            "<xs:choice><xs:sequence>PARTS</xs:sequence></xs:choice>",
+            false,
+        ),
+    ] {
+        let model = model.replace(
+            "PARTS",
+            "<xs:element name='off' minOccurs='0' maxOccurs='0'/><xs:element name='on'/>",
+        );
+        let schema = format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'><xs:element name='r'><xs:complexType>{model}</xs:complexType></xs:element></xs:schema>");
+        let validator = XsdValidator::from_schema(&parse(&schema).unwrap()).unwrap();
+        for (xml, valid) in [
+            ("<r/>", empty_ok),
+            ("<r><on/></r>", true),
+            ("<r><off/></r>", false),
+        ] {
+            let errors = validator.validate(&parse(xml).unwrap());
+            assert_eq!(errors.is_empty(), valid, "{model} {xml} {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn choice_minimum_is_checked_when_input_ends() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="r"><xs:complexType><xs:choice minOccurs="65" maxOccurs="65">
+        <xs:element name="v" type="xs:string"/>
+      </xs:choice></xs:complexType></xs:element>
+    </xs:schema>"#,
+    )
+    .unwrap();
+    let mut validator = XsdValidator::from_schema(&schema).unwrap();
+    for threads in [1, 4] {
+        validator.validation_threads = threads;
+        for count in [1, 64, 65] {
+            let xml = format!("<r>{}</r>", "<v/>".repeat(count));
+            assert_eq!(
+                validator.validate(&parse(&xml).unwrap()).is_empty(),
+                count == 65
+            );
+        }
+    }
+}
+
+#[test]
+fn repeated_sequences_share_one_worker_team_per_validation() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="Runs"><xs:sequence maxOccurs="unbounded">
+        <xs:element name="item" type="xs:int" maxOccurs="unbounded"/>
+        <xs:element name="end" type="xs:string"/>
+      </xs:sequence></xs:complexType>
+      <xs:element name="r" type="Runs"/>
+    </xs:schema>"#,
+    )
+    .unwrap();
+    let mut validator = XsdValidator::from_schema(&schema).unwrap();
+    let key = &validator.types_by_local["Runs"][0];
+    assert!(validator.types.contains_key(key));
+    let run = format!("{}<item>bad</item><end/>", "<item>1</item>".repeat(63));
+    let xml = format!("<r>{}</r>", run.repeat(24));
+    let doc = parse(&xml).unwrap();
+    validator.validation_threads = 1;
+    let expected = validator.validate(&doc);
+    assert_eq!(expected.len(), 24);
+    validator.validation_threads = 4;
+    for _ in 0..2 {
+        let before = super::validation::PARALLEL_BATCHES.with(|c| c.get());
+        assert_eq!(validator.validate(&doc), expected);
+        assert_eq!(
+            super::validation::PARALLEL_BATCHES.with(|c| c.get()),
+            before + 1
+        );
+    }
+}
+
+#[test]
+fn xsi_type_uses_the_indexed_definition_and_exact_namespace() {
+    let schema = parse(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="Record"><xs:attribute name="id" type="xs:int" use="required"/></xs:complexType>
+      <xs:element name="r" type="Record"/>
+    </xs:schema>"#).unwrap();
+    let mut validator = XsdValidator::from_schema(&schema).unwrap();
+    let key = (None, "Record".to_string());
+    // Simulate an imported schema with a different type of the same name.
+    let other = (Some("urn:other".to_string()), key.1.clone());
+    validator.types.insert(other, validator.types[&key].clone());
+    validator.finalize_validation_caches();
+    assert_eq!(validator.types_by_local["Record"].len(), 2);
+    for (name, valid) in [
+        ("Record", true),
+        ("  Record ", true),
+        ("p:Record", false),
+        ("q:Record", false),
+        ("unknown:Record", false),
+    ] {
+        let xml = format!(
+            r#"<r xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:p="urn:other" xmlns:q="urn:missing" xsi:type="{name}" id="1"/>"#
+        );
+        let errors = validator.validate(&parse(&xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
+    }
+}
+
+#[test]
+fn xsi_type_accepts_long_derivation_chains() {
+    let mut schema = String::from(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:complexType name="T0"/><xs:element name="r" type="T0"/>"#,
+    );
+    for i in 1..=64 {
+        schema.push_str(&format!(r#"<xs:complexType name="T{i}"><xs:complexContent><xs:extension base="T{}"/></xs:complexContent></xs:complexType>"#, i - 1));
+    }
+    schema.push_str("</xs:schema>");
+    let validator = XsdValidator::from_schema(&parse(&schema).unwrap()).unwrap();
+    let doc = parse(r#"<r xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="T64"/>"#)
+        .unwrap();
+    let errors = validator.validate(&doc);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn extension_cache_preserves_choice_and_sequence_occurrences() {
+    let schema = parse(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="Base"><xs:choice>
+        <xs:element name="off" minOccurs="0" maxOccurs="0"/>
+        <xs:element name="a"/><xs:element name="b"/>
+      </xs:choice></xs:complexType>
+      <xs:complexType name="Ext"><xs:complexContent><xs:extension base="Base">
+        <xs:sequence minOccurs="0" maxOccurs="2"><xs:element name="x"/><xs:element name="y"/></xs:sequence>
+      </xs:extension></xs:complexContent></xs:complexType>
+      <xs:element name="r"><xs:complexType><xs:complexContent><xs:extension base="Ext">
+        <xs:choice><xs:element name="tail"/><xs:element name="end"/></xs:choice>
+      </xs:extension></xs:complexContent></xs:complexType></xs:element>
+    </xs:schema>"#).unwrap();
+    let validator = XsdValidator::from_schema(&schema).unwrap();
+    for (xml, valid) in [
+        ("<r><a/><tail/></r>", true),
+        ("<r><b/><x/><y/><x/><y/><end/></r>", true),
+        ("<r><a/><x/><tail/></r>", false),
+        ("<r><tail/></r>", false),
+        ("<r><a/></r>", false),
+        ("<r><b/><x/><y/><x/><y/><x/><y/><end/></r>", false),
+    ] {
+        let errors = validator.validate(&parse(xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
+    }
+}
+
+#[test]
+fn nilled_and_simple_elements_check_attributes() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="v" type="xs:string" nillable="true"/>
+        <xs:complexType name="Record">
+          <xs:sequence><xs:element name="required"/></xs:sequence>
+          <xs:attribute name="id" type="xs:int" use="required"/>
+        </xs:complexType>
+        <xs:element name="r" type="Record" nillable="true"/>
+    </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = XsdValidator::from_schema(&schema).unwrap();
+    for (instance, valid) in [
+        ("v p:xmlns='x'", false),
+        ("v i:nil='true'", true),
+        ("v i:nil='invalid'", false),
+        ("v i:nil='1' p:xmlns='x'", false),
+        ("r i:nil='true' id='4'", true),
+        ("r i:nil=' 1 ' i:type='Record' id='4'", true),
+        ("r i:nil='true'", false),
+        ("r i:nil='true' id='bad'", false),
+        ("r i:nil='true' id='4' p:xmlns='x'", false),
+    ] {
+        let xml = format!(
+            "<{instance} xmlns:i='http://www.w3.org/2001/XMLSchema-instance' xmlns:p='urn:p'/>"
+        );
+        let errors = validator.validate(&parse(&xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
+    }
 }

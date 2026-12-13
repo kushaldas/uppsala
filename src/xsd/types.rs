@@ -18,6 +18,9 @@ use super::wildcard::{
 pub(super) type SubstitutionGroupMap =
     HashMap<(Option<String>, String), Vec<(Option<String>, String)>>;
 
+/// Index full names only. Definitions remain in their original maps.
+pub(super) type LocalNameIndex = HashMap<String, Vec<QNameKey>>;
+
 /// An XSD validator that holds a compiled schema and validates documents against it.
 ///
 /// Built from a parsed XSD schema document via [`XsdValidator::from_schema`] or
@@ -55,13 +58,10 @@ pub struct XsdValidator {
     pub(super) lenient: bool,
     /// Pre-indexed zero-allocation lookup tables populated once at the end of
     /// schema construction (`state.depth == 0`).
-    pub(super) elements_vec: Vec<((Option<String>, String), ElementDecl)>,
-    pub(super) elements_by_local: HashMap<String, Vec<usize>>,
-    pub(super) types_vec: Vec<((Option<String>, String), TypeDef)>,
-    pub(super) types_by_local: HashMap<String, Vec<usize>>,
-    pub(super) global_attrs_vec: Vec<((Option<String>, String), AttributeDecl)>,
-    pub(super) global_attrs_by_local: HashMap<String, Vec<usize>>,
-    pub(super) subst_by_local: HashMap<String, Vec<SubstGroupEntry>>,
+    pub(super) elements_by_local: LocalNameIndex,
+    pub(super) types_by_local: LocalNameIndex,
+    pub(super) global_attrs_by_local: LocalNameIndex,
+    pub(super) subst_by_local: LocalNameIndex,
     /// Validation caches of inline complex types whose cache holds content
     /// particles, keyed by the address of the type definition. Owned here
     /// rather than by the type so the particles (which own inline types) can
@@ -78,7 +78,6 @@ pub(crate) type InlineCacheTable =
     crate::fasthash::FastHashMap<usize, (Arc<TypeDef>, Arc<ComplexTypeCache>)>;
 
 pub(crate) type QNameKey = (Option<String>, String);
-pub(crate) type SubstGroupEntry = (QNameKey, Vec<QNameKey>);
 
 /// An element declaration parsed from the schema.
 ///
@@ -763,9 +762,8 @@ pub(crate) struct ComplexTypeCache {
     pub(super) has_required_attr: bool,
     pub(super) effective_wildcard: Option<Arc<EffectiveWildcard>>,
     pub(super) effective_particles: Option<Arc<SegList<Particle>>>,
-    /// This type's own sequence particles as a shareable list (`None` inside
-    /// when its content is not a sequence or empty), built the first time a
-    /// type extending it needs them so every such extension shares one copy.
+    /// Particles for this type when it is the first part of an extension
+    /// sequence. All direct extensions share the same list.
     pub(super) own_sequence: OnceLock<Option<Arc<SegList<Particle>>>>,
 }
 

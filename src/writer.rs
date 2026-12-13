@@ -944,6 +944,7 @@ pub(crate) fn write_escaped_run_dyn(
     out: &mut dyn core::fmt::Write,
     s: &str,
     is_attr: bool,
+    ascii_charrefs: bool,
 ) -> core::fmt::Result {
     let bytes = s.as_bytes();
     let mut i = 0usize;
@@ -964,7 +965,9 @@ pub(crate) fn write_escaped_run_dyn(
             // XML character, otherwise emit the replacement character.
             let ch = s[i..].chars().next().unwrap();
             let n = ch.len_utf8();
-            if is_xml_char(ch) {
+            if ascii_charrefs {
+                write!(out, "&#{};", sanitized_xml_char(ch) as u32)?;
+            } else if is_xml_char(ch) {
                 out.write_str(&s[i..i + n])?;
             } else {
                 out.write_char('\u{FFFD}')?;
@@ -980,6 +983,7 @@ pub(crate) fn write_escaped_run_dyn(
                 b'\t' if is_attr => out.write_str("&#x9;")?,
                 b'\n' if is_attr => out.write_str("&#xA;")?,
                 // Remaining ASCII control characters are all invalid XML chars.
+                _ if ascii_charrefs => out.write_str("&#65533;")?,
                 _ => out.write_char(sanitized_xml_char(b as char))?,
             }
             i += 1;

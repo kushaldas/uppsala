@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 
-use crate::dom::{Document, NodeId, NodeKind};
+use crate::dom::{Document, NodeId, NodeKindTag};
 
 /// The XML namespace URI (`http://www.w3.org/XML/1998/namespace`),
 /// bound to the `xml` prefix by definition.
@@ -214,11 +214,11 @@ pub fn build_resolver_for_node<'a>(
 
     // Walk from root to node, pushing scopes
     for &id in &chain {
-        if let Some(NodeKind::Element(elem)) = doc.node_kind(id) {
+        if doc.node_kind_tag_of(id) == Some(NodeKindTag::Element) {
             resolver.push_scope();
-            for (prefix, uri) in &elem.namespace_declarations {
-                resolver.declare(prefix.clone(), uri.clone());
-            }
+            doc.for_each_ns_decl(id, |prefix, uri| {
+                resolver.declare(Cow::Borrowed(prefix), Cow::Borrowed(uri));
+            });
         }
     }
 

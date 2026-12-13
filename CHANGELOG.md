@@ -35,11 +35,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Speed up XSD validation of large documents: per-complex-type attributes,
-  wildcards, and particles are resolved once at schema build time, validation
-  reads compact trees without materializing nodes, and large runs of sibling
-  elements are validated on up to 4 threads with errors reported in the same
-  order as serial validation.
+- Resolve XSD attributes, wildcards, and particles at schema build time.
+  Lookup tables index expanded names and share the original definitions.
+  Each validation can start up to four workers for its first large run of
+  siblings. Errors retain their serial order.
+- Include live attribute edits in whole-root compact import estimates.
+  Repacking attribute slots leaves the string arena in place when only
+  slots need reclaiming.
+- Borrow imported and edited strings during namespace repair. Byte output
+  writes directly into the caller's vector on the fallback path.
 - Build XSD complex-type caches iteratively in dependency order and share
   inherited attributes and particles with the base type, so a long derivation
   chain neither overflows the stack nor retains quadratic copies. Each cache
@@ -63,6 +67,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Limit ASCII character references to text and attribute values. XML names,
+  comments, CDATA and processing instructions retain their UTF-8 content.
+- Reject nonzero padding bits in `xs:base64Binary` values.
+- Resolve `xsi:type` by expanded name, including across long derivation
+  chains. Preserve choices and sequence occurrence limits in extensions.
+- Enforce required choice counts even when the input ends early or a
+  disabled alternative has `minOccurs="0"`.
+- Check attributes on simple and nilled elements. Treat `p:xmlns` as an
+  ordinary qualified attribute when checking declarations and wildcards.
 - Match explicitly declared attributes such as `p:xmlns` and
   `xsi:schemaLocation` against their schema declarations before applying the
   namespace-declaration and `xsi:*` exemptions, so required presence and

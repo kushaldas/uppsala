@@ -456,12 +456,14 @@ const BASE64_LUT: [u8; 256] = {
 fn is_valid_base64_binary(text: &str) -> bool {
     let mut non_ws = 0usize;
     let mut pad_count = 0u8;
+    let mut last = 0;
     for &b in text.as_bytes() {
         match BASE64_LUT[b as usize] {
             1 => {
                 if pad_count > 0 {
                     return false;
                 }
+                last = b;
                 non_ws += 1;
             }
             2 => {}
@@ -479,13 +481,14 @@ fn is_valid_base64_binary(text: &str) -> bool {
             _ => return false,
         }
     }
-    non_ws == 0 || (non_ws.is_multiple_of(4) && pad_count <= 2)
+    valid_base64_tail(non_ws, pad_count, last)
 }
 
 #[cold]
 fn is_valid_base64_binary_unicode(text: &str) -> bool {
     let mut non_ws = 0usize;
     let mut pad_count = 0u8;
+    let mut last = 0;
     for c in text.chars() {
         if c.is_whitespace() {
             continue;
@@ -500,12 +503,25 @@ fn is_valid_base64_binary_unicode(text: &str) -> bool {
             if pad_count > 0 {
                 return false;
             }
+            last = c as u8;
             non_ws += 1;
         } else {
             return false;
         }
     }
-    non_ws == 0 || (non_ws.is_multiple_of(4) && pad_count <= 2)
+    valid_base64_tail(non_ws, pad_count, last)
+}
+
+/// The final sextet must have zeroes in all unused bits. The two
+/// alphabets below are the multiples of four and sixteen, respectively.
+fn valid_base64_tail(len: usize, padding: u8, last: u8) -> bool {
+    len.is_multiple_of(4)
+        && match padding {
+            0 => true,
+            1 => b"AEIMQUYcgkosw048".contains(&last),
+            2 => b"AQgw".contains(&last),
+            _ => false,
+        }
 }
 
 /// Zero-allocation single-pass `xs:hexBinary` validator.

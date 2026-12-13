@@ -666,12 +666,15 @@ impl<'a> CompactTree<'a> {
                 && (src_root.byte_end_pos as usize) >= (src_root.byte_pos as usize)
                 && (src_root.byte_end_pos as usize) <= src_input.len()
             {
-                (src_root.byte_end_pos - src_root.byte_pos) as usize
+                // SourceRange copies the original XML plus decoded values
+                // (e.g. entity references) already stored outside that span.
+                ((src_root.byte_end_pos - src_root.byte_pos) as usize)
+                    .saturating_add(self.owned_strings.len())
             } else {
-                self.owned_strings
-                    .len()
-                    .saturating_add(self.edit_str().len())
+                self.owned_strings.len()
             };
+            let live_edits = self.edit_str().len() - self.edit_dead_bytes as usize;
+            let owned_bytes = owned_bytes.saturating_add(live_edits);
             return Some((
                 count,
                 self.attrs.len() - self.dead_attr_slots as usize,
@@ -926,21 +929,25 @@ impl<'a> CompactTree<'a> {
         }
     }
 
-    /// True once attribute edits have left enough unreferenced storage behind
+    /// Repack once attribute edits have left enough unreferenced storage behind
     /// that an `O(nodes + attrs)` compaction pass is amortized `O(1)` per edit.
     #[inline]
-    fn attr_storage_gc_due(&self) -> bool {
+    fn collect_attr_storage_if_due(&mut self, limit: usize) {
         let dead_bytes = self.edit_dead_bytes as usize;
         let dead_slots = self.dead_attr_slots as usize;
         if dead_bytes < ATTR_GC_MIN_DEAD_BYTES && dead_slots < ATTR_GC_MIN_DEAD_SLOTS {
-            return false;
+            return;
         }
         let records = self.nodes.len() + self.attrs.len();
         let region = self.edit_str().len();
-        (dead_bytes >= ATTR_GC_MIN_DEAD_BYTES
+        let strings_due = dead_bytes >= ATTR_GC_MIN_DEAD_BYTES
             && dead_bytes >= records.saturating_mul(2)
-            && dead_bytes.saturating_mul(2) >= region)
+            && dead_bytes.saturating_mul(2) >= region;
+        if strings_due
             || (dead_slots >= ATTR_GC_MIN_DEAD_SLOTS && dead_slots.saturating_mul(4) >= records)
+        {
+            self.repack_attrs(limit, strings_due);
+        }
     }
 
     /// Reclaim storage abandoned by in-place attribute edits: drop dead
@@ -955,6 +962,10 @@ impl<'a> CompactTree<'a> {
     /// `compact_attr_storage` with an explicit largest usable `attrs` start
     /// index, so the choice of repacking order is unit-testable.
     pub(crate) fn compact_attr_storage_with_limit(&mut self, attr_start_limit: usize) -> bool {
+        self.repack_attrs(attr_start_limit, self.edit_dead_bytes != 0)
+    }
+
+    fn repack_attrs(&mut self, attr_start_limit: usize, compact_strings: bool) -> bool {
         if self.tree_node_len as usize != self.nodes.len() {
             return false;
         }
@@ -989,8 +1000,8 @@ impl<'a> CompactTree<'a> {
         };
         let mut new_attrs: Vec<CompactAttr> = Vec::with_capacity(live_attrs);
         let old_edit = self.edit_strings.as_deref().map_or("", String::as_str);
-        let mut new_edit =
-            String::with_capacity(old_edit.len().saturating_sub(self.edit_dead_bytes as usize));
+        let mut new_edit = compact_strings
+            .then(|| String::with_capacity(old_edit.len() - self.edit_dead_bytes as usize));
         let node_count = self.nodes.len();
         let steps = physical_order.as_ref().map_or(node_count, |o| o.len());
         for step in 0..steps {
@@ -1010,8 +1021,13 @@ impl<'a> CompactTree<'a> {
             let start = n.elem_attr_start();
             let new_start = new_attrs.len();
             debug_assert!(new_start <= attr_start_limit);
-            for pos in start..start + len {
-                let mut a = self.attrs[pos];
+            self.nodes[i].aux1 = CompactNode::pack_elem_attrs(new_start, len);
+            new_attrs.extend_from_slice(&self.attrs[start..start + len]);
+            // Slot pressure alone never requires moving any payload bytes.
+            let Some(new_edit) = &mut new_edit else {
+                continue;
+            };
+            for a in &mut new_attrs[new_start..] {
                 if (a.name_start & (ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT))
                     == (ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT)
                 {
@@ -1032,9 +1048,7 @@ impl<'a> CompactTree<'a> {
                         a.val_start = (moved as u32) | VAL_EDIT_BIT;
                     }
                 }
-                new_attrs.push(a);
             }
-            self.nodes[i].aux1 = CompactNode::pack_elem_attrs(new_start, len);
         }
         if physical_order.is_some() {
             for n in &mut self.nodes {
@@ -1044,12 +1058,10 @@ impl<'a> CompactTree<'a> {
             }
         }
         self.attrs = new_attrs;
-        self.edit_strings = if new_edit.is_empty() {
-            None
-        } else {
-            Some(Box::new(new_edit))
-        };
-        self.edit_dead_bytes = 0;
+        if let Some(new_edit) = new_edit {
+            self.edit_strings = (!new_edit.is_empty()).then(|| Box::new(new_edit));
+            self.edit_dead_bytes = 0;
+        }
         self.dead_attr_slots = 0;
         // Materialized views own all strings copied from the edit arena.
         true
@@ -1130,9 +1142,6 @@ impl<'a> CompactTree<'a> {
             return Err(());
         }
 
-        if self.attr_storage_gc_due() {
-            self.compact_attr_storage_with_limit(attr_start_limit);
-        }
         let res = match self.set_attribute_compact_once(
             id,
             input,
@@ -1159,8 +1168,8 @@ impl<'a> CompactTree<'a> {
             }
             Err(()) => Err(()),
         };
-        if res.is_ok() && self.attr_storage_gc_due() {
-            self.compact_attr_storage_with_limit(attr_start_limit);
+        if res.is_ok() {
+            self.collect_attr_storage_if_due(attr_start_limit);
         }
         res
     }
@@ -1403,9 +1412,7 @@ impl<'a> CompactTree<'a> {
         let new_start = if new_len == 0 { 0 } else { attr_start };
         self.nodes[id].aux1 = CompactNode::pack_elem_attrs(new_start, new_len);
         self.invalidate_attribute_view(id);
-        if self.attr_storage_gc_due() {
-            self.compact_attr_storage_with_limit(ELEM_ATTR_START_MAX);
-        }
+        self.collect_attr_storage_if_due(ELEM_ATTR_START_MAX);
         Ok(Some(old))
     }
 
@@ -1892,7 +1899,7 @@ impl<'a> CompactTree<'a> {
             return Some(());
         }
         let live = self.attrs.len() - self.dead_attr_slots as usize;
-        (live <= available_start && self.compact_attr_storage_with_limit(limit)).then_some(())
+        (live <= available_start && self.repack_attrs(limit, false)).then_some(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2885,6 +2892,63 @@ impl<'a> CompactTree<'a> {
         });
         // SAFETY: re-narrow the lifetime back to `'a` before exposing to callers.
         Some(unsafe { std::mem::transmute::<&NodeKind<'static>, &NodeKind<'a>>(entry) })
+    }
+
+    /// Short-lived view for namespace repair. Even imported and edited
+    /// strings borrow from the tree. Never store this view in the node cache.
+    pub(crate) fn serialization_view<'s>(&'s self, input: &'s str, idx: usize) -> NodeKind<'s> {
+        let n = self.nodes[idx];
+        let uri = |id: u16| {
+            self.namespaces
+                .get(id as usize)
+                .map(|s| Cow::Borrowed(s.as_ref()))
+        };
+        match n.kind {
+            KIND_ELEMENT => {
+                let owned = &self.owned_strings;
+                let edit = self.edit_str();
+                let attributes = self
+                    .elem_attrs(n)
+                    .iter()
+                    .map(|a| Attribute {
+                        name: QName {
+                            namespace_uri: uri(a.ns_id()),
+                            prefix: a.prefix_in(input, owned, edit).map(Cow::Borrowed),
+                            local_name: Cow::Borrowed(a.local_name_in(input, owned, edit)),
+                        },
+                        value: Cow::Borrowed(a.value_str(input, owned, edit)),
+                    })
+                    .collect();
+                let namespace_declarations = self
+                    .elem_ns_decls(idx as u32, n)
+                    .iter()
+                    .map(|d| {
+                        (
+                            Cow::Borrowed(d.prefix_in(input, owned)),
+                            uri(d.ns_id).unwrap_or(Cow::Borrowed("")),
+                        )
+                    })
+                    .collect();
+                NodeKind::Element(Element {
+                    name: QName {
+                        namespace_uri: uri(n.ns_id),
+                        prefix: self.elem_prefix(n, input).map(Cow::Borrowed),
+                        local_name: Cow::Borrowed(self.elem_local_name(n, input)),
+                    },
+                    attributes,
+                    namespace_declarations,
+                })
+            }
+            KIND_TEXT => NodeKind::Text(Cow::Borrowed(self.text_str(n, input))),
+            KIND_CDATA => NodeKind::CData(Cow::Borrowed(self.text_str(n, input))),
+            KIND_COMMENT => NodeKind::Comment(Cow::Borrowed(self.text_str(n, input))),
+            KIND_PI => NodeKind::ProcessingInstruction(ProcessingInstruction {
+                target: Cow::Borrowed(self.pi_target_str(n, input)),
+                data: self.pi_data_str(n, input).map(Cow::Borrowed),
+            }),
+            // Document and virtual attribute nodes have no serialized payload.
+            _ => NodeKind::Document,
+        }
     }
 
     /// Materialize one `CompactNode` into a full [`NodeKind<'a>`].
@@ -4369,6 +4433,7 @@ impl<'a> CompactParser<'a> {
 }
 
 /// Fast ASCII name-start byte check (`A-Z`, `a-z`, `_`, `:`).
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn is_ascii_name_start(b: u8) -> bool {
     (b | 0x20).wrapping_sub(b'a') < 26 || b == b'_' || b == b':'
@@ -6478,6 +6543,32 @@ mod attribute_storage_tests {
     fn set(tree: &mut CompactTree<'_>, id: usize, name: &str, value: &str) {
         tree.set_attribute_compact(id, "", name, None, None, value)
             .unwrap();
+    }
+
+    #[test]
+    fn slot_pressure_preserves_the_edit_arena() {
+        let mut tree = root_tree();
+        let other = tree
+            .import_subtree_from(&root_tree(), "", 1, &[], Some(1), "")
+            .unwrap();
+        set(&mut tree, 1, "big", &"x".repeat(1 << 20));
+        tree.edit_strings_mut().reserve(65536);
+        let start = tree.edit_str().as_ptr();
+        // Alternate nodes so each added attribute abandons a range.
+        // Leave a few dead string bytes below the string GC threshold.
+        set(&mut tree, 1, "small", "old");
+        set(&mut tree, other, "anchor", "x");
+        set(&mut tree, 1, "small", "longer");
+        let mut collected = false;
+        for i in 0..64 {
+            let before = tree.dead_attr_slots;
+            set(&mut tree, 1, &format!("a{i}"), "x");
+            set(&mut tree, other, &format!("b{i}"), "y");
+            collected |= tree.dead_attr_slots < before;
+        }
+        assert!(collected);
+        assert_eq!(tree.edit_str().as_ptr(), start);
+        assert_eq!(tree.edit_dead_bytes, 3);
     }
 
     #[test]
