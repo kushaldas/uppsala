@@ -667,3 +667,230 @@ fn redefined_simple_content_uses_original_value_type() {
         assert_eq!(errors.is_empty(), valid, "{xml}: {errors:?}");
     }
 }
+
+#[test]
+fn redefined_group_retains_reference_occurrence_bounds() {
+    let dir = mkdir_unique("redefine-group-bounds");
+    fs::write(
+        dir.join("base.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:group name="G"><xs:sequence><xs:element name="a"/></xs:sequence></xs:group>
+          <xs:complexType name="T"><xs:group ref="G" minOccurs="0" maxOccurs="2"/></xs:complexType>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    let schema = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:redefine schemaLocation="base.xsd">
+        <xs:group name="G"><xs:sequence><xs:group ref="G"/><xs:element name="b"/></xs:sequence></xs:group>
+      </xs:redefine>
+      <xs:element name="r" type="T"/>
+    </xs:schema>"#;
+    fs::write(dir.join("schema.xsd"), schema).unwrap();
+    let validator = XsdValidator::from_schema_with_base_path(
+        &parse(schema).unwrap(),
+        Some(&dir.join("schema.xsd")),
+    )
+    .unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    for (xml, valid) in [
+        ("<r/>", true),
+        ("<r><a/></r>", false),
+        ("<r><a/><b/><a/><b/></r>", true),
+        ("<r><a/><b/><a/><b/><a/><b/></r>", false),
+    ] {
+        let errors = validator.validate(&parse(xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml}: {errors:?}");
+    }
+}
+
+/// XSD 1.1 §§4.2.3 and 4.2.6.2 distinguish a missing location from a
+/// resolved resource that fails the schema or namespace requirements.
+#[test]
+fn resolved_schema_documents_must_match_the_directive() {
+    let dir = mkdir_unique("composition-namespace");
+    let outer = dir.join("outer.xsd");
+    let inner = dir.join("inner.xsd");
+    for (directive, target, valid) in [
+        ("include", "", true),
+        ("include", "targetNamespace='urn:outer'", true),
+        ("include", "targetNamespace='urn:other'", false),
+        ("redefine", "targetNamespace='urn:other'", false),
+        ("import", "", true),
+        ("import", "targetNamespace='urn:other'", false),
+        ("import namespace='urn:other'", "", false),
+        (
+            "import namespace='urn:other'",
+            "targetNamespace='urn:wrong'",
+            false,
+        ),
+        (
+            "import namespace='urn:other'",
+            "targetNamespace='urn:other'",
+            true,
+        ),
+    ] {
+        let schema = format!(
+            "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' targetNamespace='urn:outer'>
+              <xs:{directive} schemaLocation='inner.xsd'/>
+            </xs:schema>"
+        );
+        fs::write(&outer, &schema).unwrap();
+        fs::write(
+            &inner,
+            format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' {target}/>"),
+        )
+        .unwrap();
+        let result =
+            XsdValidator::from_schema_with_base_path(&parse(&schema).unwrap(), Some(&outer));
+        assert_eq!(
+            result.is_ok(),
+            valid,
+            "{directive} {target} {:?}",
+            result.err()
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn resolved_include_must_be_well_formed() {
+    let dir = mkdir_unique("malformed-include");
+    let schema = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:include schemaLocation="inner.xsd"/>
+    </xs:schema>"#;
+    let outer = dir.join("outer.xsd");
+    fs::write(&outer, schema).unwrap();
+    fs::write(dir.join("inner.xsd"), "<broken>").unwrap();
+    let result = XsdValidator::from_schema_with_base_path(&parse(schema).unwrap(), Some(&outer));
+    fs::remove_dir_all(dir).unwrap();
+    let error = result
+        .err()
+        .expect("malformed include accepted")
+        .to_string();
+    assert!(
+        error.contains("inner.xsd") && error.contains("well-formed"),
+        "{error}"
+    );
+}
+
+/// src-import clause 1 applies even without a location hint.
+#[test]
+fn cannot_import_the_schemas_own_namespace() {
+    for (target, namespace, valid) in [
+        ("", "", false),
+        ("targetNamespace='urn:t'", "namespace='urn:t'", false),
+        ("targetNamespace='urn:t'", "", true),
+        ("", "namespace='urn:t'", true),
+    ] {
+        let schema = format!(
+            "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' {target}>
+              <xs:import {namespace}/>
+            </xs:schema>"
+        );
+        assert_eq!(
+            XsdValidator::from_schema(&parse(&schema).unwrap()).is_ok(),
+            valid,
+            "{schema}"
+        );
+    }
+}
+
+#[test]
+fn unresolved_attribute_refs_cannot_use_the_placeholder_string_type() {
+    let schema = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                       xmlns:i="http://www.w3.org/2001/XMLSchema-instance">
+      <xs:attribute name="a" type="xs:int"/>
+      <xs:element name="r"><xs:complexType>
+        <xs:attribute xmlns="urn:other" ref="a"/>
+        <xs:attribute ref="i:noNamespaceSchemaLocation"/>
+      </xs:complexType></xs:element>
+    </xs:schema>"#;
+    let validator = XsdValidator::from_schema(&parse(schema).unwrap()).unwrap();
+    let missing = parse(r#"<r xmlns:p="urn:other" p:a="42"/>"#).unwrap();
+    let errors = validator.validate(&missing);
+    assert!(
+        errors.iter().any(|e| e.message.contains("{urn:other}a")),
+        "{errors:?}"
+    );
+    let builtin = parse(r#"<r xmlns:i="http://www.w3.org/2001/XMLSchema-instance" i:noNamespaceSchemaLocation="test.xsd"/>"#).unwrap();
+    assert!(validator.validate(&builtin).is_empty());
+    let typo = schema.replace("ref=\"a\"", "ref=\"typo:a\"");
+    assert!(XsdValidator::from_schema(&parse(&typo).unwrap()).is_err());
+}
+
+/// XSD 1.1 §§3.11.4–5 and 4.2.3. A key contributed by a chameleon
+/// include takes the including schema's namespace. A same-named key
+/// from another namespace must not satisfy a reference to that key.
+#[test]
+fn chameleon_identity_constraints_use_expanded_names() {
+    let dir = mkdir_unique("chameleon-key");
+    fs::write(
+        dir.join("child.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:element name="item" type="xs:string">
+            <xs:key name="k"><xs:selector xpath="."/><xs:field xpath="."/></xs:key>
+            <xs:keyref name="selfRef" refer="k"><xs:selector xpath="."/><xs:field xpath="."/></xs:keyref>
+          </xs:element>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("other.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:other">
+          <xs:element name="item" type="xs:string">
+            <xs:key name="k"><xs:selector xpath="."/><xs:field xpath="."/></xs:key>
+          </xs:element>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    let schema = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+        targetNamespace="urn:items" xmlns:m="urn:items" xmlns:other="urn:other">
+      <xs:include schemaLocation="child.xsd"/>
+      <xs:import namespace="urn:other" schemaLocation="other.xsd"/>
+      <xs:element name="root">
+        <xs:complexType><xs:sequence>
+          <xs:element ref="m:item"/>
+          <xs:element ref="other:item"/>
+          <xs:element name="ref" type="xs:string"/>
+        </xs:sequence></xs:complexType>
+        <xs:keyref name="r" refer="m:k"><xs:selector xpath="ref"/><xs:field xpath="."/></xs:keyref>
+      </xs:element>
+    </xs:schema>"#;
+    let path = dir.join("schema.xsd");
+    fs::write(&path, schema).unwrap();
+    let instance = r#"<m:root xmlns:m="urn:items"><m:item>x</m:item><item xmlns="urn:other">y</item><ref>x</ref></m:root>"#;
+    let errors = validate(schema, &path, instance);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = validate(
+        schema,
+        &path,
+        &instance.replace("<ref>x</ref>", "<ref>y</ref>"),
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("no matching key value")),
+        "{errors:?}"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// §3.17.6 clause 2 applies to the combined component set after inclusion.
+#[test]
+fn separate_schema_documents_cannot_redeclare_a_global_element() {
+    let dir = mkdir_unique("duplicate-component");
+    let schema = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="x" type="xs:int"/></xs:schema>"#;
+    fs::write(dir.join("a.xsd"), schema).unwrap();
+    fs::write(dir.join("b.xsd"), schema).unwrap();
+    for other in [
+        r#"<xs:element name="x"/>"#,
+        r#"<xs:include schemaLocation="b.xsd"/>"#,
+    ] {
+        let main = format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:include schemaLocation="a.xsd"/>{other}</xs:schema>"#
+        );
+        let doc = parse(&main).unwrap();
+        assert!(XsdValidator::from_schema_with_base_path(&doc, Some(&dir)).is_err());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

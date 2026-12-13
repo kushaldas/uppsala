@@ -1,0 +1,242 @@
+//! XSD 1.1 Part 1 particle mappings and the unordered language of all groups.
+
+use uppsala::{parse, XsdValidator};
+
+fn schema(declarations: &str) -> String {
+    format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>{declarations}</xs:schema>")
+}
+
+fn root(content: &str) -> String {
+    format!("<xs:element name='r'><xs:complexType>{content}</xs:complexType></xs:element>")
+}
+
+fn reject(declarations: &str) {
+    let source = schema(declarations);
+    let doc = parse(&source).unwrap();
+    assert!(XsdValidator::from_schema(&doc).is_err(), "{source}");
+}
+
+fn check(declarations: &str, cases: &[(&str, bool)]) {
+    let source = schema(declarations);
+    let validator = XsdValidator::from_schema(&parse(&source).unwrap()).unwrap();
+    for (children, valid) in cases {
+        let xml = format!("<r>{children}</r>");
+        let errors = validator.validate(&parse(&xml).unwrap());
+        assert_eq!(errors.is_empty(), *valid, "{xml} {source} {errors:?}");
+    }
+}
+
+#[test]
+fn particle_correct_checks_both_lexical_forms_and_effective_bounds() {
+    for particle in [
+        "<xs:element name='x' minOccurs='-1'/>",
+        "<xs:element name='x' maxOccurs='1.0'/>",
+        "<xs:element name='x' maxOccurs=''/>",
+        "<xs:element name='x' minOccurs='unbounded'/>",
+        "<xs:element name='x' minOccurs='2'/>",
+        "<xs:element name='x' maxOccurs='0'/>",
+        "<xs:element name='x' maxOccurs='&#xa0;2'/>",
+        "<xs:element ref='x' maxOccurs='1 2'/>",
+        "<xs:any maxOccurs='UNBOUNDED'/>",
+        "<xs:choice minOccurs='3' maxOccurs='2'><xs:any/></xs:choice>",
+        "<xs:sequence minOccurs='18446744073709551617' maxOccurs='18446744073709551616'><xs:any/></xs:sequence>",
+    ] {
+        reject(&format!("<xs:element name='x'/>{}", root(&format!("<xs:sequence>{particle}</xs:sequence>"))));
+    }
+    reject(&root("<xs:sequence maxOccurs='-2'><xs:any/></xs:sequence>"));
+    reject("<xs:complexType name='T'><xs:complexContent><xs:extension base='xs:anyType'><xs:choice minOccurs='7' maxOccurs='6'><xs:any/></xs:choice></xs:extension></xs:complexContent></xs:complexType>");
+    reject("<xs:group name='G'><xs:sequence><xs:any/></xs:sequence></xs:group><xs:complexType name='T'><xs:group ref='G' minOccurs='2'/></xs:complexType>");
+}
+
+#[test]
+fn normalized_bounds_count_in_value_space() {
+    check(
+        &root("<xs:sequence><xs:element name='x' minOccurs=' +002 ' maxOccurs='  unbounded  '/><xs:element name='y' minOccurs='-00' maxOccurs='18446744073709551616'/></xs:sequence>"),
+        &[("", false), ("<x/>", false), ("<x/><x/>", true), ("<x/><x/><x/><y/><y/>", true)],
+    );
+    check(
+        &root("<xs:sequence><xs:element xmlns:z='urn:z' name='a' z:minOccurs='0' z:maxOccurs='bad'/></xs:sequence>"),
+        &[("", false), ("<a/>", true), ("<a/><a/>", false)],
+    );
+}
+
+#[test]
+fn occurrences_belong_to_particles_not_definitions() {
+    for attr in ["minOccurs='1'", "maxOccurs='1'"] {
+        reject(&format!("<xs:element name='r' {attr}/>"));
+        reject(&format!(
+            "<xs:group name='G' {attr}><xs:sequence/></xs:group>"
+        ));
+        for kind in ["sequence", "choice", "all"] {
+            reject(&format!(
+                "<xs:group name='G'><xs:{kind} {attr}/></xs:group>"
+            ));
+        }
+    }
+}
+
+#[test]
+fn zero_bounds_map_to_no_component() {
+    for model in [
+        "<xs:all minOccurs='0' maxOccurs='0'><xs:element name='x'/></xs:all>",
+        "<xs:all><xs:element name='x' minOccurs='0' maxOccurs='0'/></xs:all>",
+        "<xs:group ref='G' minOccurs='0' maxOccurs='0'/>",
+    ] {
+        let declarations = format!(
+            "<xs:group name='G'><xs:all><xs:element name='x'/></xs:all></xs:group>{}",
+            root(model)
+        );
+        check(&declarations, &[("", true), ("<x/>", false)]);
+    }
+}
+
+#[test]
+fn all_group_placement_and_reference_bounds_are_checked() {
+    for model in [
+        "<xs:all minOccurs='2' maxOccurs='2'/>",
+        "<xs:all maxOccurs='unbounded'/>",
+        "<xs:group ref='G' maxOccurs='2'/>",
+        "<xs:all><xs:group ref='G' minOccurs='0'/></xs:all>",
+        "<xs:all><xs:group ref='G' maxOccurs='2'/></xs:all>",
+        "<xs:all><xs:group ref='S'/></xs:all>",
+        "<xs:all><xs:choice/></xs:all>",
+        "<xs:sequence><xs:all/></xs:sequence>",
+        "<xs:choice><xs:group ref='G'/></xs:choice>",
+    ] {
+        reject(&format!("<xs:group name='G'><xs:all><xs:element name='x'/></xs:all></xs:group><xs:group name='S'><xs:sequence/></xs:group>{}",root(model)));
+    }
+}
+
+#[test]
+fn unordered_members_have_independent_occurrence_counts() {
+    let declarations = format!(
+        "<xs:group name='G'><xs:all><xs:element name='a' type='xs:int' minOccurs='2' maxOccurs='3'/></xs:all></xs:group>{}",
+        root("<xs:all minOccurs='0'><xs:group ref='G'/><xs:element name='b'/></xs:all>")
+    );
+    check(
+        &declarations,
+        &[
+            ("", true),
+            ("<b/>", false),
+            ("<a>1</a><b/>", false),
+            ("<a>1</a><b/><a>2</a>", true),
+            ("<a>1</a><b/><a>bad</a>", false),
+            ("<b/><a>1</a><a>2</a><a>3</a>", true),
+            ("<a>1</a><a>2</a><b/><a>3</a><a>4</a>", false),
+        ],
+    );
+}
+
+/// The element particle wins while available. A further matching child can
+/// still be consumed by the wildcard (the example in §3.8.4.1.3).
+#[test]
+fn all_wildcard_competes_only_while_within_its_own_bounds() {
+    check(
+        &root("<xs:all><xs:any processContents='skip' minOccurs='1' maxOccurs='2'/><xs:element name='a' type='xs:int'/></xs:all>"),
+        &[
+            ("<a>1</a>", false),
+            ("<a>1</a><a>skip</a>", true),
+            ("<a>bad</a><a>1</a>", false),
+            ("<x/><a>1</a><y/>", true),
+            ("<x/><a>1</a><y/><z/>", false),
+        ],
+    );
+}
+
+/// XSD 1.1 §3.4.2 joins all-group members into one unordered particle,
+/// including through an intervening extension which adds only attributes.
+#[test]
+fn extending_all_inherits_members_and_allows_interleaving() {
+    check(
+        "<xs:complexType name='Base'><xs:all minOccurs='0'>
+           <xs:element name='a' type='xs:int' minOccurs='2' maxOccurs='2'/>
+         </xs:all></xs:complexType>
+         <xs:complexType name='Middle'><xs:complexContent><xs:extension base='Base'>
+           <xs:attribute name='detail'/>
+         </xs:extension></xs:complexContent></xs:complexType>
+         <xs:element name='r'><xs:complexType><xs:complexContent><xs:extension base='Middle'>
+           <xs:all minOccurs='0'><xs:element name='b'/></xs:all>
+         </xs:extension></xs:complexContent></xs:complexType></xs:element>",
+        &[
+            ("", true),
+            ("<b/>", false),
+            ("<a>1</a><a>2</a>", false),
+            ("<a>1</a><b/><a>2</a>", true),
+            ("<b/><a>1</a><a>bad</a>", false),
+        ],
+    );
+}
+
+#[test]
+fn extension_cannot_nest_an_all_group_or_change_its_minimum() {
+    for (base, extension) in [
+        (
+            "<xs:all><xs:element name='a'/></xs:all>",
+            "<xs:all minOccurs='0'><xs:element name='b'/></xs:all>",
+        ),
+        (
+            "<xs:all><xs:element name='a'/></xs:all>",
+            "<xs:sequence><xs:element name='b'/></xs:sequence>",
+        ),
+        (
+            "<xs:choice><xs:element name='a'/></xs:choice>",
+            "<xs:all><xs:element name='b'/></xs:all>",
+        ),
+    ] {
+        let body = format!("<xs:complexContent><xs:extension base='Base'>{extension}</xs:extension></xs:complexContent>");
+        let base = format!("<xs:complexType name='Base'>{base}</xs:complexType>");
+        reject(&format!("{base}{}", root(&body)));
+        reject(&format!(
+            "{base}<xs:complexType name='T'>{body}</xs:complexType>"
+        ));
+    }
+}
+
+#[test]
+fn empty_explicit_content_inherits_the_all_group() {
+    for model in [
+        "<xs:sequence/>",
+        "<xs:all><xs:annotation/></xs:all>",
+        "<xs:choice minOccurs='0'/>",
+    ] {
+        let base =
+            "<xs:complexType name='Base'><xs:all><xs:element name='a'/></xs:all></xs:complexType>";
+        let body = root(&format!("<xs:complexContent><xs:extension base='Base'>{model}</xs:extension></xs:complexContent>"));
+        check(
+            &format!("{base}{body}"),
+            &[("", false), ("<a/>", true), ("<a/><a/>", false)],
+        );
+    }
+}
+
+/// §§3.8.6.3–4 distinguish consistent declaration types from unambiguous
+/// attribution. Even two declarations of the same type can compete.
+#[test]
+fn competition_depends_on_position_and_expanded_names() {
+    for model in [
+        "<xs:choice><xs:element name='x'/><xs:element name='x'/></xs:choice>",
+        "<xs:all><xs:any namespace='##local'/><xs:any/></xs:all>",
+        "<xs:sequence><xs:element name='x' minOccurs='0'/><xs:element name='y' minOccurs='0'/><xs:element name='x'/></xs:sequence>",
+        "<xs:sequence><xs:element name='x' maxOccurs='2'/><xs:element name='x'/></xs:sequence>",
+        "<xs:sequence><xs:element name='x' type='xs:int'/><xs:choice><xs:element name='x' type='xs:string'/></xs:choice></xs:sequence>",
+        "<xs:choice><xs:any notNamespace='urn:a'/><xs:any notNamespace='urn:b'/></xs:choice>",
+    ] {
+        reject(&root(model));
+    }
+    check(
+        &root("<xs:sequence><xs:element name='x'/><xs:element name='x'/></xs:sequence>"),
+        &[("<x/><x/>", true), ("<x/>", false)],
+    );
+    check(&root("<xs:choice><xs:any namespace='##local' processContents='skip'/><xs:any namespace='urn:a' processContents='skip'/></xs:choice>"),
+        &[("<x/>", true), ("<x xmlns='urn:a'/>", true)]);
+}
+
+#[test]
+fn direct_choice_prefers_element_to_earlier_wildcard() {
+    check(&root("<xs:choice maxOccurs='unbounded'><xs:any processContents='skip'/><xs:element name='x' type='xs:int'/></xs:choice>"),
+        &[("<y/><x>2</x>", true), ("<y/><x>bad</x>", false), ("<x>bad</x>", false)]);
+    reject(&format!(
+        "<xs:element name='h'/><xs:element name='m' substitutionGroup='h'/>{}",
+        root("<xs:choice><xs:element ref='h'/><xs:element ref='m'/></xs:choice>")
+    ));
+}

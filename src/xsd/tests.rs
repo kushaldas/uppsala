@@ -188,7 +188,7 @@ fn test_simple_content_value_cycle_guard_handles_independent_and_inline_links() 
         let schema = parse(
             r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
           <xs:complexType name="A"><xs:simpleContent>
-            <xs:extension base="A"/>
+            <xs:extension base="xs:decimal"/>
           </xs:simpleContent></xs:complexType>
           <xs:element name="r" type="A"/>
         </xs:schema>"#,
@@ -198,7 +198,10 @@ fn test_simple_content_value_cycle_guard_handles_independent_and_inline_links() 
         let TypeDef::Complex(ct) = validator.types.get_mut(&(None, "A".into())).unwrap() else {
             panic!("expected complex type");
         };
+        // ct-props-correct 3 rejects cycles during construction. Inject
+        // only a value-reference cycle after building an acyclic schema.
         ct.base_type = None;
+        ct.content = ContentModel::SimpleContent(Box::new(TypeRef::Named(None, "A".into())));
         if inline {
             // The copy must not carry over the cache (with its base-type
             // cycle flag) built for the original declaration.
@@ -208,10 +211,8 @@ fn test_simple_content_value_cycle_guard_handles_independent_and_inline_links() 
                 std::sync::Arc::new(TypeDef::Complex(inner)),
             )));
         }
-        // `from_schema` indexed and cached the original declaration; without a
-        // refresh validation would still use it and stop at the base-type
-        // cycle it already detected, never reaching the value-reference guard.
-        validator.finalize_validation_caches();
+        // Recompute the cache for the modified declaration.
+        validator.finalize_validation_caches().unwrap();
         assert!(
             !complex_cache(&validator, "A").has_cycle,
             "inline={inline}: the base-type cycle check must not fire first"
@@ -329,17 +330,17 @@ fn test_nested_inline_complex_type_extensions_stay_linear() {
 }
 
 #[test]
-fn test_explicit_xsi_and_qualified_xmlns_attribute_declarations_enforced() {
+fn test_explicit_xsi_and_qualified_attribute_declarations_enforced() {
     let xsd = r#"
     <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
                xmlns:p="urn:p"
                xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
                targetNamespace="urn:p"
                attributeFormDefault="qualified">
-      <xs:attribute name="xmlns" type="xs:int"/>
+      <xs:attribute name="count" type="xs:int"/>
       <xs:element name="root">
         <xs:complexType>
-          <xs:attribute ref="p:xmlns" use="required"/>
+          <xs:attribute ref="p:count" use="required"/>
           <xs:attribute name="schemaLocation" type="xs:int" use="optional"/>
         </xs:complexType>
       </xs:element>
@@ -347,22 +348,22 @@ fn test_explicit_xsi_and_qualified_xmlns_attribute_declarations_enforced() {
     let schema = parse(xsd).unwrap();
     let validator = XsdValidator::from_schema(&schema).unwrap();
 
-    // Valid: required p:xmlns present with valid xs:int
-    let ok = parse(r#"<p:root xmlns:p="urn:p" p:xmlns="7"/>"#).unwrap();
+    // Valid: required p:count present with valid xs:int
+    let ok = parse(r#"<p:root xmlns:p="urn:p" p:count="7"/>"#).unwrap();
     assert!(validator.validate(&ok).is_empty());
 
-    // Invalid: required p:xmlns present with non-integer value must fail type check
-    let bad_val = parse(r#"<p:root xmlns:p="urn:p" p:xmlns="not-an-int"/>"#).unwrap();
+    // Invalid: required p:count present with non-integer value must fail type check
+    let bad_val = parse(r#"<p:root xmlns:p="urn:p" p:count="not-an-int"/>"#).unwrap();
     assert!(
         !validator.validate(&bad_val).is_empty(),
-        "explicitly declared p:xmlns must be type-validated"
+        "explicitly declared p:count must be type-validated"
     );
 
-    // Invalid: required p:xmlns missing must report missing required attribute
+    // Invalid: required p:count missing must report missing required attribute
     let missing = parse(r#"<p:root xmlns:p="urn:p"/>"#).unwrap();
     assert!(
         !validator.validate(&missing).is_empty(),
-        "missing required p:xmlns must be reported"
+        "missing required p:count must be reported"
     );
 
     // Explicit xsi:schemaLocation ref: must be matched & validated when declared.
@@ -388,13 +389,14 @@ fn test_explicit_xsi_and_qualified_xmlns_attribute_declarations_enforced() {
             namespace: Some(super::XSI_NAMESPACE.to_string()),
             type_ref: super::types::TypeRef::BuiltIn(super::types::BuiltInType::Int),
             required: false,
+            inheritable: None,
             prohibited: false,
-            default: None,
+            value_constraint: None,
             qualified: true,
             is_ref: false,
         },
     );
-    val_xsi.finalize_validation_caches();
+    val_xsi.finalize_validation_caches().unwrap();
 
     let ok_xsi = parse(
         r#"<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="123"/>"#,
@@ -1466,12 +1468,12 @@ fn test_many_inline_extensions_over_deep_chain_compile_linearly() {
 }
 
 #[test]
-fn test_complex_content_mixed_overrides_complex_type() {
+fn test_complex_content_mixed_agrees_with_complex_type() {
     for (outer, inner, allowed) in [
-        ("false", "true", true),
-        ("0", "1", true),
-        ("true", "false", false),
-        ("1", "0", false),
+        ("1", "true", true),
+        ("true", "1", true),
+        ("0", "false", false),
+        ("false", "0", false),
     ] {
         let xsd = format!(
             r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
@@ -1695,7 +1697,7 @@ fn xsi_type_uses_the_indexed_definition_and_exact_namespace() {
     // Simulate an imported schema with a different type of the same name.
     let other = (Some("urn:other".to_string()), key.1.clone());
     validator.types.insert(other, validator.types[&key].clone());
-    validator.finalize_validation_caches();
+    validator.finalize_validation_caches().unwrap();
     assert_eq!(validator.types_by_local["Record"].len(), 2);
     for (name, valid) in [
         ("Record", true),
@@ -2555,4 +2557,233 @@ fn long_sequence_runs_are_dispatched_in_bounded_batches() {
         super::validation::PARALLEL_BATCHES.with(|c| c.get()),
         before + 3
     );
+}
+
+#[test]
+fn fixed_durations_compare_months_and_seconds_exactly() {
+    assert_instances(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:element name="minute" type="xs:duration" fixed="PT60S"/>
+          <xs:element name="month" type="xs:duration" fixed="P1M"/>
+          <xs:element name="zero" type="xs:duration" fixed="-PT0.00S"/>
+          <xs:element name="neg" type="xs:duration" fixed="-P1Y2M1DT1H1M0.123456789012345678900S"/>
+          <xs:element name="huge" type="xs:duration" fixed="PT10000000000000000000000000000000000000000M"/>
+        </xs:schema>"#,
+        &[
+            ("minute", "", "PT1M", true),
+            ("minute", "", "-PT1M", false),
+            ("minute", "", "P1M", false),
+            ("minute", "", "PT1M0.S", false),
+            ("minute", "", "PT1M0.0.0S", false),
+            ("minute", "", "PT1M0H", false),
+            ("month", "", "P30D", false),
+            ("zero", "", "P0Y", true),
+            ("neg", "", "-P14MT90060.1234567890123456789S", true),
+            ("neg", "", "-P14MT90060.12345678901234567891S", false),
+            (
+                "huge",
+                "",
+                "PT600000000000000000000000000000000000000000S",
+                true,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn optional_all_requires_members_only_when_present() {
+    assert_instances(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:complexType name="Base"><xs:all minOccurs="0">
+            <xs:element name="v"/><xs:element name="w" minOccurs="0"/>
+          </xs:all></xs:complexType>
+          <xs:element name="b" type="Base"/>
+          <xs:element name="r"><xs:complexType><xs:complexContent><xs:restriction base="Base">
+            <xs:all minOccurs="0"><xs:element name="v"/><xs:element name="w" minOccurs="0"/></xs:all>
+          </xs:restriction></xs:complexContent></xs:complexType></xs:element>
+          <xs:element name="e"><xs:complexType><xs:complexContent><xs:extension base="Base">
+            <xs:attribute name="a"/>
+          </xs:extension></xs:complexContent></xs:complexType></xs:element>
+        </xs:schema>"#,
+        &[
+            ("r", "", "", true),
+            ("r", "", "<w/>", false),
+            ("r", "", "<w/><v/>", true),
+            ("r", "", "<v/><v/>", false),
+            ("b", "", "", true),
+            ("e", "a='1'", "", true),
+            ("e", "", "<w/>", false),
+        ],
+    );
+}
+
+#[test]
+fn model_group_references_keep_their_own_bounds() {
+    assert_instances(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:group name="Tail"><xs:sequence><xs:element name="t"/></xs:sequence></xs:group>
+          <xs:group name="Either"><xs:choice><xs:element name="a"/><xs:element name="b"/></xs:choice></xs:group>
+          <xs:group name="Both"><xs:all><xs:element name="a"/><xs:element name="b"/></xs:all></xs:group>
+          <xs:complexType name="Base"><xs:sequence><xs:element name="v"/></xs:sequence></xs:complexType>
+          <xs:element name="r"><xs:complexType><xs:complexContent><xs:extension base="Base">
+            <xs:group ref="Tail" minOccurs="0" maxOccurs="2"/>
+          </xs:extension></xs:complexContent></xs:complexType></xs:element>
+          <xs:element name="c"><xs:complexType><xs:group ref="Either" minOccurs="2" maxOccurs="unbounded"/></xs:complexType></xs:element>
+          <xs:element name="all"><xs:complexType><xs:group ref="Both" minOccurs="0"/></xs:complexType></xs:element>
+        </xs:schema>"#,
+        &[
+            ("r", "", "<v/>", true),
+            ("r", "", "<v/><t/>", true),
+            ("r", "", "<v/><t/><t/>", true),
+            ("r", "", "<v/><t/><t/><t/>", false),
+            ("c", "", "<a/>", false),
+            ("c", "", "<a/><b/><a/>", true),
+            ("all", "", "", true),
+            ("all", "", "<a/>", false),
+            ("all", "", "<b/><a/>", true),
+        ],
+    );
+}
+
+#[test]
+fn supplied_fixed_qnames_use_schema_bindings_for_values_and_facets() {
+    assert_instances(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:p="urn:p">
+          <xs:simpleType name="Name"><xs:restriction base="xs:QName"><xs:length value="9"/></xs:restriction></xs:simpleType>
+          <xs:simpleType name="Names"><xs:list itemType="Name"/></xs:simpleType>
+          <xs:complexType name="Attr"><xs:simpleContent><xs:extension base="Name">
+            <xs:attribute name="a"/>
+          </xs:extension></xs:simpleContent></xs:complexType>
+          <xs:element name="q" type="xs:QName" fixed="p:item"/>
+          <xs:element name="c" type="Attr" fixed="p:item"/>
+          <xs:element name="d" xmlns="urn:d" fixed="item">
+            <xs:simpleType><xs:restriction base="xs:QName"><xs:length value="9"/></xs:restriction></xs:simpleType>
+          </xs:element>
+          <xs:element name="l" type="Names" xmlns:s="urn:s" fixed="p:item  s:name"/>
+        </xs:schema>"#,
+        &[
+            ("q", "", "", true),
+            ("q", "", "p:item", false),
+            ("q", "i:type='Name' xmlns:p='other-binding'", "", true),
+            ("c", "a='x'", "<!--ok-->", true),
+            ("d", "", "", true),
+            ("d", "xmlns:q='urn:d'", "q:item", true),
+            ("l", "", "", true),
+            ("l", "xmlns:p='other-binding'", "", true),
+            ("l", "xmlns:p='urn:p'", "p:item s:name", false),
+        ],
+    );
+}
+
+#[test]
+fn fixed_mixed_content_disallows_element_children() {
+    assert_instances(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:complexType name="Mixed" mixed="true"><xs:sequence>
+            <xs:element name="v" minOccurs="0"/>
+          </xs:sequence></xs:complexType>
+          <xs:element name="r" type="Mixed" fixed="yes"/>
+          <xs:element name="e" type="Mixed" fixed=""/>
+        </xs:schema>"#,
+        &[
+            ("r", "", "yes<v/>", false),
+            ("r", "", "<v>yes</v>", false),
+            ("e", "", "<v/>", false),
+            ("r", "", "y<!--ok-->es", true),
+            ("r", "", "", true),
+        ],
+    );
+}
+
+#[test]
+fn attribute_only_extensions_inherit_empty_content() {
+    assert_instances(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:complexType name="Base"/>
+          <xs:complexType name="Ext"><xs:complexContent><xs:extension base="Base">
+            <xs:attribute name="a"/>
+          </xs:extension></xs:complexContent></xs:complexType>
+          <xs:element name="r" type="Ext"/>
+          <xs:element name="s"><xs:complexType><xs:complexContent><xs:extension base="Ext">
+            <xs:attribute name="b"/>
+          </xs:extension></xs:complexContent></xs:complexType></xs:element>
+          <xs:element name="t"><xs:complexType><xs:complexContent><xs:extension base="Ext">
+            <xs:sequence><xs:element name="v" minOccurs="0"/></xs:sequence>
+          </xs:extension></xs:complexContent></xs:complexType></xs:element>
+        </xs:schema>"#,
+        &[
+            ("r", "", " ", false),
+            ("s", "", "<![CDATA[ ]]>", false),
+            ("s", "a='1' b='2'", "<!--ok--><?pi ok?>", true),
+            ("s", "", "<v/>", false),
+            ("t", "", " <v/> ", true),
+        ],
+    );
+}
+
+#[test]
+fn long_choices_bound_jobs_and_preserve_error_order_and_worker_budget() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:element name="r"><xs:complexType><xs:sequence>
+            <xs:choice maxOccurs="unbounded">
+              <xs:element name="a" type="xs:int"/>
+              <xs:element name="b" type="xs:int" minOccurs="2" maxOccurs="2"/>
+            </xs:choice>
+            <xs:element name="tail" type="xs:int" maxOccurs="unbounded"/>
+          </xs:sequence></xs:complexType></xs:element>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    let mut validator = XsdValidator::from_schema(&schema).unwrap();
+    let xml = format!(
+        "<r>{}<a>x</a><a>y</a>{}<b>z</b>{}{}</r>",
+        "<a>1</a>".repeat(16_383),
+        "<a>2</a>".repeat(17_000),
+        "<a>3</a>".repeat(100),
+        "<tail>bad</tail>".repeat(100)
+    );
+    let doc = parse(&xml).unwrap();
+    validator.validation_threads = 1;
+    let expected = validator.validate(&doc);
+    assert_eq!(expected.len(), 104);
+    validator.validation_threads = 4;
+    let before = super::validation::PARALLEL_BATCHES.with(|c| c.get());
+    assert_eq!(validator.validate(&doc), expected);
+    let capacity = super::validation::CHOICE_JOB_CAPACITY.with(|c| c.get());
+    assert!(capacity <= 16_384, "choice capacity was {capacity}");
+    assert_eq!(
+        super::validation::PARALLEL_BATCHES.with(|c| c.get()),
+        before + 3
+    );
+}
+
+/// cvc-id is a validation-root check. The first and last siblings may be
+/// assessed by different workers, and a later batch may supply the owner.
+#[test]
+fn id_table_spans_sibling_workers() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="r"><xs:complexType><xs:sequence>
+        <xs:element name="row" maxOccurs="unbounded"><xs:complexType>
+          <xs:attribute name="id" type="xs:ID"/>
+          <xs:attribute name="ref" type="xs:IDREF"/>
+        </xs:complexType></xs:element>
+      </xs:sequence></xs:complexType></xs:element>
+    </xs:schema>"#,
+    )
+    .unwrap();
+    let mut validator = XsdValidator::from_schema(&schema).unwrap();
+    for workers in [1, 4] {
+        validator.validation_threads = workers;
+        for (first, valid) in [("ref='x'", true), ("id='x'", false), ("ref='y'", false)] {
+            let xml = format!("<r><row {first}/>{}<row id='x'/></r>", "<row/>".repeat(256));
+            let errors = validator.validate(&parse(&xml).unwrap());
+            assert_eq!(
+                errors.is_empty(),
+                valid,
+                "{workers} workers, {first}: {errors:?}"
+            );
+        }
+    }
 }

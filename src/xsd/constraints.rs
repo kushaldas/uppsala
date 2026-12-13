@@ -1,0 +1,363 @@
+//! Schema component constraints checked after composition and type resolution.
+//! Unlike XML representation constraints, these need the completed type graph.
+
+use crate::dom::{Document, NodeId};
+use crate::error::{XmlError, XmlResult};
+
+use super::builtins::{validate_builtin_value, ValueContext};
+use super::types::*;
+use super::validation::SubstitutionCheck;
+use super::XsdValidator;
+
+impl XsdValidator {
+    /// Walk declarations once. Named types are visited through the type map,
+    /// never through element references (which may be recursive).
+    pub(super) fn check_components(&mut self, doc: &Document, root: NodeId) -> XmlResult<()> {
+        let mut identities = std::collections::HashMap::new();
+        let mut references = Vec::new();
+        let mut context_defaults = false;
+        let mut pending = Vec::new();
+        let mut declarations: Vec<_> = self.elements.values().collect();
+        let mut attrs: Vec<_> = self.global_attributes.values().collect();
+        let mut complex = Vec::new();
+        for td in self.types.values() {
+            if let TypeDef::Complex(ct) = td {
+                complex.push(ct);
+            }
+        }
+        for group in self.attribute_groups.values() {
+            attrs.extend(&group.attributes);
+        }
+        for group in self.model_groups.values() {
+            self.check_model(&group.content)?;
+            pending.extend(particles(&group.content));
+        }
+
+        loop {
+            while let Some(ct) = complex.pop() {
+                attrs.extend(&ct.attributes);
+                self.check_model(&ct.content)?;
+                pending.extend(particles(&ct.content));
+            }
+            while let Some(p) = pending.pop() {
+                match &p.kind {
+                    ParticleKind::Element(decl) => declarations.push(decl),
+                    ParticleKind::Choice(ps) | ParticleKind::Sequence(ps) => pending.extend(ps),
+                    ParticleKind::Any { .. } => {}
+                }
+            }
+            let Some(decl) = declarations.pop() else {
+                break;
+            };
+            for usage in &decl.identity_constraints {
+                match usage {
+                    IdentityUse::Definition(c) => {
+                        // Model group expansion can visit one definition
+                        // through several particles. Index the component once.
+                        identities.entry(&c.name).or_insert(c.as_ref());
+                    }
+                    IdentityUse::Reference(name, kind) => references.push((name, kind)),
+                }
+            }
+            for alt in &decl.alternatives {
+                if !self.type_substitutable(&alt.ty, decl, SubstitutionCheck::Override) {
+                    return Err(XmlError::validation(format!(
+                        "Invalid alternative type on '{}'",
+                        decl.name
+                    )));
+                }
+            }
+            if let Some(value) = &decl.value_constraint {
+                self.check_default(doc, root, &decl.name, &decl.type_ref, value, false)?;
+            }
+            for ty in std::iter::once(&decl.type_ref).chain(decl.alternatives.iter().map(|a| &a.ty))
+            {
+                if let TypeRef::Inline(td) = ty {
+                    if let TypeDef::Complex(ct) = td.as_ref() {
+                        complex.push(ct);
+                    }
+                }
+            }
+        }
+
+        // c-props-correct 2 (§3.11.6.1) applies even when no instance
+        // selects a row, and refer can point outside the current element.
+        for c in identities.values() {
+            if let Some(name) = &c.refer {
+                if !identities.get(name).is_some_and(|target| {
+                    target.kind != IdentityConstraintKind::KeyRef
+                        && target.fields.len() == c.fields.len()
+                }) {
+                    return Err(XmlError::validation(format!(
+                        "keyref '{}' must reference a key or unique with the same number of fields",
+                        c.name.1
+                    )));
+                }
+            }
+        }
+        // src-identity-constraint 5 requires the same category, even for
+        // key and unique, which have different missing-field semantics.
+        for (name, kind) in references {
+            let Some(target) = identities.get(name).filter(|c| &c.kind == kind) else {
+                return Err(XmlError::validation(format!(
+                    "Invalid identity constraint reference '{}'",
+                    name.1
+                )));
+            };
+            self.identities
+                .entry(name.clone())
+                .or_insert_with(|| (*target).clone());
+        }
+        for attr in attrs {
+            // The {type definition} of an attribute declaration is simple
+            // (§3.2.1), even for attributes without a value constraint.
+            if matches!(attr.type_ref, TypeRef::BuiltIn(BuiltInType::AnyType))
+                || matches!(self.resolve_type(&attr.type_ref), Some(TypeDef::Complex(_)))
+            {
+                return Err(XmlError::validation(format!(
+                    "Attribute '{}' requires a simple type",
+                    attr.name
+                )));
+            }
+            context_defaults |= attr.inheritable == Some(true);
+            let Some(value) = &attr.value_constraint else {
+                continue;
+            };
+            let global = if attr.is_ref {
+                self.lookup_global_attr(attr.namespace.as_deref(), &attr.name)
+            } else {
+                None
+            };
+            let ty = &global.unwrap_or(attr).type_ref;
+            self.check_default(doc, root, &attr.name, ty, value, true)?;
+            context_defaults |= self.id_type(ty, self.resolve_type(ty)).is_some();
+
+            // au-props-correct 3. A use cannot replace a fixed declaration
+            // with a default or a different value. Both QNames use schema bindings.
+            if let Some(fixed) = global
+                .and_then(|g| g.value_constraint.as_deref())
+                .filter(|v| v.is_fixed)
+            {
+                let kind = self.simple_value_kind(ty, self.resolve_type(ty));
+                let same = match &kind {
+                    Some((bt, _, item))
+                        if matches!(
+                            item.as_ref().unwrap_or(bt),
+                            BuiltInType::QName | BuiltInType::NOTATION
+                        ) =>
+                    {
+                        value.qnames == fixed.qnames
+                    }
+                    _ => Self::fixed_value_matches(
+                        doc,
+                        root,
+                        &value.text,
+                        kind.as_ref(),
+                        fixed,
+                        kind.as_ref(),
+                    ),
+                };
+                if !value.is_fixed || !same {
+                    return Err(XmlError::validation(format!(
+                        "Conflicting fixed constraint on attribute '{}'",
+                        attr.name
+                    )));
+                }
+            }
+        }
+        self.has_context_defaults = context_defaults;
+        Ok(())
+    }
+
+    /// cos-valid-simple-default and cos-valid-default. Use the same lexical
+    /// and facet checks as instance validation, with the original QName bindings.
+    fn check_default(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        name: &str,
+        ty: &TypeRef,
+        value: &ValueConstraint,
+        attribute: bool,
+    ) -> XmlResult<()> {
+        let mut ty = ty;
+        let mut errors = Vec::new();
+        let context = ValueContext {
+            node,
+            fixed: Some(value),
+            item: 0,
+        };
+        for _ in 0..=self.types.len() + 1 {
+            match self.resolve_type(ty) {
+                Some(TypeDef::Simple(st)) => {
+                    self.validate_simple_type_value(&value.text, st, doc, context, &mut errors)
+                }
+                Some(TypeDef::Complex(ct)) if !attribute => {
+                    if let ContentModel::SimpleContent(base) = &ct.content {
+                        ty = base;
+                        continue;
+                    }
+                    if self.mixed_and_emptiable(ct) {
+                        return Ok(());
+                    }
+                    break;
+                }
+                None => {
+                    let TypeRef::BuiltIn(bt) = ty else { break };
+                    validate_builtin_value(
+                        &value.text,
+                        bt,
+                        doc,
+                        context,
+                        &mut errors,
+                        self.lenient,
+                    );
+                }
+                _ => break,
+            }
+            return match errors.first() {
+                Some(err) => Err(XmlError::validation(format!(
+                    "Invalid value constraint on '{name}': {}",
+                    err.message
+                ))),
+                None => Ok(()),
+            };
+        }
+        Err(XmlError::validation(format!(
+            "Type of '{name}' does not permit a value constraint"
+        )))
+    }
+
+    fn mixed_and_emptiable(&self, ct: &ComplexTypeDef) -> bool {
+        let cache = ct.cache.get().or_else(|| {
+            self.inline_caches
+                .get(&Self::inline_cache_key(ct))
+                .map(|(_, c)| c)
+        });
+        let Some(cache) = cache else { return false };
+        if cache.content_kind != ContentKind::Mixed {
+            return false;
+        }
+        if let Some(merged) = &cache.effective_particles {
+            return cache.all_min == Some(0)
+                || merged.segments().iter().all(Self::particle_is_nullable);
+        }
+        match &ct.content {
+            ContentModel::Choice(ps, min, _) => *min == 0 || Self::choice_is_nullable(ps),
+            ContentModel::Sequence(ps, min, _) | ContentModel::All(ps, min) => {
+                *min == 0 || ps.iter().all(Self::particle_is_nullable)
+            }
+            ContentModel::Empty | ContentModel::Any => true,
+            ContentModel::SimpleContent(_) => false,
+        }
+    }
+}
+
+fn particles(content: &ContentModel) -> &[Particle] {
+    match content {
+        ContentModel::Sequence(ps, ..)
+        | ContentModel::Choice(ps, ..)
+        | ContentModel::All(ps, ..) => ps,
+        _ => &[],
+    }
+}
+
+impl XsdValidator {
+    /// Section 3.3.2 and e-props-correct 5. Finish heads before their
+    /// members so forward references inherit the first head's declared type.
+    pub(super) fn resolve_substitution_groups(&mut self) -> XmlResult<()> {
+        use std::collections::HashSet;
+        let mut done = HashSet::new();
+        let mut active = HashSet::new();
+        let mut work: Vec<_> = self
+            .elements
+            .iter()
+            .filter(|(_, d)| !d.substitution_heads.is_empty())
+            .map(|(key, _)| (key.clone(), false))
+            .collect();
+        while let Some((key, finish)) = work.pop() {
+            if done.contains(&key) {
+                continue;
+            }
+            let Some(decl) = self.elements.get(&key) else {
+                return Err(XmlError::validation(format!(
+                    "Unknown substitution group head '{}'",
+                    key.1
+                )));
+            };
+            if finish {
+                if decl.inherit_head_type {
+                    let ty = self.elements[&decl.substitution_heads[0]].type_ref.clone();
+                    self.elements.get_mut(&key).unwrap().type_ref = ty;
+                }
+                active.remove(&key);
+                done.insert(key);
+            } else {
+                if !active.insert(key.clone()) {
+                    return Err(XmlError::validation(format!(
+                        "Circular substitution group for '{}'",
+                        key.1
+                    )));
+                }
+                work.push((key, true));
+                work.extend(
+                    decl.substitution_heads
+                        .iter()
+                        .map(|head| (head.clone(), false)),
+                );
+            }
+        }
+
+        for (key, decl) in &self.elements {
+            if decl.substitution_heads.is_empty() {
+                continue;
+            }
+            let mut seen = HashSet::new();
+            let mut heads: Vec<_> = decl.substitution_heads.iter().collect();
+            while let Some(head) = heads.pop() {
+                if seen.insert(head) {
+                    self.substitution_groups
+                        .entry(head.clone())
+                        .or_default()
+                        .push(key.clone());
+                    heads.extend(self.elements[head].substitution_heads.iter());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The affiliation graph includes even heads which block substitution.
+    /// Filter the transitive membership table separately (section 3.3.6.3).
+    pub(super) fn check_substitutions(&mut self) -> XmlResult<()> {
+        for decl in self.elements.values() {
+            for head in &decl.substitution_heads {
+                if !self.type_substitutable(
+                    &decl.type_ref,
+                    &self.elements[head],
+                    SubstitutionCheck::Affiliation,
+                ) {
+                    return Err(XmlError::validation(format!(
+                        "Type of '{}' cannot substitute for '{}'",
+                        decl.name, head.1
+                    )));
+                }
+            }
+        }
+        let mut groups = std::mem::take(&mut self.substitution_groups);
+        for (key, members) in &mut groups {
+            let head = &self.elements[key];
+            members.retain(|member| {
+                !head.block_substitution
+                    && self.type_substitutable(
+                        &self.elements[member].type_ref,
+                        head,
+                        SubstitutionCheck::Member,
+                    )
+            });
+        }
+        self.substitution_groups = groups;
+        debug_log!("substitution_groups: {:?}", self.substitution_groups);
+        Ok(())
+    }
+}

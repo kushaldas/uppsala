@@ -15,7 +15,7 @@ regex engine are built from scratch.
   DOM parser
 - **Arena-based DOM** with tree mutation (insert, remove, replace)
 - **XPath 1.0** evaluation (all axes, functions, predicates, operators)
-- **XSD 1.1 validation** (structures + datatypes, 40+ built-in types)
+- **XSD 1.1 validation subset** (structures + datatypes, 40+ built-in types)
 - **XSD regex engine** (custom NFA matcher for pattern facets)
 - **Accelerated parsing & C14N** (compact-arena DOM with runtime-dispatched
   64-byte AVX2/BMI1/BMI2 structural bitmask parsing and SSE2 scanners on
@@ -34,17 +34,14 @@ Uppsala is tested against the W3C conformance suites:
 | W3C XML Conformance (not-wf) | 100% | 631/631 |
 | W3C XML Conformance (valid) | 100% | 531/531 |
 | W3C XML Conformance (invalid) | 100% | 46/46 |
-| W3C XSD -- NIST Datatypes | 100% | 19,217/19,217 |
+| W3C XSD -- NIST Datatypes | 98.6% | 18,957/19,217 |
 | W3C XSD -- Sun Combined | 100% | 199/199 |
-| W3C XSD -- MS DataTypes | 100% | 1,212/1,212 |
+| W3C XSD -- MS DataTypes | 99.9% | 1,211/1,212 |
 
 The MS DataTypes count includes the [W3C issue 4052 correction for hexBinary](docs/adr/0023-hex-binary-whitespace-and-w3c-4052.md)
 and excludes [one offline schema skip](docs/adr/0003-ms-datatypes-anyuri-test-skip.md).
 The [QName length facet decision](docs/adr/0001-configurable-qname-length-facet-enforcement.md)
 explains the different NIST and MS settings.
-
-In addition there are 274 hand-crafted tests covering XML parsing, namespaces,
-XPath evaluation, XSD validation, serialization round-trips, and source ranges.
 
 ```bash
 # Run all tests
@@ -53,7 +50,7 @@ cargo test
 # Run W3C XML Conformance Suite (~1208 tests)
 cargo test --test w3c_xmlconf
 
-# Run W3C XML Schema Test Suite (~20156 tests)
+# Run the selected W3C XML Schema instance suites
 cargo test --test w3c_xsts -- --nocapture
 ```
 

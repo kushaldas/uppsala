@@ -824,7 +824,7 @@ fn xsd_identity_constraints_use_namespace_uris() {
   <xs:element name="root">
     <xs:complexType>
       <xs:sequence>
-        <xs:any namespace="##any" processContents="skip" minOccurs="0" maxOccurs="unbounded"/>
+        <xs:any namespace="##any" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
       </xs:sequence>
     </xs:complexType>
     <xs:key name="vehicle_ids">
@@ -949,7 +949,7 @@ fn xsd_keyref_field_uses_local_namespace_scope() {
       <xs:selector xpath="s:vehicle"/>
       <xs:field xpath="s:id"/>
     </xs:key>
-    <xs:keyref xmlns:s="urn:v" name="vehicle_refs" refer="vehicle_ids">
+    <xs:keyref xmlns:s="urn:v" name="vehicle_refs" refer="s:vehicle_ids">
       <xs:selector xpath="s:ref"/>
       <xs:field xmlns:f="urn:v" xpath="f:id"/>
     </xs:keyref>
@@ -1055,7 +1055,10 @@ fn xsd_identity_selector_handles_deep_programmatic_dom() {
   <xs:element name="root">
     <xs:complexType>
       <xs:sequence>
-        <xs:any namespace="##any" processContents="skip" minOccurs="0" maxOccurs="unbounded"/>
+        <xs:any namespace="##any" processContents="skip"/>
+        <xs:element name="leaf" minOccurs="0" maxOccurs="unbounded">
+          <xs:complexType><xs:attribute name="id" type="xs:string"/></xs:complexType>
+        </xs:element>
       </xs:sequence>
     </xs:complexType>
     <xs:key name="leaf_ids">
@@ -1090,6 +1093,17 @@ fn xsd_identity_selector_handles_deep_programmatic_dom() {
         .unwrap()
         .set_attribute(QName::local("id"), Cow::Borrowed("same"));
     doc.append_child(parent, second);
+
+    // The deep selector must visit these nodes safely, but §3.11.4
+    // excludes skipped targets. Assessed siblings still participate.
+    assert!(validator.validate(&doc).is_empty());
+    for _ in 0..2 {
+        let leaf = doc.create_element(QName::full("v", "urn:v", "leaf"));
+        doc.element_mut(leaf)
+            .unwrap()
+            .set_attribute(QName::local("id"), Cow::Borrowed("same"));
+        doc.append_child(root, leaf);
+    }
 
     let errors = validator.validate(&doc);
     assert!(
@@ -1389,10 +1403,8 @@ fn chameleon_include_qualifies_form_qualified_local_attributes() {
 }
 
 #[test]
-fn xsd_unknown_attribute_form_falls_back_to_schema_default() {
-    // An unrecognized form= value must not silently force the attribute to be
-    // unqualified; like parse_element_decl, it falls back to the schema's
-    // attributeFormDefault.
+fn xsd_unknown_attribute_form_is_rejected() {
+    // Invalid form values must not silently change which namespace matches.
     let schema = r###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
            targetNamespace="urn:t"
            elementFormDefault="qualified"
@@ -1404,12 +1416,9 @@ fn xsd_unknown_attribute_form_falls_back_to_schema_default() {
   </xs:element>
 </xs:schema>"###;
 
-    let qualified = r#"<t:r xmlns:t="urn:t" t:id="ok"/>"#;
-    let errors = validate(schema, qualified);
-    assert!(
-        errors.is_empty(),
-        "unknown form must fall back to attributeFormDefault, got {errors:?}"
-    );
+    assert!(XsdValidator::from_schema(&parse(schema).unwrap()).is_err());
+    let inherited = schema.replace(r#" form="bogus""#, "");
+    assert!(validate(&inherited, r#"<t:r xmlns:t="urn:t" t:id="ok"/>"#).is_empty());
 }
 
 #[test]
@@ -1430,11 +1439,10 @@ fn xsd_complex_type_derivation_cycles_are_rejected() {
   <xs:element name="r" type="t:A"/>
 </xs:schema>"#;
 
-    let errors = validate(schema, r#"<t:r xmlns:t="urn:t"/>"#);
-    assert!(
-        errors.iter().any(|e| e.contains("derivation cycle")),
-        "expected derivation cycle error, got {errors:?}"
-    );
+    let Some(error) = XsdValidator::from_schema(&parse(schema).unwrap()).err() else {
+        panic!("cyclic derivation must fail during schema construction");
+    };
+    assert!(error.to_string().contains("derivation cycle"), "{error}");
 }
 
 #[test]

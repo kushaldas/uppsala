@@ -533,3 +533,87 @@ fn xsts_ms_datatypes() {
         );
     }
 }
+
+/// Compare the older Structures fixtures with the XSD 1.1 validator.
+/// This is an opt-in diagnostic. The metadata includes XSD 1.0 rules and
+/// multi-document tests. The reader selects the first schema, skips sources
+/// it cannot read or parse, and does not fetch instance location hints.
+/// Print discrepancies so each can be checked against the applicable spec.
+#[test]
+#[ignore = "XSD 1.0 comparison, including cases with different 1.1 outcomes"]
+fn xsts_ms_structures_diagnostic() {
+    let dir = Path::new("test-data/xsts/xmlschema2006-11-06/msMeta");
+    for family in [
+        "Element",
+        "Attribute",
+        "Group",
+        "AttributeGroup",
+        "ComplexType",
+        "SimpleType",
+        "ModelGroups",
+        "IdentityConstraint",
+        "Particles",
+        "Wildcards",
+        "Schema",
+        "Notations",
+        "Annotations",
+    ] {
+        let groups = parse_test_set(&dir.join(format!("{family}_w3c.xml")));
+        let mut schemas = 0;
+        let mut rejected = 0;
+        let mut accepted = 0;
+        let mut instances = 0;
+        let mut failures = 0;
+        for group in groups {
+            let Some(path) = group.schema_path else {
+                continue;
+            };
+            let Ok(source) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(schema) = uppsala::parse(&source) else {
+                continue;
+            };
+            schemas += 1;
+            let validator = match XsdValidator::from_schema_with_base_path(&schema, Some(&path)) {
+                Ok(_) if !group.schema_valid => {
+                    accepted += 1;
+                    eprintln!("{family} accepted invalid schema {}", group.name);
+                    continue;
+                }
+                Ok(v) => v,
+                Err(e) if group.schema_valid => {
+                    rejected += 1;
+                    eprintln!("{family} rejected valid schema {} {e}", group.name);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            for test in group.instance_tests {
+                let Ok(source) = fs::read_to_string(&test.path) else {
+                    continue;
+                };
+                let Ok(doc) = uppsala::parse(&source) else {
+                    continue;
+                };
+                let errors = validator.validate(&doc);
+                instances += 1;
+                if test.expected_valid != errors.is_empty() {
+                    failures += 1;
+                    eprintln!(
+                        "{family} {} expected valid={} first error {:?}",
+                        test.name,
+                        test.expected_valid,
+                        errors.first()
+                    );
+                }
+            }
+        }
+        assert!(
+            schemas > 0,
+            "missing {family} fixtures in {}",
+            dir.display()
+        );
+        println!("{family} {schemas} schemas {rejected} valid-rejected {accepted} invalid-accepted {instances} instances {failures} mismatches");
+    }
+}

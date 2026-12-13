@@ -39,6 +39,7 @@ use super::types::{
     AttributeDecl, ContentModel, ElementDecl, Particle, ParticleKind, TypeDef, TypeRef,
     XsdValidator,
 };
+use super::SchemaAttributes;
 
 /// Maximum depth of `xs:include` / `xs:redefine` / `xs:import` nesting.
 ///
@@ -300,7 +301,7 @@ pub(super) fn process_schema_composition(
             match elem.name.local_name.as_ref() {
                 "include" | "redefine" => {
                     let is_redefine = elem.name.local_name == "redefine";
-                    let schema_location = match elem.get_attribute("schemaLocation") {
+                    let schema_location = match elem.schema_attribute("schemaLocation") {
                         Some(loc) => loc,
                         None => continue, // No schemaLocation, skip
                     };
@@ -333,10 +334,13 @@ pub(super) fn process_schema_composition(
                             Some(s) => s,
                             None => continue,
                         };
-                    let ext_doc = match crate::parse(&ext_str) {
-                        Ok(d) => d,
-                        Err(_) => continue,
-                    };
+                    // An unavailable location and a resolved, malformed schema
+                    // have different outcomes under src-include clause 1.
+                    let ext_doc = crate::parse(&ext_str).map_err(|e| {
+                        XmlError::validation(format!(
+                            "{kind} schema '{schema_location}' is not well-formed: {e}"
+                        ))
+                    })?;
 
                     // Build a sub-validator from the external schema,
                     // propagating the visited set and incrementing depth.
@@ -353,6 +357,14 @@ pub(super) fn process_schema_composition(
                     state.depth -= 1;
                     let ext_validator = ext_validator_res?;
 
+                    if ext_validator.target_namespace.is_some()
+                        && ext_validator.target_namespace != validator.target_namespace
+                    {
+                        return Err(XmlError::validation(format!(
+                            "{kind} schema '{schema_location}' has a different targetNamespace"
+                        )));
+                    }
+
                     // Determine the effective namespace for included declarations.
                     // "Chameleon include": if the external schema has no targetNamespace
                     // but the including schema does, the included declarations adopt
@@ -361,7 +373,7 @@ pub(super) fn process_schema_composition(
                         && validator.target_namespace.is_some();
 
                     // Merge declarations from external schema into our validator
-                    merge_external_declarations(validator, &ext_validator, chameleon);
+                    merge_external_declarations(validator, &ext_validator, chameleon)?;
 
                     // For xs:redefine, process inline redefinition children
                     if is_redefine {
@@ -373,7 +385,7 @@ pub(super) fn process_schema_composition(
                 // keeps its own targetNamespace and its declarations are merged as-is.
                 // (Sun tests: xsd004)
                 "import" => {
-                    let schema_location = match elem.get_attribute("schemaLocation") {
+                    let schema_location = match elem.schema_attribute("schemaLocation") {
                         Some(loc) => loc,
                         None => continue, // No schemaLocation, skip (namespace-only import)
                     };
@@ -444,9 +456,17 @@ pub(super) fn process_schema_composition(
                     state.depth -= 1;
                     let ext_validator = ext_validator_res?;
 
+                    if ext_validator.target_namespace.as_deref()
+                        != elem.schema_attribute("namespace")
+                    {
+                        return Err(XmlError::validation(format!(
+                            "imported schema '{schema_location}' targetNamespace does not match import namespace"
+                        )));
+                    }
+
                     // Import never uses chameleon fixup — the imported schema
                     // has its own targetNamespace which is preserved as-is.
-                    merge_external_declarations(validator, &ext_validator, false);
+                    merge_external_declarations(validator, &ext_validator, false)?;
                 }
                 _ => {}
             }
@@ -456,10 +476,34 @@ pub(super) fn process_schema_composition(
     Ok(())
 }
 
+/// sch-props-correct 2 (§3.17.6). Each symbol space has its own map.
+/// Canonical paths have already removed repeated inclusions of the same
+/// resource. Two different documents cannot silently replace a component.
+pub(super) fn insert_component<T>(
+    map: &mut HashMap<super::types::QNameKey, T>,
+    key: super::types::QNameKey,
+    component: T,
+) -> XmlResult<()> {
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(component);
+            Ok(())
+        }
+        std::collections::hash_map::Entry::Occupied(slot) => Err(XmlError::validation(format!(
+            "Duplicate schema component '{}'",
+            slot.key().1
+        ))),
+    }
+}
+
 /// Merge declarations from an external (included) schema validator into the main validator.
 /// If `chameleon` is true, re-key declarations from `None` namespace to the main validator's
 /// target namespace (chameleon include behavior).
-fn merge_external_declarations(validator: &mut XsdValidator, ext: &XsdValidator, chameleon: bool) {
+fn merge_external_declarations(
+    validator: &mut XsdValidator,
+    ext: &XsdValidator,
+    chameleon: bool,
+) -> XmlResult<()> {
     let target_ns = validator.target_namespace.clone();
 
     // Helper to re-key a (namespace, name) pair for chameleon includes
@@ -481,7 +525,7 @@ fn merge_external_declarations(validator: &mut XsdValidator, ext: &XsdValidator,
         if chameleon {
             chameleon_fixup_element_decl(&mut new_decl, &target_ns);
         }
-        validator.elements.entry(new_key).or_insert(new_decl);
+        insert_component(&mut validator.elements, new_key, new_decl)?;
     }
 
     for (key, type_def) in &ext.types {
@@ -490,7 +534,7 @@ fn merge_external_declarations(validator: &mut XsdValidator, ext: &XsdValidator,
         if chameleon {
             chameleon_fixup_type_def(&mut new_td, &target_ns);
         }
-        validator.types.entry(new_key).or_insert(new_td);
+        insert_component(&mut validator.types, new_key, new_td)?;
     }
 
     for (key, attr) in &ext.global_attributes {
@@ -504,10 +548,7 @@ fn merge_external_declarations(validator: &mut XsdValidator, ext: &XsdValidator,
             }
             chameleon_fixup_type_ref(&mut new_attr.type_ref, &target_ns);
         }
-        validator
-            .global_attributes
-            .entry(new_key)
-            .or_insert(new_attr);
+        insert_component(&mut validator.global_attributes, new_key, new_attr)?;
     }
 
     for (key, ag) in &ext.attribute_groups {
@@ -516,7 +557,7 @@ fn merge_external_declarations(validator: &mut XsdValidator, ext: &XsdValidator,
         if chameleon {
             chameleon_fixup_attribute_decls(&mut new_ag.attributes, &target_ns);
         }
-        validator.attribute_groups.entry(new_key).or_insert(new_ag);
+        insert_component(&mut validator.attribute_groups, new_key, new_ag)?;
     }
 
     for (key, mg) in &ext.model_groups {
@@ -525,8 +566,9 @@ fn merge_external_declarations(validator: &mut XsdValidator, ext: &XsdValidator,
         if chameleon {
             chameleon_fixup_content_model(&mut new_mg.content, &target_ns);
         }
-        validator.model_groups.entry(new_key).or_insert(new_mg);
+        insert_component(&mut validator.model_groups, new_key, new_mg)?;
     }
+    Ok(())
 }
 
 /// Fix up an element declaration's namespace for chameleon include:
@@ -535,7 +577,36 @@ fn chameleon_fixup_element_decl(decl: &mut ElementDecl, target_ns: &Option<Strin
     if decl.namespace.is_none() {
         decl.namespace = target_ns.clone();
     }
+    for (ns, _) in &mut decl.substitution_heads {
+        if ns.is_none() {
+            *ns = target_ns.clone();
+        }
+    }
+    // Identity-constraint definitions occupy the schema namespace, even
+    // when they belong to an unqualified local element.
+    for usage in &mut decl.identity_constraints {
+        let constraint = match usage {
+            super::types::IdentityUse::Reference((ns, _), _) => {
+                if ns.is_none() {
+                    *ns = target_ns.clone();
+                }
+                continue;
+            }
+            super::types::IdentityUse::Definition(c) => c,
+        };
+        if constraint.name.0.is_none() {
+            constraint.name.0 = target_ns.clone();
+        }
+        if let Some((ns, _)) = &mut constraint.refer {
+            if ns.is_none() {
+                *ns = target_ns.clone();
+            }
+        }
+    }
     chameleon_fixup_type_ref(&mut decl.type_ref, target_ns);
+    for alt in &mut decl.alternatives {
+        chameleon_fixup_type_ref(&mut alt.ty, target_ns);
+    }
 }
 
 /// Fix up a type reference for chameleon include.
@@ -570,6 +641,13 @@ fn chameleon_fixup_type_def(td: &mut TypeDef, target_ns: &Option<String>) {
             chameleon_fixup_content_model(&mut ct.content, target_ns);
         }
         TypeDef::Simple(ref mut st) => {
+            if let Some(super::types::UnionMembers::Local(members)) =
+                st.union_members.as_deref_mut()
+            {
+                for member in members {
+                    chameleon_fixup_type_ref(member, target_ns);
+                }
+            }
             if let Some((ref mut ns, _)) = st.base_type_ref {
                 if ns.is_none() {
                     *ns = target_ns.clone();
@@ -607,7 +685,7 @@ fn chameleon_fixup_content_model(content: &mut ContentModel, target_ns: &Option<
         | ContentModel::Choice(ref mut particles, _, _) => {
             chameleon_fixup_particles(particles, target_ns);
         }
-        ContentModel::All(ref mut particles) => {
+        ContentModel::All(ref mut particles, _) => {
             chameleon_fixup_particles(particles, target_ns);
         }
         ContentModel::SimpleContent(ref mut type_ref) => {
@@ -765,7 +843,7 @@ fn process_redefine_children(
                     // Redefine a model group: the self-reference inside should
                     // resolve to the OLD group definition.
                     if let Some(g_elem) = doc.element(child) {
-                        if let Some(name) = g_elem.get_attribute("name") {
+                        if let Some(name) = g_elem.schema_attribute("name") {
                             // Save the old definition before overwriting
                             let key = (target_ns.clone(), name.to_string());
                             let old_mg = validator.model_groups.get(&key).cloned();
@@ -791,7 +869,7 @@ fn process_redefine_children(
                 }
                 "attributeGroup" => {
                     if let Some(ag_elem) = doc.element(child) {
-                        if let Some(name) = ag_elem.get_attribute("name") {
+                        if let Some(name) = ag_elem.schema_attribute("name") {
                             let ag_def = parse_attribute_group_def(
                                 doc,
                                 child,
@@ -811,9 +889,7 @@ fn process_redefine_children(
 
     // After all redefine children are processed, re-resolve complex types
     // that reference the (possibly updated) model groups and attribute groups.
-    reresolve_types_after_redefine(validator);
-
-    Ok(())
+    reresolve_types_after_redefine(validator)
 }
 
 /// After `xs:redefine` processing, re-resolve any complex types whose group or
@@ -822,7 +898,7 @@ fn process_redefine_children(
 /// This is necessary because the external schema's types were parsed with the
 /// OLD group/attributeGroup definitions eagerly inlined; after redefine replaces
 /// those definitions, we need to update the types to reflect the new definitions.
-fn reresolve_types_after_redefine(validator: &mut XsdValidator) {
+fn reresolve_types_after_redefine(validator: &mut XsdValidator) -> XmlResult<()> {
     // Collect keys that need re-resolution to avoid borrow issues
     let keys_to_update: Vec<(Option<String>, String)> = validator
         .types
@@ -844,9 +920,9 @@ fn reresolve_types_after_redefine(validator: &mut XsdValidator) {
         };
         if let TypeDef::Complex(mut ct) = td {
             // Re-resolve model group reference
-            if let Some(ref mg_key) = ct.group_ref {
-                if let Some(mg) = validator.model_groups.get(mg_key) {
-                    ct.content = mg.content.clone();
+            if let Some(reference) = &ct.group_ref {
+                if let Some(mg) = validator.model_groups.get(&reference.key) {
+                    ct.content = reference.instantiate(mg)?;
                 }
             }
             // Re-resolve attribute group references
@@ -876,6 +952,7 @@ fn reresolve_types_after_redefine(validator: &mut XsdValidator) {
             validator.types.insert(key, TypeDef::Complex(ct));
         }
     }
+    Ok(())
 }
 
 /// Check if a string looks like an absolute URI (starts with a scheme per RFC 3986:

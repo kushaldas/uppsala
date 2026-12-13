@@ -374,6 +374,7 @@ impl Default for XPathEvaluator {
 /// `test` / pattern / AVT expression once per node, so it compiles via this type
 /// and drives evaluation through [`eval_compiled`] with a per-node context
 /// (current node, position/size, namespaces, variable + function resolvers).
+#[derive(Debug)]
 pub(crate) struct CompiledXPath {
     ast: Expr,
 }
@@ -392,6 +393,120 @@ impl CompiledXPath {
             )));
         }
         Ok(CompiledXPath { ast })
+    }
+
+    /// Compile the supported subset of XSD test expressions. Walk the AST so
+    /// prefix and function errors in an unselected branch are still diagnosed.
+    /// The empty prefix in this map is the XPath default *element* namespace.
+    pub(crate) fn compile_xsd_test(
+        source: &str,
+        namespaces: &HashMap<String, String>,
+    ) -> XmlResult<Self> {
+        let mut compiled = Self::compile(source, DEFAULT_MAX_XPATH_DEPTH)?;
+        let mut pending = vec![&mut compiled.ast];
+        while let Some(expr) = pending.pop() {
+            match expr {
+                Expr::Path(steps) => {
+                    for step in steps {
+                        match &mut step.node_test {
+                            NodeTest::Name(local)
+                                if !matches!(step.axis, Axis::Attribute)
+                                    && namespaces.contains_key("") =>
+                            {
+                                step.node_test =
+                                    NodeTest::PrefixedName(String::new(), std::mem::take(local));
+                            }
+                            NodeTest::PrefixedName(prefix, _)
+                            | NodeTest::PrefixWildcard(prefix)
+                                if !namespaces.contains_key(prefix) =>
+                            {
+                                return Err(XmlError::xpath(format!(
+                                    "Unbound XPath prefix '{prefix}'"
+                                )));
+                            }
+                            _ => {}
+                        }
+                        if matches!(step.axis, Axis::Namespace) {
+                            return Err(XmlError::xpath("Unsupported namespace axis"));
+                        }
+                        pending.extend(&mut step.predicates);
+                    }
+                }
+                Expr::FunctionCall(name, args) => {
+                    let path_arg = matches!(args.as_slice(), [Expr::Path(_) | Expr::Union(..)]);
+                    match (name.as_str(), args.len()) {
+                        ("true" | "false" | "last" | "position", 0)
+                        | ("string" | "number" | "string-length" | "normalize-space", 0..=1)
+                        | ("local-name" | "namespace-uri" | "name", 0)
+                        | ("boolean" | "not" | "floor" | "ceiling" | "round", 1)
+                        | ("starts-with" | "contains", 2) => {}
+                        ("count" | "sum" | "local-name" | "namespace-uri" | "name", 1)
+                            if path_arg => {}
+                        // For sets of nodes the effective boolean value exactly
+                        // captures whether the sequence is nonempty.
+                        ("exists", 1) if path_arg => *name = "boolean".into(),
+                        ("empty", 1) if path_arg => *name = "not".into(),
+                        _ => {
+                            return Err(XmlError::xpath(format!(
+                                "Unsupported XSD function or argument list for {name}()"
+                            )))
+                        }
+                    }
+                    pending.extend(args);
+                }
+                Expr::Union(a, b) => {
+                    for operand in [a.as_mut(), b.as_mut()] {
+                        if !matches!(operand, Expr::Path(_) | Expr::Union(..)) {
+                            return Err(XmlError::xpath("XPath union requires node operands"));
+                        }
+                        pending.push(operand);
+                    }
+                }
+                Expr::Or(a, b)
+                | Expr::And(a, b)
+                | Expr::Eq(a, b)
+                | Expr::NotEq(a, b)
+                | Expr::Lt(a, b)
+                | Expr::Gt(a, b)
+                | Expr::LtEq(a, b)
+                | Expr::GtEq(a, b)
+                | Expr::Add(a, b)
+                | Expr::Sub(a, b)
+                | Expr::Mul(a, b) => {
+                    pending.extend([a.as_mut(), b.as_mut()]);
+                }
+                Expr::Negate(a) => pending.push(a),
+                Expr::StringLiteral(_) | Expr::NumberLiteral(_) => {}
+                Expr::Variable(..) | Expr::AbsolutePath(_) | Expr::Div(..) | Expr::Mod(..) => {
+                    return Err(XmlError::xpath(
+                        "Variables, absolute paths, div and mod are unsupported in XSD tests",
+                    ))
+                }
+            }
+        }
+        Ok(compiled)
+    }
+
+    /// Evaluate with a singleton context, no extension functions and no variables.
+    pub(crate) fn evaluate_xsd_test(
+        &self,
+        doc: &Document<'_>,
+        node: NodeId,
+        namespaces: &HashMap<String, String>,
+    ) -> XmlResult<bool> {
+        eval_compiled(
+            self,
+            doc,
+            node,
+            node,
+            1,
+            1,
+            namespaces,
+            &NoVariables,
+            &NoFunctions,
+            DEFAULT_MAX_XPATH_NODE_VISITS,
+        )
+        .map(|v| v.to_boolean())
     }
 
     /// If this expression is exactly a bare variable reference (`$name`), return

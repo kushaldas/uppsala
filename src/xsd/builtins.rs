@@ -13,11 +13,12 @@ use crate::namespace::build_resolver_for_node;
 use crate::xsd_regex::XsdRegex;
 
 use super::datetime::{
-    is_valid_date, is_valid_datetime, is_valid_duration, is_valid_gday, is_valid_gmonth,
-    is_valid_gmonthday, is_valid_gyear, is_valid_gyearmonth, is_valid_time, normalize_datetime_tz,
+    durations_equal, is_valid_date, is_valid_datetime, is_valid_duration, is_valid_gday,
+    is_valid_gmonth, is_valid_gmonthday, is_valid_gyear, is_valid_gyearmonth, is_valid_time,
+    normalize_datetime_tz,
 };
 use super::decimal::compare_values;
-use super::types::{BuiltInType, Facet, WhiteSpaceHandling};
+use super::types::{BuiltInType, Facet, ValueConstraint, WhiteSpaceHandling};
 
 /// Check if a string is a valid NCName (non-colonized name).
 pub(crate) fn is_valid_ncname(s: &str) -> bool {
@@ -440,6 +441,7 @@ pub(crate) fn builtin_values_equal(a: &str, b: &str, bt: &BuiltInType) -> bool {
         // Distinct lexical NaNs were caught by the string comparison above.
         Float => matches!((float::<f32>(a), float::<f32>(b)), (Some(x), Some(y)) if x == y),
         Double => matches!((float::<f64>(a), float::<f64>(b)), (Some(x), Some(y)) if x == y),
+        Duration => durations_equal(a, b),
         HexBinary => a.eq_ignore_ascii_case(b),
         Base64Binary => a
             .bytes()
@@ -582,14 +584,42 @@ pub(crate) fn apply_whitespace_normalization<'a>(
     }
 }
 
-pub(crate) fn validate_builtin_value(
+/// Diagnostics always refer to the instance node. Supplied fixed values
+/// use the schema declaration's namespace bindings, including for list items.
+#[derive(Clone, Copy)]
+pub(super) struct ValueContext<'a> {
+    pub(super) node: NodeId,
+    pub(super) fixed: Option<&'a ValueConstraint>,
+    pub(super) item: usize,
+}
+
+impl ValueContext<'_> {
+    /// Resolve a prefix for lexical validation and QName length facets.
+    /// A failed schema lookup must never fall back to instance bindings.
+    fn namespace_length(self, doc: &Document, prefix: &str) -> Option<usize> {
+        if let Some(fixed) = self.fixed {
+            let (ns, _) = fixed.qnames.get(self.item)?.as_ref()?;
+            return Some(ns.as_ref().map_or(0, String::len));
+        }
+        let resolver = build_resolver_for_node(doc, self.node);
+        if prefix.is_empty() {
+            Some(resolver.resolve_default().map_or(0, |uri| uri.len()))
+        } else {
+            resolver.resolve(prefix).map(|uri| uri.len())
+        }
+    }
+}
+
+/// Validate a built-in value in its original namespace context.
+pub(super) fn validate_builtin_value(
     text: &str,
     bt: &BuiltInType,
     doc: &Document,
-    node: NodeId,
+    context: ValueContext<'_>,
     errors: &mut Vec<ValidationError>,
     lenient: bool,
 ) {
+    let node = context.node;
     // Fast paths that never allocate or mutate `text`:
     match bt {
         BuiltInType::String
@@ -1117,8 +1147,7 @@ pub(crate) fn validate_builtin_value(
                 });
             } else if let Some(colon_pos) = v.find(':') {
                 let prefix = &v[..colon_pos];
-                let resolver = build_resolver_for_node(doc, node);
-                if resolver.resolve(prefix).is_none() {
+                if context.namespace_length(doc, prefix).is_none() {
                     errors.push(ValidationError {
                         message: format!("QName prefix '{}' is not bound", prefix),
                         line: Some(doc.node_line(node)),
@@ -1213,53 +1242,35 @@ pub(crate) fn validate_list_facet(
 /// - base64Binary: number of decoded octets
 /// - QName/NOTATION: number of URI-qualified characters (URI + local-name length)
 /// - All others: number of characters
-pub(crate) fn type_aware_length(
+pub(super) fn type_aware_length(
     text: &str,
     base_type: &BuiltInType,
     doc: &Document,
-    node: NodeId,
+    context: ValueContext<'_>,
 ) -> Option<usize> {
     // Invalid binary values already have a lexical error and no decoded length.
     Some(match base_type {
         BuiltInType::HexBinary => return hex_binary_length(text),
         BuiltInType::Base64Binary => return base64_binary_length(text),
         BuiltInType::QName => {
-            // XSD spec: QName length = len(namespace URI) + len(local name).
-            // We resolve the QName prefix against the instance document's namespace context.
             let trimmed = text.trim();
-            let (prefix, local_name) = if let Some(colon_pos) = trimmed.find(':') {
-                (&trimmed[..colon_pos], &trimmed[colon_pos + 1..])
-            } else {
-                ("", trimmed)
-            };
-
-            if prefix.is_empty() {
-                // Unprefixed QName: in no namespace, length = local name length.
-                local_name.len()
-            } else {
-                // Prefixed QName: resolve the prefix to a namespace URI
-                let resolver = build_resolver_for_node(doc, node);
-                if let Some(ns_uri) = resolver.resolve(prefix) {
-                    ns_uri.len() + local_name.len()
-                } else {
-                    // Prefix not bound — fall back to local name length
-                    local_name.len()
-                }
-            }
+            let (prefix, local) = trimmed.split_once(':').unwrap_or(("", trimmed));
+            context.namespace_length(doc, prefix)? + local.len()
         }
         _ => text.len(),
     })
 }
 
-pub(crate) fn validate_facet(
+pub(super) fn validate_facet(
     text: &str,
     facet: &Facet,
     base_type: &BuiltInType,
     doc: &Document,
-    node: NodeId,
+    context: ValueContext<'_>,
     errors: &mut Vec<ValidationError>,
     enforce_qname_length_facets: bool,
 ) {
+    let node = context.node;
     // When enforce_qname_length_facets is false, skip length/minLength/maxLength
     // for QName and NOTATION types (NIST test suite interpretation of W3C Bug #4009).
     let skip_length = !enforce_qname_length_facets
@@ -1268,7 +1279,7 @@ pub(crate) fn validate_facet(
     match facet {
         Facet::MinLength(min) => {
             if !skip_length {
-                let Some(len) = type_aware_length(text, base_type, doc, node) else {
+                let Some(len) = type_aware_length(text, base_type, doc, context) else {
                     return;
                 };
                 if len < *min {
@@ -1282,7 +1293,7 @@ pub(crate) fn validate_facet(
         }
         Facet::MaxLength(max) => {
             if !skip_length {
-                let Some(len) = type_aware_length(text, base_type, doc, node) else {
+                let Some(len) = type_aware_length(text, base_type, doc, context) else {
                     return;
                 };
                 if len > *max {
@@ -1296,7 +1307,7 @@ pub(crate) fn validate_facet(
         }
         Facet::Length(expected) => {
             if !skip_length {
-                let Some(len) = type_aware_length(text, base_type, doc, node) else {
+                let Some(len) = type_aware_length(text, base_type, doc, context) else {
                     return;
                 };
                 if len != *expected {

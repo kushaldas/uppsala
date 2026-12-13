@@ -2341,6 +2341,28 @@ fn xsd_simple_type_effective_whitespace_applies_to_inherited_facets_and_attribut
 }
 
 #[test]
+fn xsd_complex_attribute_type_fails_during_schema_construction() {
+    // Part 1 §3.2.1 requires a simple type. This is knowable even if
+    // the instance never supplies this optional attribute.
+    let schema = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+        <s:complexType name="NotSimple"><s:sequence/></s:complexType>
+        <s:element name="local"><s:complexType>
+          <s:attribute name="c" type="NotSimple"/>
+        </s:complexType></s:element>
+    </s:schema>"#,
+    )
+    .unwrap();
+    let Some(error) = uppsala::XsdValidator::from_schema(&schema).err() else {
+        panic!("attribute with complex type compiled");
+    };
+    assert!(
+        error.to_string().contains("requires a simple type"),
+        "{error}"
+    );
+}
+
+#[test]
 fn xsd_unresolved_named_attribute_types_report_validation_error() {
     // Regression (PR #79 review): unresolved named attribute types must not
     // silently pass validation, for both local and global attributes (including
@@ -2354,9 +2376,6 @@ fn xsd_unresolved_named_attribute_types_report_validation_error() {
                  <s:minInclusive value="10"/>
                </s:restriction>
              </s:simpleType>
-             <s:complexType name="NotSimple">
-               <s:sequence/>
-             </s:complexType>
 
              <s:attribute name="gUnprefixed" type="integer"/>
              <s:attribute name="gForeign" type="xs:integer"/>
@@ -2373,7 +2392,6 @@ fn xsd_unresolved_named_attribute_types_report_validation_error() {
                  <s:attribute name="n" type="integer"/>
                  <s:attribute name="f" type="xs:integer"/>
                  <s:attribute name="u" type="s:NotABuiltin"/>
-                 <s:attribute name="c" type="NotSimple"/>
                </s:complexType>
              </s:element>
              <s:element name="directRef">
@@ -2399,7 +2417,7 @@ fn xsd_unresolved_named_attribute_types_report_validation_error() {
     .unwrap();
     let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
 
-    // Local attributes with unresolved or non-simple named types must fail.
+    // Local attributes with unresolved named types must fail.
     for (xml, expected) in [
         (r#"<local n="abc"/>"#, "Type 'integer' not found"),
         (
@@ -2409,10 +2427,6 @@ fn xsd_unresolved_named_attribute_types_report_validation_error() {
         (
             r#"<local u="abc"/>"#,
             "Type '{http://www.w3.org/2001/XMLSchema}NotABuiltin' not found",
-        ),
-        (
-            r#"<local c="abc"/>"#,
-            "Attribute type 'NotSimple' must be a simple type",
         ),
     ] {
         let errs = validator.validate(&parse(xml).unwrap());

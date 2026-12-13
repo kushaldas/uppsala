@@ -6,611 +6,555 @@
 //! namespace-aware value comparison, and decimal normalization.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use crate::dom::{Document, NodeId, NodeKind};
+use super::builtins::apply_whitespace_normalization;
+use super::types::{
+    BuiltInType, EffectiveAttrs, IdentityConstraint, IdentityConstraintKind, IdentityUse, QNameKey,
+    ValueConstraint, XsdValidator,
+};
+use super::validation::SimpleValueKind;
+use crate::dom::{Document, NodeId};
 use crate::error::ValidationError;
+use crate::namespace::build_resolver_for_node;
 
-use super::types::{IdentityConstraint, IdentityConstraintKind, XsdValidator};
+/// Keep the effective type, not a reconstruction based on the element's
+/// name. Local declarations and xsi:type can give siblings different types.
+pub(super) struct AssessedElement {
+    pub(super) kind: Option<SimpleValueKind>,
+    pub(super) nilled: bool,
+    pub(super) nillable: bool,
+    pub(super) skip_wildcard_attributes: bool,
+    pub(super) supplied: Option<Box<ValueConstraint>>,
+    pub(super) attributes: Option<Arc<EffectiveAttrs>>,
+}
 
 #[derive(Default)]
-struct IdentityTable {
-    tuples: Vec<Vec<String>>,
-    keys: HashSet<Vec<String>>,
+pub(super) struct IdentityScope {
+    pub(super) elements: HashMap<NodeId, AssessedElement>,
+    pub(super) tables: HashMap<NodeId, Tables>,
+}
+
+type Tables = HashMap<QNameKey, HashMap<Tuple, NodeId>>;
+type Tuple = Vec<Vec<AtomicKey>>;
+
+/// The primitive value space participates in equality. A singleton list
+/// and its single item have the same representation (§3.11.4).
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) enum AtomicKey {
+    Text(String),
+    Decimal(String),
+    Boolean(bool),
+    Name(bool, Option<String>, String),
+    Other(std::mem::Discriminant<BuiltInType>, String),
+}
+
+fn typed_value(
+    doc: &Document,
+    node: NodeId,
+    text: &str,
+    kind: &SimpleValueKind,
+    supplied: Option<&ValueConstraint>,
+) -> Vec<AtomicKey> {
+    let (base, ws, item) = kind;
+    let normalized = apply_whitespace_normalization(text, ws);
+    let atomic = |(index, token): (usize, &str)| {
+        use BuiltInType::*;
+        let ty = item.as_ref().unwrap_or(base);
+        let other = |value| AtomicKey::Other(std::mem::discriminant(ty), value);
+        match ty {
+            Decimal | Integer | Long | Int | Short | Byte | NonNegativeInteger
+            | PositiveInteger | NonPositiveInteger | NegativeInteger | UnsignedLong
+            | UnsignedInt | UnsignedShort | UnsignedByte => {
+                AtomicKey::Decimal(idc_parse_decimal(token).unwrap_or_else(|| token.to_string()))
+            }
+            Boolean => AtomicKey::Boolean(matches!(token, "true" | "1")),
+            QName | NOTATION => {
+                let notation = matches!(ty, NOTATION);
+                if let Some(Some((ns, local))) = supplied.and_then(|v| v.qnames.get(index)) {
+                    return AtomicKey::Name(notation, ns.clone(), local.clone());
+                }
+                let resolver = build_resolver_for_node(doc, node);
+                let (ns, local) = match token.split_once(':') {
+                    Some((prefix, local)) => (resolver.resolve(prefix), local),
+                    None => (resolver.resolve_default(), token),
+                };
+                AtomicKey::Name(notation, ns.map(|s| s.to_string()), local.to_string())
+            }
+            String | NormalizedString | Token | Language | Name | NCName | NMTOKEN | ID | IDREF
+            | ENTITY | AnySimpleType => AtomicKey::Text(token.to_string()),
+            HexBinary => other(token.to_ascii_uppercase()),
+            Base64Binary => other(token.replace(' ', "")),
+            Float | Double => {
+                let value = if matches!(ty, Float) {
+                    token.parse::<f32>().map(f64::from)
+                } else {
+                    token.parse::<f64>()
+                };
+                other(match value {
+                    Ok(0.0) => "0".to_string(),
+                    Ok(n) => n.to_string(),
+                    Err(_) => token.to_string(),
+                })
+            }
+            _ => other(token.to_string()),
+        }
+    };
+    if item.is_some() {
+        normalized
+            .split(crate::parser::is_xml_whitespace)
+            .filter(|s| !s.is_empty())
+            .enumerate()
+            .map(atomic)
+            .collect()
+    } else {
+        vec![atomic((0, &normalized))]
+    }
 }
 
 impl XsdValidator {
-    /// Evaluate identity constraints declared on an element.
-    /// `context_node` is the element that declares the constraints (the scope).
+    /// Build the node table bottom-up (§3.11.5). Two children exposing
+    /// different nodes for one key make that entry ambiguous. A local
+    /// binding takes precedence over any inherited entries.
     pub(super) fn evaluate_identity_constraints(
         &self,
         doc: &Document,
-        context_node: NodeId,
-        constraints: &[IdentityConstraint],
+        context: NodeId,
+        constraints: &[IdentityUse],
+        scope: &mut IdentityScope,
         errors: &mut Vec<ValidationError>,
     ) {
-        // Collect key/unique constraint values by constraint name, so keyrefs can look them up.
-        let mut key_tables: HashMap<String, IdentityTable> = HashMap::new();
-
-        // First pass: evaluate key and unique constraints
-        for constraint in constraints {
-            if constraint.kind == IdentityConstraintKind::KeyRef {
-                continue; // Process keyrefs in second pass
+        let mut tables = Tables::new();
+        let mut conflicts = HashMap::<QNameKey, HashSet<Tuple>>::new();
+        for child in doc.children_iter(context) {
+            let Some(child_tables) = scope.tables.remove(&child) else {
+                continue;
+            };
+            if tables.is_empty() {
+                tables = child_tables;
+                continue;
             }
-
-            let selected = idc_select_nodes(
-                doc,
-                context_node,
-                &constraint.selector,
-                &constraint.selector_namespaces,
-            );
-            debug_log!(
-                "identity constraint '{}' ({:?}): selector='{}' selected {} nodes",
-                constraint.name,
-                constraint.kind,
-                constraint.selector,
-                selected.len()
-            );
-
-            let mut table = IdentityTable::default();
-
-            for &sel_node in &selected {
-                let mut field_values: Vec<Option<String>> = Vec::new();
-                let mut field_source_nodes: Vec<Option<NodeId>> = Vec::new();
-                let mut all_present = true;
-                let mut multiplicity_error = false;
-
-                for (field_index, field_xpath) in constraint.fields.iter().enumerate() {
-                    let field_namespaces = constraint
-                        .field_namespaces
-                        .get(field_index)
-                        .unwrap_or(&constraint.namespaces);
-                    let (value, match_count, source_node) =
-                        idc_evaluate_field(doc, sel_node, field_xpath, field_namespaces);
-                    // For xs:key and xs:unique, if a field selects more than one node,
-                    // that's an error per XSD spec §3.11.4.
-                    if match_count > 1 {
-                        let elem_name = doc
-                            .element(sel_node)
-                            .map(|e| &*e.name.local_name)
-                            .unwrap_or("?");
-                        let kind_str = match constraint.kind {
-                            IdentityConstraintKind::Key => "Key",
-                            IdentityConstraintKind::Unique => "Unique",
-                            _ => "Constraint",
-                        };
-                        errors.push(ValidationError {
-                            message: format!(
-                                "{} '{}': field '{}' selects {} nodes for element '{}' (must select at most one)",
-                                kind_str, constraint.name, field_xpath, match_count, elem_name
-                            ),
-                            line: Some(doc.node_line(sel_node)),
-                            column: Some(doc.node_column(sel_node)),
-                        });
-                        multiplicity_error = true;
-                        break;
+            for (name, inherited) in child_tables {
+                let table = tables.entry(name.clone()).or_default();
+                for (tuple, source) in inherited {
+                    if table
+                        .get(&tuple)
+                        .is_some_and(|&existing| existing != source)
+                    {
+                        conflicts.entry(name.clone()).or_default().insert(tuple);
+                    } else {
+                        table.insert(tuple, source);
                     }
-                    if value.is_none() {
-                        all_present = false;
-                    }
-                    field_values.push(value);
-                    field_source_nodes.push(source_node);
-                }
-
-                if multiplicity_error {
-                    continue;
-                }
-
-                if constraint.kind == IdentityConstraintKind::Key {
-                    // For xs:key, every field must be present
-                    if !all_present {
-                        let elem_name = doc
-                            .element(sel_node)
-                            .map(|e| &*e.name.local_name)
-                            .unwrap_or("?");
-                        errors.push(ValidationError {
-                            message: format!(
-                                "Key '{}': field value missing for element '{}'",
-                                constraint.name, elem_name
-                            ),
-                            line: Some(doc.node_line(sel_node)),
-                            column: Some(doc.node_column(sel_node)),
-                        });
-                        continue;
-                    }
-                }
-
-                // For xs:unique, skip rows where any field is absent
-                if !all_present {
-                    continue;
-                }
-
-                // Build tuple, normalizing QName values using namespace context
-                let tuple: Vec<String> = field_values
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let val = v.unwrap();
-                        // Try to normalize as QName if value contains a prefix
-                        if let Some(source) = field_source_nodes[i] {
-                            idc_normalize_qname(doc, source, &val)
-                        } else {
-                            val
-                        }
-                    })
-                    .collect();
-
-                let tuple_key = idc_tuple_key(&tuple);
-                if !table.keys.insert(tuple_key) {
-                    let kind_str = match constraint.kind {
-                        IdentityConstraintKind::Key => "Key",
-                        IdentityConstraintKind::Unique => "Unique",
-                        _ => "Constraint",
-                    };
-                    errors.push(ValidationError {
-                        message: format!(
-                            "{} '{}': duplicate value {:?}",
-                            kind_str, constraint.name, tuple
-                        ),
-                        line: Some(doc.node_line(sel_node)),
-                        column: Some(doc.node_column(sel_node)),
-                    });
-                } else {
-                    table.tuples.push(tuple);
                 }
             }
-
-            key_tables.insert(constraint.name.clone(), table);
+        }
+        for (name, ambiguous) in conflicts {
+            if let Some(table) = tables.get_mut(&name) {
+                for key in ambiguous {
+                    table.remove(&key);
+                }
+            }
         }
 
-        // Second pass: evaluate keyref constraints
-        for constraint in constraints {
-            if constraint.kind != IdentityConstraintKind::KeyRef {
-                continue;
-            }
-
-            let refer_name = match &constraint.refer {
-                Some(name) => name,
-                None => continue,
-            };
-
-            let referred_table = key_tables.get(refer_name);
-            if referred_table.is_none() {
-                debug_log!(
-                    "keyref '{}' refers to '{}' which was not found in this scope",
-                    constraint.name,
-                    refer_name
-                );
-                continue;
-            }
-            let referred_table = referred_table.unwrap();
-
-            let selected = idc_select_nodes(
-                doc,
-                context_node,
-                &constraint.selector,
-                &constraint.selector_namespaces,
-            );
-            debug_log!(
-                "keyref '{}': selector='{}' selected {} nodes, referred key '{}' has {} tuples",
-                constraint.name,
-                constraint.selector,
-                selected.len(),
-                refer_name,
-                referred_table.tuples.len()
-            );
-
-            for &sel_node in &selected {
-                let mut field_values: Vec<Option<String>> = Vec::new();
-                let mut field_source_nodes: Vec<Option<NodeId>> = Vec::new();
-                let mut all_present = true;
-
-                for (field_index, field_xpath) in constraint.fields.iter().enumerate() {
-                    let field_namespaces = constraint
-                        .field_namespaces
-                        .get(field_index)
-                        .unwrap_or(&constraint.namespaces);
-                    let (value, match_count, source_node) =
-                        idc_evaluate_field(doc, sel_node, field_xpath, field_namespaces);
-                    if match_count > 1 {
-                        let elem_name = doc
-                            .element(sel_node)
-                            .map(|e| &*e.name.local_name)
-                            .unwrap_or("?");
-                        errors.push(ValidationError {
-                            message: format!(
-                                "KeyRef '{}': field '{}' selects {} nodes for element '{}' (must select at most one)",
-                                constraint.name, field_xpath, match_count, elem_name
-                            ),
-                            line: Some(doc.node_line(sel_node)),
-                            column: Some(doc.node_column(sel_node)),
-                        });
-                        all_present = false;
-                        break;
-                    }
-                    if value.is_none() {
-                        all_present = false;
-                    }
-                    field_values.push(value);
-                    field_source_nodes.push(source_node);
-                }
-
-                // KeyRef rows with missing fields are skipped
-                if !all_present {
+        // Every referenced key must be ready before evaluating keyrefs,
+        // regardless of the declaration order in the schema.
+        for keyref in [false, true] {
+            for usage in constraints {
+                // All references were resolved after composition. Looking up
+                // the definition preserves its original XPath namespaces.
+                let c = match usage {
+                    IdentityUse::Definition(c) => c.as_ref(),
+                    IdentityUse::Reference(name, _) => &self.identities[name],
+                };
+                if (c.kind == IdentityConstraintKind::KeyRef) != keyref {
                     continue;
                 }
-
-                // Build tuple, normalizing QName values using namespace context
-                let tuple: Vec<String> = field_values
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let val = v.unwrap();
-                        if let Some(source) = field_source_nodes[i] {
-                            idc_normalize_qname(doc, source, &val)
-                        } else {
-                            val
+                let kind = match c.kind {
+                    IdentityConstraintKind::Key => "Key",
+                    IdentityConstraintKind::Unique => "Unique",
+                    IdentityConstraintKind::KeyRef => "KeyRef",
+                };
+                let mut local = HashMap::new();
+                for node in
+                    idc_select_nodes(doc, scope, context, &c.selector, &c.selector_namespaces)
+                {
+                    let mut report = |msg: String| {
+                        errors.push(ValidationError {
+                            message: format!("{kind} '{}': {msg}", c.name.1),
+                            line: Some(doc.node_line(node)),
+                            column: Some(doc.node_column(node)),
+                        })
+                    };
+                    let tuple = match self.key_sequence(doc, scope, node, c) {
+                        Ok(Some(row)) => row,
+                        Ok(None) => continue,
+                        Err(msg) => {
+                            report(msg);
+                            continue;
                         }
-                    })
-                    .collect();
-
-                let tuple_key = idc_tuple_key(&tuple);
-                if !referred_table.keys.contains(&tuple_key) {
-                    errors.push(ValidationError {
-                        message: format!(
-                            "KeyRef '{}': no matching key value {:?} in referred constraint '{}'",
-                            constraint.name, tuple, refer_name
-                        ),
-                        line: Some(doc.node_line(sel_node)),
-                        column: Some(doc.node_column(sel_node)),
-                    });
+                    };
+                    if let Some(refer) = &c.refer {
+                        if !tables
+                            .get(refer)
+                            .is_some_and(|table| table.contains_key(&tuple))
+                        {
+                            report(format!(
+                                "no matching key value {tuple:?} in referred constraint '{}'",
+                                refer.1
+                            ));
+                        }
+                    } else {
+                        match local.entry(tuple) {
+                            std::collections::hash_map::Entry::Occupied(e) => {
+                                report(format!("duplicate value {:?}", e.key()));
+                            }
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert(node);
+                            }
+                        }
+                    }
+                }
+                if !local.is_empty() {
+                    tables.entry(c.name.clone()).or_default().extend(local);
                 }
             }
+        }
+        if !tables.is_empty() {
+            scope.tables.insert(context, tables);
+        }
+    }
+
+    fn key_sequence(
+        &self,
+        doc: &Document,
+        scope: &IdentityScope,
+        node: NodeId,
+        c: &IdentityConstraint,
+    ) -> Result<Option<Tuple>, String> {
+        let mut tuple = Vec::new();
+        for (field, ns) in c.fields.iter().zip(&c.field_namespaces) {
+            let mut matches = HashSet::new();
+            for path in field.split('|') {
+                visit_path(doc, scope, node, path, ns, |item| {
+                    if let Match::Attribute(owner, ns, name) = item {
+                        // An optional reference only contributes a missing
+                        // attribute if the use or its declaration supplies it.
+                        if doc.get_attribute_exact(owner, ns, name).is_none()
+                            && !scope.elements[&owner]
+                                .attributes
+                                .as_ref()
+                                .and_then(|a| a.find_attr(ns, name))
+                                .is_some_and(|a| {
+                                    a.value_constraint.is_some()
+                                        || a.is_ref
+                                            && self
+                                                .lookup_global_attr(ns, name)
+                                                .is_some_and(|g| g.value_constraint.is_some())
+                                })
+                        {
+                            return;
+                        }
+                    }
+                    matches.insert(item);
+                });
+            }
+            if matches.len() > 1 {
+                return Err(format!(
+                    "field '{field}' selects {} nodes (must select at most one)",
+                    matches.len()
+                ));
+            }
+            // Even after a missing field, later fields must satisfy the
+            // cardinality and type rules in §3.11.4 clause 3.
+            let Some(item) = matches.into_iter().next() else {
+                continue;
+            };
+            let value = match item {
+                Match::Element(owner) => {
+                    let Some(element) = scope.elements.get(&owner) else {
+                        continue;
+                    };
+                    let Some(kind) = &element.kind else {
+                        return Err(format!("field '{field}' requires a simple value"));
+                    };
+                    if c.kind == IdentityConstraintKind::Key && element.nillable {
+                        return Err(format!("field '{field}' selects a nillable element"));
+                    }
+                    if element.nilled {
+                        continue;
+                    }
+                    if let Some(value) = element.supplied.as_deref() {
+                        typed_value(doc, owner, &value.text, kind, Some(value))
+                    } else {
+                        typed_value(doc, owner, &doc.text_content_deep(owner), kind, None)
+                    }
+                }
+                Match::Attribute(owner, ns, name) => {
+                    let usage = scope.elements[&owner]
+                        .attributes
+                        .as_ref()
+                        .and_then(|attrs| attrs.find_attr(ns, name));
+                    let decl = usage
+                        .filter(|a| !a.is_ref)
+                        .or_else(|| self.lookup_global_attr(ns, name));
+                    let explicit = doc.get_attribute_exact(owner, ns, name);
+                    let supplied = usage
+                        .and_then(|a| a.value_constraint.as_deref())
+                        .or_else(|| decl.and_then(|d| d.value_constraint.as_deref()))
+                        .filter(|_| explicit.is_none());
+                    let Some(value) = explicit.or_else(|| supplied.map(|v| v.text.as_str())) else {
+                        continue;
+                    };
+                    if let Some(kind) = decl.and_then(|d| {
+                        self.simple_value_kind(&d.type_ref, self.resolve_type(&d.type_ref))
+                    }) {
+                        typed_value(doc, owner, value, &kind, supplied)
+                    } else {
+                        vec![AtomicKey::Text(value.to_string())]
+                    }
+                }
+            };
+            tuple.push(value);
+        }
+        if tuple.len() == c.fields.len() {
+            Ok(Some(tuple))
+        } else if c.kind == IdentityConstraintKind::Key {
+            Err("field value missing".to_string())
+        } else {
+            Ok(None)
         }
     }
 }
 
-fn idc_tuple_key(tuple: &[String]) -> Vec<String> {
-    tuple
-        .iter()
-        .map(|value| idc_parse_decimal(value).unwrap_or_else(|| value.clone()))
-        .collect()
+/// Fields and selectors share a path grammar (XSD 1.1 §§3.11.6.2–3).
+/// Attribute identity includes the owner and the expanded name. This
+/// distinguishes two equal-valued attributes from two paths to one attribute.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Match<'a> {
+    Element(NodeId),
+    Attribute(NodeId, Option<&'a str>, &'a str),
 }
 
-/// Evaluate a restricted XPath selector expression, returning selected nodes.
-///
-///   selector ::= path ('|' path)*
-///   path     ::= ('.//') ? step ('/' step)*
-///   step     ::= '.' | nametest
-///   nametest ::= qname | '*'
 fn idc_select_nodes(
     doc: &Document,
+    scope: &IdentityScope,
     context: NodeId,
     selector: &str,
     namespaces: &HashMap<String, String>,
 ) -> Vec<NodeId> {
     let mut results = Vec::new();
-    // Track membership in O(1) instead of an O(n) `results.contains()` scan per
-    // candidate; for broad selectors (e.g. `.//*` or wide unions) the linear
-    // scan made selection O(n^2), a schema-driven DoS during validation. The
-    // set only gates pushes, so `results` keeps its deterministic order.
-    let mut seen: HashSet<NodeId> = HashSet::new();
-
-    // Split on '|' for union
-    for path_str in selector.split('|') {
-        let path = path_str.trim();
-        if path.is_empty() {
-            continue;
-        }
-
-        let (descendant, steps) = idc_parse_path(path);
-
-        if descendant {
-            // .// prefix: select from all descendants
-            let mut descendants = Vec::new();
-            idc_collect_descendants(doc, context, &mut descendants);
-            for desc in descendants {
-                if idc_match_steps(doc, context, desc, &steps, namespaces) && seen.insert(desc) {
-                    results.push(desc);
+    let mut seen = HashSet::new();
+    for path in selector.split('|') {
+        visit_path(doc, scope, context, path, namespaces, |item| {
+            if let Match::Element(node) = item {
+                // A broad selector must not scan the result for each insertion.
+                if seen.insert(node) {
+                    results.push(node);
                 }
             }
-        } else {
-            // No .// prefix: select from direct path starting at context
-            let mut candidates = vec![context];
-            for (i, step) in steps.iter().enumerate() {
-                let mut next_candidates = Vec::new();
-                for &cand in &candidates {
-                    for child in doc.children(cand) {
-                        if let Some(NodeKind::Element(_)) = doc.node_kind(child) {
-                            if idc_step_matches(doc, child, step, namespaces) {
-                                if i == steps.len() - 1 {
-                                    if seen.insert(child) {
-                                        results.push(child);
-                                    }
-                                } else {
-                                    next_candidates.push(child);
-                                }
+        });
+    }
+    results
+}
+
+fn path_steps(path: &str) -> (bool, &str) {
+    let path = path.trim_matches(crate::parser::is_xml_whitespace);
+    match path.strip_prefix('.').and_then(|s| {
+        s.trim_start_matches(crate::parser::is_xml_whitespace)
+            .strip_prefix("//")
+    }) {
+        Some(steps) => (true, steps),
+        None => (false, path),
+    }
+}
+
+fn axis_and_test(step: &str) -> (&str, &str) {
+    if let Some(test) = step.strip_prefix('@') {
+        (
+            "attribute",
+            test.trim_matches(crate::parser::is_xml_whitespace),
+        )
+    } else if let Some((axis, test)) = step.split_once("::") {
+        (
+            axis.trim_matches(crate::parser::is_xml_whitespace),
+            test.trim_matches(crate::parser::is_xml_whitespace),
+        )
+    } else {
+        ("child", step)
+    }
+}
+
+/// A malformed expression must not silently become an empty result set.
+/// Only the last step of a field may use the attribute axis (§3.11.6).
+pub(super) fn check_xpath(
+    expression: &str,
+    namespaces: &HashMap<String, String>,
+    field: bool,
+) -> crate::error::XmlResult<()> {
+    use crate::writer::is_valid_xml_ncname;
+    for branch in expression.split('|') {
+        let (_, steps) = path_steps(branch);
+        let mut steps = steps.split('/').peekable();
+        while let Some(step) = steps.next() {
+            let step = step.trim_matches(crate::parser::is_xml_whitespace);
+            if step == "." {
+                continue;
+            }
+            let (axis, test) = axis_and_test(step);
+            let valid_axis =
+                axis == "child" || (field && axis == "attribute" && steps.peek().is_none());
+            let valid_test = match test.split_once(':') {
+                Some((prefix, local)) => {
+                    is_valid_xml_ncname(prefix)
+                        && namespaces.contains_key(prefix)
+                        && (local == "*" || is_valid_xml_ncname(local))
+                }
+                None => test == "*" || is_valid_xml_ncname(test),
+            };
+            if !valid_axis || !valid_test {
+                return Err(crate::error::XmlError::validation(format!(
+                    "Invalid identity-constraint {} XPath '{}'",
+                    if field { "field" } else { "selector" },
+                    expression
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Evaluate a single branch of a union. The optional prefix `.//` is
+/// descendant-or-self followed by a path, so `.//@id` includes the
+/// attribute of the context element as well as those of its descendants.
+fn visit_path<'a>(
+    doc: &'a Document,
+    scope: &'a IdentityScope,
+    context: NodeId,
+    path: &str,
+    namespaces: &HashMap<String, String>,
+    mut visit: impl FnMut(Match<'a>),
+) {
+    let (descendants, path) = path_steps(path);
+    let mut candidates = vec![context];
+    if descendants {
+        // Iterative traversal also works for deep programmatically built DOMs.
+        let mut stack = doc.children(context);
+        stack.reverse();
+        while let Some(node) = stack.pop() {
+            if doc.element_qname_parts(node).is_some() {
+                candidates.push(node);
+                let mut children = doc.children(node);
+                children.reverse();
+                stack.extend(children);
+            }
+        }
+    }
+    let mut steps = path.split('/').peekable();
+    while let Some(step) = steps.next() {
+        let step = step.trim_matches(crate::parser::is_xml_whitespace);
+        if step == "." {
+            continue;
+        }
+        let (axis, test) = axis_and_test(step);
+        match axis {
+            "attribute" if steps.peek().is_none() => {
+                for node in candidates {
+                    let Some(element) = scope.elements.get(&node) else {
+                        continue;
+                    };
+                    if let Some(elem) = doc.element(node) {
+                        for attr in &elem.attributes {
+                            let ns = attr.name.namespace_uri.as_deref();
+                            let name = &attr.name.local_name;
+                            if element.skip_wildcard_attributes
+                                && !element
+                                    .attributes
+                                    .as_ref()
+                                    .is_some_and(|attrs| attrs.find_attr(ns, name).is_some())
+                                && !(ns == Some(super::XSI_NAMESPACE)
+                                    && matches!(
+                                        &**name,
+                                        "nil"
+                                            | "type"
+                                            | "schemaLocation"
+                                            | "noNamespaceSchemaLocation"
+                                    ))
+                            {
+                                continue;
+                            }
+                            if name_matches(ns, name, test, namespaces, true) {
+                                visit(Match::Attribute(node, ns, name));
+                            }
+                        }
+                    }
+                    // Defaults are present in the assessed infoset, even
+                    // though validation does not modify the source DOM.
+                    if let Some(attrs) = &element.attributes {
+                        attrs.for_each_active(|attr| {
+                            let ns = attr.namespace.as_deref();
+                            let name = &attr.name;
+                            if (attr.value_constraint.is_some() || attr.is_ref)
+                                && name_matches(ns, name, test, namespaces, true)
+                                && doc.get_attribute_exact(node, ns, name).is_none()
+                            {
+                                visit(Match::Attribute(node, ns, name));
+                            }
+                        });
+                    }
+                }
+                return;
+            }
+            "child" => {
+                let mut next = Vec::new();
+                for parent in candidates {
+                    for child in doc.children_iter(parent) {
+                        if let Some((ns, _, local)) = doc.element_qname_parts(child) {
+                            if name_matches(ns, local, test, namespaces, false) {
+                                next.push(child);
                             }
                         }
                     }
                 }
-                candidates = next_candidates;
-                if i == steps.len() - 1 {
-                    break;
+                if next.is_empty() {
+                    return;
                 }
+                candidates = next;
             }
+            _ => return,
         }
     }
-
-    results
-}
-
-/// Parse a selector path into (is_descendant, steps).
-/// A step is either "*" (wildcard), "." (self), or a potentially namespace-prefixed name.
-fn idc_parse_path(path: &str) -> (bool, Vec<String>) {
-    let mut s = path.trim();
-    let descendant = if s.starts_with(".//") {
-        s = &s[3..];
-        true
-    } else if s.starts_with("./") {
-        s = &s[2..];
-        false
-    } else {
-        false
-    };
-
-    let steps: Vec<String> = s.split('/').map(|st| st.trim().to_string()).collect();
-    (descendant, steps)
-}
-
-/// Check if a node matches a single step (name test or wildcard).
-fn idc_step_matches(
-    doc: &Document,
-    node: NodeId,
-    step: &str,
-    namespaces: &HashMap<String, String>,
-) -> bool {
-    if step == "*" {
-        // Wildcard matches any element
-        return doc.element(node).is_some();
-    }
-    if step == "." {
-        return true; // Self
-    }
-
-    if let Some(elem) = doc.element(node) {
-        // Check name match. The step might have a namespace prefix.
-        if let Some(colon) = step.find(':') {
-            let prefix = &step[..colon];
-            let local = &step[colon + 1..];
-            namespaces.get(prefix).is_some_and(|expected_ns| {
-                elem.name.local_name == local
-                    && elem.name.namespace_uri.as_deref() == Some(expected_ns.as_str())
-            })
-        } else {
-            elem.name.local_name == step && elem.name.namespace_uri.is_none()
-        }
-    } else {
-        false
-    }
-}
-
-/// Collect all descendant element nodes.
-fn idc_collect_descendants(doc: &Document, node: NodeId, result: &mut Vec<NodeId>) {
-    let mut stack = doc.children(node);
-    stack.reverse();
-
-    while let Some(current) = stack.pop() {
-        if let Some(NodeKind::Element(_)) = doc.node_kind(current) {
-            result.push(current);
-            let mut children = doc.children(current);
-            children.reverse();
-            stack.extend(children);
+    for node in candidates {
+        // Skipped subtrees have no assessment record. Neither selectors
+        // nor fields count those nodes (§3.11.4 clauses 1 and 3).
+        if scope.elements.contains_key(&node) {
+            visit(Match::Element(node));
         }
     }
 }
 
-/// Check if a descendant node matches the step path from the context.
-/// For `.//` selectors, the steps represent a suffix path that can match at any depth.
-/// For example, `.//v:vehicle` (1 step) matches any descendant element named `vehicle`,
-/// and `.//v:state/v:vehicle` (2 steps) matches a `vehicle` whose parent is a `state`.
-/// The key insight: the LAST N nodes in the path from context to target must match
-/// the N steps, allowing arbitrary depth for the `.//` descendant axis.
-fn idc_match_steps(
-    doc: &Document,
-    context: NodeId,
-    target: NodeId,
-    steps: &[String],
-    namespaces: &HashMap<String, String>,
-) -> bool {
-    if steps.is_empty() {
-        return false;
-    }
-
-    // Build the path from context to target by walking up from target
-    let mut path_to_target = Vec::new();
-    let mut current = target;
-    while current != context {
-        path_to_target.push(current);
-        match doc.parent(current) {
-            Some(parent) => current = parent,
-            None => return false, // target is not a descendant of context
-        }
-    }
-    path_to_target.reverse(); // Now: [first child, ..., target]
-
-    // The path must be at least as long as the steps (descendant can be deeper)
-    if path_to_target.len() < steps.len() {
-        return false;
-    }
-
-    // Match the LAST N nodes in the path against the N steps.
-    // This allows `.//v:vehicle` to match at any depth, and
-    // `.//v:state/v:vehicle` to match a vehicle whose immediate parent is a state.
-    let offset = path_to_target.len() - steps.len();
-    for (i, step) in steps.iter().enumerate() {
-        if !idc_step_matches(doc, path_to_target[offset + i], step, namespaces) {
-            return false;
-        }
-    }
-
-    true
-}
-
-/// Evaluate a field XPath on a selected node, returning the field value (if present),
-/// the count of matching nodes (for multiplicity checking), and the NodeId of the
-/// node where the value was extracted from (for namespace resolution on QName types).
-///
-/// Field syntax:
-///   '.' -> text content of the element
-///   '@attr' -> attribute value
-///   'child' or 'prefix:child' -> text content of the first matching child element
-///   'child1/child2/...' -> nested child path, text of the leaf
-///
-/// Returns (value, match_count, source_node) where match_count is the number of nodes
-/// that matched the field path. For xs:key, match_count > 1 is an error.
-fn idc_evaluate_field(
-    doc: &Document,
-    node: NodeId,
-    field: &str,
-    namespaces: &HashMap<String, String>,
-) -> (Option<String>, usize, Option<NodeId>) {
-    let field = field.trim();
-
-    if field == "." {
-        // Text content of the element itself — always exactly 1 match (the element itself)
-        let text = doc.text_content_deep(node);
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return (None, 1, Some(node));
-        }
-        return (Some(trimmed.to_string()), 1, Some(node));
-    }
-
-    if let Some(attr_name) = field.strip_prefix('@') {
-        // Attribute
-        // Handle pipe-separated (union) attribute fields like "@id|@id|..."
-        // Take just the first one since they're all the same
-        let attr_name = if let Some(pipe) = attr_name.find('|') {
-            &attr_name[..pipe]
-        } else {
-            attr_name
-        };
-        if let Some(elem) = doc.element(node) {
-            let mut count = 0;
-            let mut value = None;
-            for attr in &elem.attributes {
-                if idc_attr_matches(&attr.name, attr_name, namespaces) {
-                    count += 1;
-                    if value.is_none() {
-                        value = Some(attr.value.to_string());
-                    }
-                }
-            }
-            if count > 0 {
-                return (value, count, Some(node));
-            }
-        }
-        return (None, 0, Some(node));
-    }
-
-    // Child path: split on '/' and navigate
-    let parts: Vec<&str> = field.split('/').collect();
-    let mut current_nodes = vec![node];
-
-    for part in &parts {
-        let part = part.trim();
-        let mut next_nodes = Vec::new();
-
-        for &cn in &current_nodes {
-            for child in doc.children(cn) {
-                if let Some(NodeKind::Element(_)) = doc.node_kind(child) {
-                    if idc_step_matches(doc, child, part, namespaces) {
-                        next_nodes.push(child);
-                    }
-                }
-            }
-        }
-
-        current_nodes = next_nodes;
-        if current_nodes.is_empty() {
-            return (None, 0, None);
-        }
-    }
-
-    let match_count = current_nodes.len();
-
-    // Return text content of the first matching node
-    if let Some(&result_node) = current_nodes.first() {
-        let text = doc.text_content_deep(result_node);
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            // For key constraint: check if element exists even if empty
-            // An empty element is still a "present" field value (empty string)
-            return (Some(String::new()), match_count, Some(result_node));
-        }
-        (Some(trimmed.to_string()), match_count, Some(result_node))
-    } else {
-        (None, 0, None)
-    }
-}
-
-fn idc_attr_matches(
-    name: &crate::dom::QName<'_>,
+fn name_matches(
+    ns: Option<&str>,
+    local: &str,
     test: &str,
     namespaces: &HashMap<String, String>,
+    attribute: bool,
 ) -> bool {
-    if let Some(colon) = test.find(':') {
-        let prefix = &test[..colon];
-        let local = &test[colon + 1..];
-        namespaces.get(prefix).is_some_and(|expected_ns| {
-            name.local_name == local && name.namespace_uri.as_deref() == Some(expected_ns.as_str())
-        })
+    if test == "*" {
+        return true;
+    }
+    if let Some((prefix, name)) = test.split_once(':') {
+        return (name == "*" || name == local)
+            && namespaces
+                .get(prefix)
+                .is_some_and(|uri| Some(uri.as_str()) == ns);
+    }
+    // XPath's default element namespace never applies to attributes.
+    let default = if attribute {
+        None
     } else {
-        name.local_name == test && name.namespace_uri.is_none()
-    }
-}
-
-/// Normalize a value that might be a QName by resolving its namespace prefix.
-/// If the value contains a `:` that looks like a namespace prefix, resolve the
-/// prefix to a namespace URI using the in-scope namespace declarations on the
-/// source element (walking up the DOM tree). Returns `{namespace_uri}local_name`
-/// for prefixed QNames, or the original value if no prefix or prefix can't be resolved.
-fn idc_normalize_qname(doc: &Document, source_node: NodeId, value: &str) -> String {
-    let value = value.trim();
-    if let Some(colon) = value.find(':') {
-        let prefix = &value[..colon];
-        let local = &value[colon + 1..];
-
-        // Don't treat things with empty prefix or local as QNames
-        if prefix.is_empty() || local.is_empty() {
-            return value.to_string();
-        }
-
-        // Resolve the namespace prefix by walking up the DOM tree
-        if let Some(ns_uri) = idc_resolve_prefix(doc, source_node, prefix) {
-            return format!("{{{}}}{}", ns_uri, local);
-        }
-    }
-    value.to_string()
-}
-
-/// Resolve a namespace prefix by checking the in-scope namespace declarations
-/// on the given element and its ancestors.
-fn idc_resolve_prefix(doc: &Document, node: NodeId, prefix: &str) -> Option<String> {
-    let mut current = Some(node);
-    while let Some(n) = current {
-        if let Some(elem) = doc.element(n) {
-            if let Some((_, uri)) = elem
-                .namespace_declarations
-                .iter()
-                .find(|(p, _)| &**p == prefix)
-            {
-                return Some(uri.to_string());
-            }
-        }
-        current = doc.parent(n);
-    }
-    None
+        namespaces.get("").map(String::as_str)
+    };
+    test == local && default == ns
 }
 
 /// Parse a decimal string into a normalized form for comparison.

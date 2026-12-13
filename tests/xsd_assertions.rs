@@ -1,0 +1,153 @@
+//! XSD 1.1 Part 1 §3.13 tests on the governing complex type.
+
+use uppsala::{parse, XsdValidator};
+
+fn check(schema: &str, cases: &[(&str, bool)]) {
+    let v = XsdValidator::from_schema(&parse(schema).unwrap()).unwrap();
+    for &(xml, valid) in cases {
+        let doc = parse(xml).unwrap();
+        let errors = v.validate(&doc);
+        assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
+        if !valid {
+            assert!(
+                errors.iter().any(|e| e.message.contains("Assertion")),
+                "{xml} {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn assertions_apply_after_defaults_even_when_nilled() {
+    check(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:element name="range" nillable="true"><xs:complexType>
+            <xs:attribute name="min" type="xs:int" use="required"/>
+            <xs:attribute name="max" type="xs:int" default="10"/>
+            <xs:assert test="@min &lt;= @max"/>
+          </xs:complexType></xs:element>
+        </xs:schema>"#,
+        &[
+            ("<range min='9'/>", true),
+            ("<range min='11'/>", false),
+            ("<range min='11' max='12'/>", true),
+            (
+                "<range min='11' xmlns:i='http://www.w3.org/2001/XMLSchema-instance' i:nil='1'/>",
+                false,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn restriction_and_extension_keep_base_assertions() {
+    check(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:complexType name="Base">
+            <xs:attribute name="n" type="xs:int"/>
+            <xs:assert test="@n &gt; 0"/>
+          </xs:complexType>
+          <xs:complexType name="More"><xs:complexContent>
+            <xs:extension base="Base"><xs:assert test="@n &lt; 10"/></xs:extension>
+          </xs:complexContent></xs:complexType>
+          <xs:complexType name="Less"><xs:complexContent>
+            <xs:restriction base="More">
+              <xs:attribute name="n" type="xs:int"/>
+              <xs:assert test="@n != 5"/>
+            </xs:restriction>
+          </xs:complexContent></xs:complexType>
+          <xs:element name="v" type="Less"/>
+        </xs:schema>"#,
+        &[
+            ("<v n='1'/>", true),
+            ("<v n='0'/>", false),
+            ("<v n='5'/>", false),
+            ("<v n='10'/>", false),
+        ],
+    );
+}
+
+#[test]
+fn assertion_namespace_bindings_come_from_the_schema() {
+    check(
+        r###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+            targetNamespace="urn:t" elementFormDefault="qualified"
+            xpathDefaultNamespace="##targetNamespace">
+          <xs:element name="r"><xs:complexType>
+            <xs:sequence><xs:element name="item" maxOccurs="unbounded"/></xs:sequence>
+            <xs:attribute name="size" type="xs:int"/>
+            <xs:assert test="count(item) = @size"/>
+            <xs:assert xmlns:p="urn:t" test="exists(p:item)"/>
+            <xs:assert xpathDefaultNamespace="##local" test="empty(item)"/>
+          </xs:complexType></xs:element>
+        </xs:schema>"###,
+        &[
+            (
+                "<r xmlns='urn:t' xmlns:p='urn:wrong' size='2'><item/><item/></r>",
+                true,
+            ),
+            ("<r xmlns='urn:t' size='1'><item/><item/></r>", false),
+        ],
+    );
+}
+
+#[test]
+fn assertion_context_excludes_ancestors_siblings_comments_and_processing_instructions() {
+    check(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:element name="r"><xs:complexType><xs:sequence>
+            <xs:element name="v" maxOccurs="unbounded"><xs:complexType>
+              <xs:attribute name="ok"/>
+              <xs:assert test="@ok and not(..) and not(following-sibling::*) and not(node())"/>
+            </xs:complexType></xs:element>
+          </xs:sequence></xs:complexType></xs:element>
+        </xs:schema>"#,
+        &[
+            (
+                "<r><v ok='1'><?pi data?><!--text--></v><v ok='2'/></r>",
+                true,
+            ),
+            ("<r><v ok='1'/><v/></r>", false),
+        ],
+    );
+}
+
+#[test]
+fn unsupported_or_invalid_assertions_are_schema_errors() {
+    for test in [
+        "true() or missing:child",
+        "true() or unknown()",
+        "$value gt 4",
+        "$other",
+        "count(",
+        "true(1)",
+        "doc('secret')",
+        "1 div 0",
+        "empty(1 | 2)",
+        "name(42)",
+    ] {
+        let schema = format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:complexType name="T"><xs:assert test="{test}"/></xs:complexType>
+        </xs:schema>"#
+        );
+        let err = XsdValidator::from_schema(&parse(&schema).unwrap())
+            .err()
+            .expect(test);
+        assert!(err.to_string().contains("xs:assert"), "{test} {err}");
+    }
+}
+
+#[test]
+fn simple_content_assertions_see_the_supplied_default() {
+    check(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:element name="v" default="8"><xs:complexType>
+            <xs:simpleContent><xs:extension base="xs:int">
+              <xs:assert test="number(.) &gt; 5"/>
+            </xs:extension></xs:simpleContent>
+          </xs:complexType></xs:element>
+        </xs:schema>"#,
+        &[("<v/>", true), ("<v>9</v>", true), ("<v>1</v>", false)],
+    );
+}

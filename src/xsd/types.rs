@@ -38,6 +38,8 @@ pub struct XsdValidator {
     pub(super) attribute_groups: HashMap<(Option<String>, String), AttributeGroupDef>,
     /// Model group definitions: (namespace_uri, local_name) -> ModelGroupDef
     pub(super) model_groups: HashMap<(Option<String>, String), ModelGroupDef>,
+    /// Shared definitions for xs:key, xs:unique and xs:keyref references.
+    pub(super) identities: HashMap<QNameKey, IdentityConstraint>,
     /// Target namespace of the schema.
     pub(super) target_namespace: Option<String>,
     /// Schema-level blockDefault for extension.
@@ -70,6 +72,8 @@ pub struct XsdValidator {
     /// Worker threads for parallel sibling validation; 0 selects the OS
     /// parallelism (capped at 4).
     pub(super) validation_threads: usize,
+    /// Scan for absent attributes only if defaults can supply IDs or inherited values.
+    pub(super) has_context_defaults: bool,
 }
 
 /// See [`XsdValidator::inline_caches`]. Each entry keeps its type definition
@@ -79,25 +83,26 @@ pub(crate) type InlineCacheTable =
 
 pub(crate) type QNameKey = (Option<String>, String);
 
+/// A type table is evaluated in document order. Only the final alternative
+/// may omit its test, in which case it supplies the default type.
+#[derive(Debug, Clone)]
+pub(super) struct TypeAlternative {
+    pub(super) test: Option<super::assertion::XPathTest>,
+    pub(super) ty: TypeRef,
+}
+
 /// An element declaration parsed from the schema.
 ///
 /// Represents either a top-level (global) element or a local element within
 /// a content model. Contains the element's name, namespace, type reference,
-/// occurrence constraints, and optional features like nillability and
-/// substitution groups.
+/// and optional features like nillability and substitution groups. Occurrence
+/// constraints belong to the containing [`Particle`].
 #[derive(Debug, Clone)]
 pub(crate) struct ElementDecl {
     pub(super) name: String,
     pub(super) namespace: Option<String>,
     pub(super) type_ref: TypeRef,
-    /// Minimum number of occurrences (parsed for spec completeness; occurrence
-    /// checking is done on the `Particle` wrapper, not here).
-    #[allow(dead_code)]
-    pub(super) min_occurs: u64,
-    /// Maximum number of occurrences (parsed for spec completeness; occurrence
-    /// checking is done on the `Particle` wrapper, not here).
-    #[allow(dead_code)]
-    pub(super) max_occurs: MaxOccurs,
+    pub(super) alternatives: Vec<TypeAlternative>,
     pub(super) nillable: bool,
     /// Block constraint on this element (blocks xsi:type substitution).
     pub(super) block_extension: bool,
@@ -105,28 +110,38 @@ pub(crate) struct ElementDecl {
     /// True if this element was created from an `<element ref="..."/>` reference.
     /// At validation time, the actual type is resolved from the global element map.
     pub(super) is_ref: bool,
-    /// The substitution group head element: (namespace, local_name).
-    /// Set when an element declares substitutionGroup="...".
-    pub(super) substitution_group: Option<(Option<String>, String)>,
+    /// The first head supplies the type if the declaration omitted it.
+    pub(super) substitution_heads: Vec<QNameKey>,
+    pub(super) inherit_head_type: bool,
+    pub(super) block_substitution: bool,
+    pub(super) final_extension: bool,
+    pub(super) final_restriction: bool,
     /// Whether this element is abstract (cannot appear directly in instances).
     pub(super) is_abstract: bool,
-    /// Fixed value constraint: if set, the element's value must equal this
-    /// one in the value space of the declared type. An element with no
-    /// content takes this value. Boxed: few declarations have one.
-    pub(super) fixed: Option<Box<FixedValue>>,
+    /// Supplied when the element is empty and not nilled (cvc-elt 5.1).
+    pub(super) value_constraint: Option<Box<ValueConstraint>>,
     /// Identity constraints declared on this element.
-    pub(super) identity_constraints: Vec<IdentityConstraint>,
+    pub(super) identity_constraints: Vec<IdentityUse>,
 }
 
-/// The `fixed` value of an element declaration.
+/// Schema-supplied value of an element, attribute declaration, or attribute use.
 #[derive(Debug, Clone)]
-pub(crate) struct FixedValue {
+pub(crate) struct ValueConstraint {
+    pub(super) is_fixed: bool,
     /// The attribute value as written.
     pub(super) text: String,
     /// Each whitespace-separated token of `text` read as a QName in the
     /// declaration's namespace context (`None` when it is not one). Used
     /// when the declared type is, or lists, `xs:QName`.
     pub(super) qnames: Vec<Option<(Option<String>, String)>>,
+}
+
+/// §3.11.2. A reference reuses the original selector and field bindings
+/// but evaluates them in the scope of the referencing element.
+#[derive(Debug, Clone)]
+pub(super) enum IdentityUse {
+    Definition(Box<IdentityConstraint>),
+    Reference(QNameKey, IdentityConstraintKind),
 }
 
 /// An identity constraint (xs:key, xs:unique, xs:keyref).
@@ -136,8 +151,8 @@ pub(crate) struct FixedValue {
 /// values that make up the constraint key.
 #[derive(Debug, Clone)]
 pub(crate) struct IdentityConstraint {
-    /// Name of the constraint.
-    pub(super) name: String,
+    /// Expanded name of the constraint, independent of the element's form.
+    pub(super) name: QNameKey,
     /// Kind: Key, Unique, or KeyRef.
     pub(super) kind: IdentityConstraintKind,
     /// XPath selector expression (restricted subset).
@@ -145,9 +160,7 @@ pub(crate) struct IdentityConstraint {
     /// XPath field expressions (restricted subset). One or more.
     pub(super) fields: Vec<String>,
     /// For keyref: the name of the referred key/unique constraint.
-    pub(super) refer: Option<String>,
-    /// Prefix bindings declared on the constraint element.
-    pub(super) namespaces: HashMap<String, String>,
+    pub(super) refer: Option<QNameKey>,
     /// Prefix bindings visible from the selector XPath expression.
     pub(super) selector_namespaces: HashMap<String, String>,
     /// Prefix bindings visible from each field XPath expression.
@@ -207,8 +220,8 @@ pub(crate) enum NamespaceConstraint {
 /// processContents for wildcards.
 ///
 /// Controls how content matched by a wildcard is validated:
-/// - `Strict`: must have a matching declaration; validated against it
-/// - `Lax`: validated if a declaration exists; otherwise skipped
+/// - `Strict`: require a governing declaration or type.
+/// - `Lax`: assess known declarations and types, including on descendants.
 /// - `Skip`: no validation performed
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ProcessContents {
@@ -264,6 +277,41 @@ pub(crate) struct AttributeGroupDef {
 pub(crate) struct ModelGroupDef {
     /// The content model compositor (sequence, choice, or all) with its particles.
     pub(super) content: ContentModel,
+}
+
+/// The occurrence range belongs to the reference, even if a later
+/// xs:redefine replaces the group's compositor.
+#[derive(Debug, Clone)]
+pub(crate) struct ModelGroupRef {
+    pub(super) key: QNameKey,
+    pub(super) min_occurs: u64,
+    pub(super) max_occurs: MaxOccurs,
+}
+
+impl ModelGroupRef {
+    /// Instantiate the current group definition with this use's bounds.
+    pub(super) fn instantiate(
+        &self,
+        group: &ModelGroupDef,
+    ) -> crate::error::XmlResult<ContentModel> {
+        Ok(match &group.content {
+            ContentModel::Sequence(ps, ..) => {
+                ContentModel::Sequence(ps.clone(), self.min_occurs, self.max_occurs)
+            }
+            ContentModel::Choice(ps, ..) => {
+                ContentModel::Choice(ps.clone(), self.min_occurs, self.max_occurs)
+            }
+            ContentModel::All(ps, _) => {
+                if !matches!(self.max_occurs, MaxOccurs::Bounded(1)) {
+                    return Err(crate::error::XmlError::validation(
+                        "A reference to an xs:all group must have maxOccurs of 1",
+                    ));
+                }
+                ContentModel::All(ps.clone(), self.min_occurs)
+            }
+            other => other.clone(),
+        })
+    }
 }
 
 /// Number of list segments [`Segs`] holds without a heap allocation; deeper
@@ -760,6 +808,16 @@ impl Drop for EffectiveAttrs {
     }
 }
 
+/// Effective content kind after derivation, independent of how particles
+/// are stored. Empty content forbids even whitespace between tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContentKind {
+    Empty,
+    Simple,
+    ElementOnly,
+    Mixed,
+}
+
 /// Precomputed per-`ComplexTypeDef` validation metadata built once at schema
 /// finalization time so validation never re-walks inheritance chains or clones
 /// attribute/particle vectors per element instance.
@@ -769,29 +827,34 @@ impl Drop for EffectiveAttrs {
 /// than flattened into every derived type.
 #[derive(Debug, Clone)]
 pub(crate) struct ComplexTypeCache {
+    /// Inherited and local tests, in base-first order (§3.4.2).
+    pub(super) assertions: Option<Arc<SegList<super::assertion::XPathTest>>>,
     pub(super) has_cycle: bool,
-    /// Whether character data is allowed between child elements. An
-    /// extension that adds no particles inherits this from its base type.
-    pub(super) mixed: bool,
+    pub(super) content_kind: ContentKind,
     pub(super) effective_attributes: Arc<EffectiveAttrs>,
     pub(super) has_required_attr: bool,
     pub(super) effective_wildcard: Option<Arc<EffectiveWildcard>>,
     pub(super) effective_particles: Option<Arc<SegList<Particle>>>,
-    /// Particles for this type when it is the first part of an extension
-    /// sequence. All direct extensions share the same list.
-    pub(super) own_sequence: OnceLock<Option<Arc<SegList<Particle>>>>,
+    /// Minimum of an unordered content model, including inherited xs:all.
+    /// When absent, any merged particles form a sequence.
+    pub(super) all_min: Option<u64>,
+    /// Particles for this type when it is the first part of an extension.
+    /// All direct extensions share the same list.
+    pub(super) own_particles: OnceLock<Option<Arc<SegList<Particle>>>>,
 }
 
 impl ComplexTypeCache {
     pub(super) fn cycle() -> Self {
         ComplexTypeCache {
             has_cycle: true,
-            mixed: false,
+            assertions: None,
+            content_kind: ContentKind::Empty,
             effective_attributes: EffectiveAttrs::empty(),
             has_required_attr: false,
             effective_wildcard: None,
             effective_particles: None,
-            own_sequence: OnceLock::new(),
+            all_min: None,
+            own_particles: OnceLock::new(),
         }
     }
 }
@@ -803,7 +866,11 @@ impl ComplexTypeCache {
 /// contain element children, mixed content, or simple content.
 #[derive(Debug, Clone)]
 pub(crate) struct ComplexTypeDef {
+    /// Tests introduced by this derivation step.
+    pub(super) assertions: Vec<super::assertion::XPathTest>,
     pub(super) name: Option<String>,
+    /// An abstract type can be a base, but cannot govern an instance element.
+    pub(super) is_abstract: bool,
     pub(super) content: ContentModel,
     pub(super) attributes: Vec<AttributeDecl>,
     pub(super) mixed: bool,
@@ -817,7 +884,7 @@ pub(crate) struct ComplexTypeDef {
     pub(super) block_restriction: bool,
     /// Unresolved model group reference (namespace, local_name) from xs:group ref.
     /// Used to re-resolve after xs:redefine updates the group definition.
-    pub(super) group_ref: Option<(Option<String>, String)>,
+    pub(super) group_ref: Option<ModelGroupRef>,
     /// Unresolved attribute group references (namespace, local_name) from xs:attributeGroup ref.
     /// Used to re-resolve after xs:redefine updates the attribute group definition.
     pub(super) attribute_group_refs: Vec<(Option<String>, String)>,
@@ -839,7 +906,7 @@ pub(crate) enum ContentModel {
     Empty,
     Sequence(Vec<Particle>, u64, MaxOccurs), // particles, min_occurs, max_occurs
     Choice(Vec<Particle>, u64, MaxOccurs),   // particles, min_occurs, max_occurs
-    All(Vec<Particle>),
+    All(Vec<Particle>, u64),                 // particles, min_occurs (max_occurs is always 1)
     SimpleContent(Box<TypeRef>),
     /// Any content (xs:anyType). Placeholder for future xs:anyType handling.
     #[allow(dead_code)]
@@ -886,9 +953,9 @@ pub(crate) struct AttributeDecl {
     pub(super) namespace: Option<String>,
     pub(super) type_ref: TypeRef,
     pub(super) required: bool,
-    /// Default value (parsed for spec completeness; not yet enforced during validation).
-    #[allow(dead_code)]
-    pub(super) default: Option<String>,
+    /// Absent on a reference means use the global declaration's setting.
+    pub(super) inheritable: Option<bool>,
+    pub(super) value_constraint: Option<Box<ValueConstraint>>,
     pub(super) prohibited: bool,
     /// Whether this use came from `ref=` (a global attribute reference). Under
     /// chameleon include, ref'd no-namespace attributes move to the including
@@ -901,6 +968,15 @@ pub(crate) struct AttributeDecl {
     pub(super) qualified: bool,
 }
 
+/// Keep local members in declaration order. Restrictions and lists can
+/// reference the defining type by key without retaining recursive chains
+/// of owning pointers through inline members.
+#[derive(Debug, Clone)]
+pub(super) enum UnionMembers {
+    Local(Vec<TypeRef>),
+    Named(QNameKey),
+}
+
 /// A simple type definition.
 ///
 /// Represents an XSD simple type (atomic, list, or union) with its base
@@ -911,6 +987,14 @@ pub(crate) struct SimpleTypeDef {
     pub(super) name: Option<String>,
     pub(super) base: BuiltInType,
     pub(super) facets: Vec<Facet>,
+    /// Union members in schema order (§3.16.2.4), shared by restrictions.
+    /// For lists this describes the item union, applied to each token.
+    pub(super) union_members: Option<Box<UnionMembers>>,
+    /// True for lists and unions containing a list, which cannot be list items.
+    pub(super) contains_list: bool,
+    pub(super) final_union: bool,
+    pub(super) final_list: bool,
+    pub(super) final_restriction: bool,
     /// Whether this type is a list type (items separated by whitespace).
     pub(super) is_list: bool,
     /// For list types, the built-in type of each item.

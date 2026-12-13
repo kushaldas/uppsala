@@ -15,91 +15,102 @@
 //! Also provides a `normalize_datetime_tz` function for normalizing timezone
 //! representations for enumeration comparison.
 
-/// Validate XSD duration format: PnYnMnDTnHnMnS
-///
-/// Rules:
-/// - Must start with optional '-' then 'P'
-/// - At least one date or time component must follow 'P'
-/// - If 'T' is present, at least one time component must follow it
-/// - Numbers must be non-negative integers (except seconds which may have fractional part)
+/// Borrow the integer components so neither validation nor comparison
+/// imposes a machine-integer limit on the size of a duration.
+struct Duration<'a> {
+    negative: bool,
+    months: [&'a str; 2],  // years, months
+    seconds: [&'a str; 4], // days, hours, minutes, seconds
+    fraction: &'a str,
+}
+
+/// Parse PnYnMnDTnHnMnS in order. Only seconds may have a fractional part.
+fn parse_duration(s: &str) -> Option<Duration<'_>> {
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    let negative = s.starts_with('-');
+    let body = s.strip_prefix('-').unwrap_or(s).strip_prefix('P')?;
+    let (date, time) = match body.split_once('T') {
+        Some((_, "")) => return None,
+        Some(parts) => parts,
+        None if body.is_empty() => return None,
+        None => (body, ""),
+    };
+    let mut parts = [""; 6];
+    let mut fraction = "";
+    for (mut rest, units, offset) in [(date, "YMD", 0), (time, "HMS", 3)] {
+        for (i, unit) in units.chars().enumerate() {
+            if let Some((mut number, tail)) = rest.split_once(unit) {
+                if unit == 'S' {
+                    if let Some((whole, decimal)) = number.split_once('.') {
+                        if !digits(decimal) {
+                            return None;
+                        }
+                        fraction = decimal.trim_end_matches('0');
+                        number = whole;
+                    }
+                }
+                if !digits(number) {
+                    return None;
+                }
+                parts[offset + i] = number.trim_start_matches('0');
+                rest = tail;
+            }
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+    }
+    let [years, months, days, hours, minutes, seconds] = parts;
+    Some(Duration {
+        // Both signs of zero denote the same duration.
+        negative: negative && (!fraction.is_empty() || parts.iter().any(|s| !s.is_empty())),
+        months: [years, months],
+        seconds: [days, hours, minutes, seconds],
+        fraction,
+    })
+}
+
 pub(crate) fn is_valid_duration(s: &str) -> bool {
-    let s = if let Some(stripped) = s.strip_prefix('-') {
-        stripped
-    } else {
-        s
-    };
-    if !s.starts_with('P') || s.len() < 2 {
+    parse_duration(s).is_some()
+}
+
+/// Compare calendar months separately from elapsed seconds. The decimal
+/// fraction is exact and cannot carry into the whole seconds.
+pub(super) fn durations_equal(a: &str, b: &str) -> bool {
+    let (Some(a), Some(b)) = (parse_duration(a), parse_duration(b)) else {
         return false;
-    }
-    let rest = &s[1..];
-
-    // Split on 'T' to get date part and optional time part
-    let (date_part, time_part) = if let Some(t_pos) = rest.find('T') {
-        (&rest[..t_pos], Some(&rest[t_pos + 1..]))
-    } else {
-        (rest, None)
     };
+    a.negative == b.negative
+        && a.fraction == b.fraction
+        && total_digits(a.months, [12, 1]).eq(total_digits(b.months, [12, 1]))
+        && total_digits(a.seconds, [86400, 3600, 60, 1])
+            .eq(total_digits(b.seconds, [86400, 3600, 60, 1]))
+}
 
-    let mut has_any_component = false;
-
-    // Parse date part: nY, nM, nD (in order)
-    let mut remaining = date_part;
-    for designator in ['Y', 'M', 'D'] {
-        if let Some(pos) = remaining.find(designator) {
-            let num = &remaining[..pos];
-            if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
-                return false;
-            }
-            has_any_component = true;
-            remaining = &remaining[pos + 1..];
-        }
-    }
-    // There should be nothing left in the date part
-    if !remaining.is_empty() {
-        return false;
-    }
-
-    // Parse time part: nH, nM, nS (or n.nS)
-    if let Some(tp) = time_part {
-        if tp.is_empty() {
-            return false; // T without any time components is invalid
-        }
-        let mut remaining = tp;
-        let mut has_time_component = false;
-        for designator in ['H', 'M', 'S'] {
-            if let Some(pos) = remaining.find(designator) {
-                let num = &remaining[..pos];
-                if num.is_empty() {
-                    return false;
-                }
-                // Seconds may have fractional part
-                if designator == 'S' {
-                    let parts: Vec<&str> = num.split('.').collect();
-                    if parts.len() > 2 {
-                        return false;
-                    }
-                    if !parts[0].chars().all(|c| c.is_ascii_digit()) || parts[0].is_empty() {
-                        return false;
-                    }
-                    if parts.len() == 2
-                        && (!parts[1].chars().all(|c| c.is_ascii_digit()) || parts[1].is_empty())
-                    {
-                        return false;
-                    }
-                } else if !num.chars().all(|c| c.is_ascii_digit()) {
-                    return false;
-                }
-                has_time_component = true;
-                remaining = &remaining[pos + 1..];
+/// Yield the weighted sum from the units digit up, keeping only the carry.
+/// Even with arbitrarily long inputs each column is bounded by the fixed
+/// conversion factors (at most 86,400 seconds per day).
+fn total_digits<const N: usize>(
+    parts: [&str; N],
+    factors: [u32; N],
+) -> impl Iterator<Item = u32> + '_ {
+    let mut digits = parts.map(|part| part.bytes().rev());
+    let mut carry = 0;
+    std::iter::from_fn(move || {
+        let mut column = carry;
+        let mut done = carry == 0;
+        for (part, factor) in digits.iter_mut().zip(factors) {
+            if let Some(digit) = part.next() {
+                column += u32::from(digit - b'0') * factor;
+                done = false;
             }
         }
-        if !remaining.is_empty() || !has_time_component {
-            return false;
-        }
-        has_any_component = true;
-    }
-
-    has_any_component
+        carry = column / 10;
+        (!done).then_some(column % 10)
+    })
 }
 
 /// Validate gYear format: [-]CCYY[Z|(+|-)hh:mm]

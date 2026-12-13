@@ -250,7 +250,7 @@ pub(super) fn union_namespace_constraints(
     }
 }
 
-fn finite_namespaces(constraint: &NamespaceConstraint) -> Option<Vec<Option<String>>> {
+pub(super) fn finite_namespaces(constraint: &NamespaceConstraint) -> Option<Vec<Option<String>>> {
     match constraint {
         NamespaceConstraint::Local => Some(vec![None]),
         NamespaceConstraint::TargetNamespace(ns) => Some(vec![ns.clone()]),
