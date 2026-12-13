@@ -2002,3 +2002,334 @@ fn xsi_type_checks_the_declared_type_and_only_intervening_derivations() {
         assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
     }
 }
+
+const XSI_ATTRS: &str = "xmlns:i='http://www.w3.org/2001/XMLSchema-instance' xmlns:xs='http://www.w3.org/2001/XMLSchema'";
+
+/// Validate `<name attrs>body</name>` cases against `schema`.
+fn assert_instances(schema: &str, cases: &[(&str, &str, &str, bool)]) {
+    let validator = XsdValidator::from_schema(&parse(schema).unwrap()).unwrap();
+    for &(name, attrs, body, valid) in cases {
+        let xml = format!("<{name} {XSI_ATTRS} {attrs}>{body}</{name}>");
+        let errors = validator.validate(&parse(&xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
+    }
+}
+
+#[test]
+fn xsi_type_restrictions_of_builtin_lists_keep_their_list_base() {
+    assert_instances(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:simpleType name="OneTok"><xs:restriction base="xs:NMTOKENS"><xs:length value="1"/></xs:restriction></xs:simpleType>
+      <xs:simpleType name="OneRef"><xs:restriction base="xs:IDREFS"><xs:length value="1"/></xs:restriction></xs:simpleType>
+      <xs:simpleType name="Ints"><xs:list itemType="xs:int"/></xs:simpleType>
+      <xs:simpleType name="OneInt"><xs:restriction base="Ints"><xs:length value="1"/></xs:restriction></xs:simpleType>
+      <xs:element name="toks" type="xs:NMTOKENS"/>
+      <xs:element name="any" type="xs:anySimpleType"/>
+      <xs:element name="str" type="xs:string"/>
+      <xs:element name="ints" type="Ints"/>
+    </xs:schema>"#,
+        &[
+            ("toks", "i:type='OneTok'", "a", true),
+            ("toks", "i:type='OneTok'", "a b", false),
+            ("toks", "i:type='OneRef'", "a", false),
+            ("toks", "i:type='Ints'", "1", false),
+            ("toks", "i:type='OneInt'", "1", false),
+            ("any", "i:type='OneTok'", "a", true),
+            ("any", "i:type='Ints'", "1 2", true),
+            ("str", "i:type='OneTok'", "a", false),
+            ("str", "i:type='Ints'", "1", false),
+            ("ints", "i:type='OneInt'", "1", true),
+            ("ints", "i:type='OneInt'", "1 2", false),
+        ],
+    );
+}
+
+#[test]
+fn xsi_nil_is_rejected_on_non_nillable_elements_whatever_its_value() {
+    let schema = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="plain" type="xs:int"/>
+      <xs:element name="nillable" type="xs:int" nillable="true"/>
+    </xs:schema>"#;
+    assert_instances(
+        schema,
+        &[
+            ("plain", "", "1", true),
+            ("plain", "i:nil='false'", "1", false),
+            ("plain", "i:nil='0'", "1", false),
+            ("plain", "i:nil=' false '", "1", false),
+            ("plain", "i:nil='true'", "", false),
+            ("plain", "i:nil='1'", "", false),
+            ("nillable", "i:nil='false'", "1", true),
+            ("nillable", "i:nil='0'", "1", true),
+            ("nillable", "i:nil='true'", "", true),
+        ],
+    );
+    // The content of a non-nilled element is still validated.
+    let validator = XsdValidator::from_schema(&parse(schema).unwrap()).unwrap();
+    let xml = format!("<plain {XSI_ATTRS} i:nil='false'>x</plain>");
+    let errors = validator.validate(&parse(&xml).unwrap());
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].message.contains("non-nillable"), "{errors:?}");
+}
+
+#[test]
+fn fixed_values_are_compared_in_the_value_space() {
+    assert_instances(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:simpleType name="Tok"><xs:restriction base="xs:string"><xs:whiteSpace value="collapse"/></xs:restriction></xs:simpleType>
+      <xs:complexType name="Attr"><xs:simpleContent><xs:extension base="xs:integer">
+        <xs:attribute name="a"/>
+      </xs:extension></xs:simpleContent></xs:complexType>
+      <xs:complexType name="Mixed" mixed="true"><xs:sequence/></xs:complexType>
+      <xs:element name="n" type="xs:integer" fixed="1"/>
+      <xs:element name="d" type="xs:decimal" fixed="1.50"/>
+      <xs:element name="f" type="xs:double" fixed="1.0E1"/>
+      <xs:element name="b" type="xs:boolean" fixed="true"/>
+      <xs:element name="s" type="xs:string" fixed="a b"/>
+      <xs:element name="t" type="xs:token" fixed="a b"/>
+      <xs:element name="l" type="xs:NMTOKENS" fixed="a b"/>
+      <xs:element name="h" type="xs:hexBinary" fixed="0aFF"/>
+      <xs:element name="dt" type="xs:dateTime" fixed="2001-01-01T12:00:00Z"/>
+      <xs:element name="c" type="Attr" fixed="1"/>
+      <xs:element name="m" type="Mixed" fixed="1"/>
+    </xs:schema>"#,
+        &[
+            ("n", "i:type='xs:int'", "+1", true),
+            ("n", "i:type='xs:int'", "2", false),
+            ("n", "i:type='xs:int'", "1", true),
+            ("n", "", "01", true),
+            ("n", "", " 1 ", true),
+            ("n", "", "2", false),
+            ("d", "", "1.5", true),
+            ("d", "", "1.51", false),
+            ("f", "", "10", true),
+            ("f", "", "11", false),
+            ("b", "", "1", true),
+            ("b", "", "false", false),
+            ("s", "", "a b", true),
+            ("s", "", " a b ", false),
+            ("s", "i:type='Tok'", " a   b ", true),
+            ("s", "i:type='Tok'", "a c", false),
+            ("t", "", " a   b ", true),
+            ("t", "", "a c", false),
+            ("l", "", " a   b ", true),
+            ("l", "", "a b c", false),
+            ("l", "", "a", false),
+            ("h", "", "0AFF", true),
+            ("h", "", "0AFE", false),
+            ("dt", "", "2001-01-01T13:00:00+01:00", true),
+            ("dt", "", "2001-01-01T13:00:00Z", false),
+            ("c", "a='x'", "+1", true),
+            ("c", "a='x'", "2", false),
+            // Mixed content has no typed value: only the text is compared.
+            ("m", "", "1", true),
+            ("m", "", "+1", false),
+        ],
+    );
+}
+
+#[test]
+fn extensions_without_particles_inherit_mixed_content() {
+    let ext = |name: &str, base: &str| {
+        format!(
+            r#"<xs:complexType name="{name}"><xs:complexContent><xs:extension base="{base}">
+              <xs:attribute name="a"/>
+            </xs:extension></xs:complexContent></xs:complexType>
+            <xs:element name="{name}" type="{name}"/>"#
+        )
+    };
+    let schema = format!(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="Seq" mixed="true"><xs:sequence><xs:element name="v"/></xs:sequence></xs:complexType>
+      <xs:complexType name="All" mixed="true"><xs:all><xs:element name="v"/></xs:all></xs:complexType>
+      <xs:complexType name="PlainSeq"><xs:sequence><xs:element name="v"/></xs:sequence></xs:complexType>
+      <xs:complexType name="PlainAll"><xs:all><xs:element name="v"/></xs:all></xs:complexType>
+      {}{}{}{}{}
+      <xs:element name="inline"><xs:complexType><xs:complexContent><xs:extension base="Seq">
+        <xs:attribute name="a"/>
+      </xs:extension></xs:complexContent></xs:complexType></xs:element>
+      <xs:element name="grown"><xs:complexType><xs:complexContent><xs:extension base="PlainSeq">
+        <xs:sequence><xs:element name="w"/></xs:sequence>
+      </xs:extension></xs:complexContent></xs:complexType></xs:element>
+    </xs:schema>"#,
+        ext("SeqExt", "Seq"),
+        ext("SeqExt2", "SeqExt"),
+        ext("AllExt", "All"),
+        ext("PlainSeqExt", "PlainSeq"),
+        ext("PlainAllExt", "PlainAll"),
+    );
+    assert_instances(
+        &schema,
+        &[
+            ("SeqExt", "a='1'", "before<v/>after", true),
+            ("SeqExt2", "", "before<v/>after", true),
+            ("AllExt", "", "before<v/>after", true),
+            ("inline", "", "before<v/>after", true),
+            ("SeqExt", "", "before<w/>after", false),
+            ("PlainSeqExt", "", "<v/>", true),
+            ("PlainSeqExt", "", "before<v/>after", false),
+            ("PlainAllExt", "", "<v/>", true),
+            ("PlainAllExt", "", "before<v/>after", false),
+            ("grown", "", "<v/><w/>", true),
+            ("grown", "", "<v/>text<w/>", false),
+        ],
+    );
+}
+
+#[test]
+fn complex_content_restrictions_without_a_model_group_are_empty() {
+    let restriction = |name: &str, mixed: &str, base: &str, body: &str| {
+        format!(
+            r#"<xs:element name="{name}"><xs:complexType {mixed}><xs:complexContent>
+              <xs:restriction base="{base}">{body}</xs:restriction>
+            </xs:complexContent></xs:complexType></xs:element>"#
+        )
+    };
+    let schema = format!(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="AllBase"><xs:all><xs:element name="v" minOccurs="0"/></xs:all>
+        <xs:attribute name="a" type="xs:int"/></xs:complexType>
+      <xs:complexType name="SeqBase"><xs:sequence><xs:element name="v" minOccurs="0"/></xs:sequence>
+        <xs:attribute name="a" type="xs:int"/></xs:complexType>
+      {}{}{}{}{}{}
+    </xs:schema>"#,
+        restriction("all", "", "AllBase", ""),
+        restriction("seq", "", "SeqBase", ""),
+        restriction(
+            "any",
+            "",
+            "xs:anyType",
+            "<xs:attribute name='a' type='xs:int'/>"
+        ),
+        restriction("mixed", "mixed='true'", "xs:anyType", ""),
+        restriction(
+            "keptAll",
+            "",
+            "AllBase",
+            "<xs:all><xs:element name='v' minOccurs='0'/></xs:all>"
+        ),
+        restriction(
+            "keptSeq",
+            "",
+            "SeqBase",
+            "<xs:sequence><xs:element name='v' minOccurs='0'/></xs:sequence>"
+        ),
+    );
+    assert_instances(
+        &schema,
+        &[
+            ("all", "", "", true),
+            ("all", "a='1'", "", true),
+            ("all", "a='x'", "", false),
+            ("all", "", "<v/>", false),
+            ("all", "", "text", false),
+            ("seq", "a='1'", "", true),
+            ("seq", "", "<v/>", false),
+            ("any", "a='1'", "", true),
+            ("any", "", "<v/>", false),
+            ("any", "", "text", false),
+            ("any", "b='1'", "", false),
+            ("mixed", "", "text", true),
+            ("mixed", "", "<v/>", false),
+            ("keptAll", "a='1'", "<v/>", true),
+            ("keptAll", "", "<w/>", false),
+            ("keptSeq", "a='1'", "<v/>", true),
+            ("keptSeq", "", "<v/><v/>", false),
+        ],
+    );
+}
+
+#[test]
+fn repeated_choices_accept_splits_of_a_matching_run() {
+    let choice = |name: &str, occurs: &str, body: &str| {
+        format!(
+            r#"<xs:element name="{name}"><xs:complexType>
+              <xs:choice {occurs}>{body}</xs:choice>
+            </xs:complexType></xs:element>"#
+        )
+    };
+    let schema = format!(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">{}{}{}{}</xs:schema>"#,
+        choice(
+            "two",
+            "minOccurs='2' maxOccurs='2'",
+            "<xs:element name='a' maxOccurs='2'/><xs:element name='b'/>"
+        ),
+        choice(
+            "pairs",
+            "minOccurs='2' maxOccurs='2'",
+            "<xs:element name='a' minOccurs='2' maxOccurs='4'/>"
+        ),
+        choice(
+            "wild",
+            "minOccurs='3' maxOccurs='3'",
+            "<xs:any processContents='skip' maxOccurs='3'/>"
+        ),
+        choice(
+            "nested",
+            "",
+            "<xs:choice minOccurs='2' maxOccurs='2'><xs:element name='a' maxOccurs='2'/></xs:choice>"
+        ),
+    );
+    assert_instances(
+        &schema,
+        &[
+            ("two", "", "<a/><a/>", true),
+            ("two", "", "<a/><b/>", true),
+            ("two", "", "<a/><a/><b/>", true),
+            ("two", "", "<a/><a/><a/>", true),
+            ("two", "", "<a/><a/><a/><a/>", true),
+            ("two", "", "<a/>", false),
+            ("two", "", "", false),
+            ("two", "", "<a/><a/><a/><a/><a/>", false),
+            ("two", "", "<a/><a/><c/>", false),
+            ("pairs", "", "<a/><a/><a/><a/>", true),
+            ("pairs", "", "<a/><a/>", false),
+            ("pairs", "", "<a/><a/><a/>", false),
+            ("wild", "", "<x/><y/><z/>", true),
+            ("wild", "", "<x/><y/>", false),
+            ("wild", "", "<x/><y/><z/><w/>", true),
+            ("nested", "", "<a/><a/>", true),
+            ("nested", "", "<a/>", false),
+        ],
+    );
+}
+
+#[test]
+fn serial_parents_pass_the_worker_budget_to_their_children() {
+    let item = r#"<xs:element name="container"><xs:complexType><xs:sequence>
+        <xs:element name="item" type="xs:int" maxOccurs="unbounded"/>
+      </xs:sequence></xs:complexType></xs:element>"#;
+    for root in [
+        "<xs:sequence><xs:element ref='container'/></xs:sequence>",
+        "<xs:choice><xs:element ref='container'/><xs:element name='other'/></xs:choice>",
+        "<xs:choice maxOccurs='2'><xs:sequence><xs:element ref='container'/></xs:sequence></xs:choice>",
+        "<xs:all><xs:element ref='container'/></xs:all>",
+        "<xs:sequence><xs:any processContents='strict'/></xs:sequence>",
+        "<xs:choice><xs:any processContents='lax'/></xs:choice>",
+    ] {
+        let schema = format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">{item}
+          <xs:element name="r"><xs:complexType>{root}</xs:complexType></xs:element>
+          <xs:element name="open" type="xs:anyType"/>
+        </xs:schema>"#
+        );
+        let mut validator = XsdValidator::from_schema(&parse(&schema).unwrap()).unwrap();
+        let items = format!("{}<item>bad</item>", "<item>1</item>".repeat(99));
+        for name in ["r", "open"] {
+            let xml = format!("<{name}><container>{items}</container></{name}>");
+            let doc = parse(&xml).unwrap();
+            validator.validation_threads = 1;
+            let expected = validator.validate(&doc);
+            assert_eq!(expected.len(), 1, "{root} {expected:?}");
+            validator.validation_threads = 4;
+            let before = super::validation::PARALLEL_BATCHES.with(|c| c.get());
+            assert_eq!(validator.validate(&doc), expected, "{root}");
+            assert_eq!(
+                super::validation::PARALLEL_BATCHES.with(|c| c.get()),
+                before + 1,
+                "{name} {root}: the container's children were validated serially"
+            );
+        }
+    }
+}

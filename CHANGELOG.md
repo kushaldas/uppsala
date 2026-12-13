@@ -95,6 +95,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   streaming output use the same namespace plan.
 - Honor `xs:complexContent/@mixed` when validating inherited particles, and
   skip choice alternatives with `maxOccurs="0"` when matching children.
+- Accept `xsi:type` overrides that restrict `xs:NMTOKENS`, `xs:IDREFS`, or
+  `xs:ENTITIES`. Reject any `xsi:nil` attribute, whatever its value, on an
+  element that is not nillable.
+- Compare element `fixed` values in the value space of the declared type
+  after whitespace normalization, so `+1` matches `fixed="1"` on an
+  `xs:integer`. Mixed content is still compared as text.
+- Inherit mixed content in extensions that add no particles. Treat a
+  `complexContent` restriction with no model group as empty content.
+- Accept a run of matching children as several repetitions of a choice when
+  that is needed to reach the choice's `minOccurs`.
+- Keep the validation worker budget available to descendants of choices,
+  `xs:all` groups, and wildcards that are validated serially.
+- Write small children in chunks when streaming serialization cannot start
+  any worker, rather than issuing one write per child.
 
 ## [0.12.2] - 2026-12-05
 

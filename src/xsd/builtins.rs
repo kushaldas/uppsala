@@ -414,6 +414,42 @@ fn is_valid_qname(s: &str) -> bool {
     }
 }
 
+/// Whether two whitespace-normalized lexical forms denote the same value of
+/// built-in type `bt` (or of a type derived from it by restriction).
+pub(crate) fn builtin_values_equal(a: &str, b: &str, bt: &BuiltInType) -> bool {
+    use BuiltInType::*;
+    if a == b {
+        return true;
+    }
+    fn float<T: std::str::FromStr>(s: &str) -> Option<T> {
+        match s {
+            "INF" => "inf".parse().ok(),
+            "-INF" => "-inf".parse().ok(),
+            _ => s.parse().ok(),
+        }
+    }
+    match bt {
+        Boolean => {
+            matches!(a, "true" | "1") == matches!(b, "true" | "1")
+                && matches!(a, "true" | "1" | "false" | "0")
+                && matches!(b, "true" | "1" | "false" | "0")
+        }
+        Decimal | Integer | Long | Int | Short | Byte | NonNegativeInteger | PositiveInteger
+        | NonPositiveInteger | NegativeInteger | UnsignedLong | UnsignedInt | UnsignedShort
+        | UnsignedByte => compare_values(a, b) == Ordering::Equal,
+        // Distinct lexical NaNs were caught by the string comparison above.
+        Float => matches!((float::<f32>(a), float::<f32>(b)), (Some(x), Some(y)) if x == y),
+        Double => matches!((float::<f64>(a), float::<f64>(b)), (Some(x), Some(y)) if x == y),
+        HexBinary => a.eq_ignore_ascii_case(b),
+        Base64Binary => {
+            let significant = |s: &'_ str| s.bytes().filter(|c| *c != b' ').collect::<Vec<_>>();
+            significant(a) == significant(b)
+        }
+        _ if is_temporal_type(bt) => compare_facet_values(a, b, bt) == Some(Ordering::Equal),
+        _ => false,
+    }
+}
+
 /// Determine the whiteSpace normalization mode for a built-in type.
 /// Per XSD Part 2: string→preserve, normalizedString→replace,
 /// token and all types derived from token→collapse.

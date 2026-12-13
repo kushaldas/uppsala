@@ -591,6 +591,13 @@ pub(super) fn parse_complex_type(
                                         }
                                         content = ContentModel::SimpleContent(Box::new(base_ref));
                                     }
+                                    // A complexContent restriction replaces the base
+                                    // content model, so one with no model group is
+                                    // empty. The base link above still drives
+                                    // attribute derivation.
+                                    let restricts_complex = !is_extension
+                                        && child_elem.name.local_name == "complexContent";
+                                    let mut has_model_group = false;
                                     // Parse attributes and anyAttribute within extension/restriction
                                     let mut local_wildcard: Option<AttributeWildcard> = None;
                                     for gc_child in doc.children(grandchild) {
@@ -600,6 +607,10 @@ pub(super) fn parse_complex_type(
                                             if !is_xs_element(gc_child_elem) {
                                                 continue;
                                             }
+                                            has_model_group |= matches!(
+                                                gc_child_elem.name.local_name.as_ref(),
+                                                "sequence" | "choice" | "all" | "group"
+                                            );
                                             match gc_child_elem.name.local_name.as_ref() {
                                                 "attribute" => {
                                                     attributes.push(parse_attribute_decl(
@@ -700,6 +711,9 @@ pub(super) fn parse_complex_type(
                                                 _ => {}
                                             }
                                         }
+                                    }
+                                    if restricts_complex && !has_model_group {
+                                        content = ContentModel::Empty;
                                     }
                                     // For extension: wildcard is union of base + derived
                                     // For restriction: wildcard from derived overrides base

@@ -18,8 +18,8 @@ use crate::error::ValidationError;
 use crate::namespace::build_resolver_for_node;
 
 use super::builtins::{
-    apply_whitespace_normalization, validate_builtin_value, validate_facet, validate_list_facet,
-    whitespace_for_type,
+    apply_whitespace_normalization, builtin_values_equal, validate_builtin_value, validate_facet,
+    validate_list_facet, whitespace_for_type,
 };
 use super::parser::parse_builtin_type;
 use super::types::*;
@@ -113,6 +113,9 @@ where
 
 type ExpandedNameKey<'t> = (Option<&'t str>, &'t str);
 type AttrUndoEntry<'t> = (ExpandedNameKey<'t>, Option<bool>);
+
+/// Built-in base type, whiteSpace mode, and list item type of a simple value.
+type SimpleValueKind = (BuiltInType, WhiteSpaceHandling, Option<BuiltInType>);
 
 /// Result of resolving an `xsi:type` attribute on an element.
 ///
@@ -607,6 +610,7 @@ impl XsdValidator {
         let has_required_attr = effective_attributes.has_required_attr();
         ComplexTypeCache {
             has_cycle: false,
+            mixed: Self::derive_effective_mixed(ct, base),
             effective_attributes,
             has_required_attr,
             effective_wildcard,
@@ -701,11 +705,32 @@ impl XsdValidator {
         let has_required_attr = effective_attributes.has_required_attr();
         ComplexTypeCache {
             has_cycle: false,
+            mixed: Self::derive_effective_mixed(ct, base),
             effective_attributes,
             has_required_attr,
             effective_wildcard,
             effective_particles,
             own_sequence: OnceLock::new(),
+        }
+    }
+
+    /// An extension that adds no particles keeps its base's content type,
+    /// including whether that content is mixed.
+    #[inline]
+    fn derive_effective_mixed(
+        ct: &ComplexTypeDef,
+        base: Option<(&ComplexTypeDef, &ComplexTypeCache)>,
+    ) -> bool {
+        let adds_no_particles = match &ct.content {
+            ContentModel::SimpleContent(_) => true,
+            ContentModel::Sequence(items, ..) => items.is_empty(),
+            _ => false,
+        };
+        match base {
+            Some((_, base_cache)) if ct.derived_by_extension == Some(true) && adds_no_particles => {
+                base_cache.mixed
+            }
+            _ => ct.mixed,
         }
     }
 
@@ -1043,7 +1068,14 @@ impl XsdValidator {
                     ct.base_type.as_ref()
                 }
                 TypeDef::Simple(st) => {
-                    builtin = if st.is_list {
+                    // A restriction of xs:NMTOKENS, xs:IDREFS or xs:ENTITIES
+                    // keeps that built-in list as its base. Only a list
+                    // introduced by xs:list derives from xs:anySimpleType.
+                    let builtin_list = matches!(
+                        st.base,
+                        BuiltInType::NMTOKENS | BuiltInType::IDREFS | BuiltInType::ENTITIES
+                    );
+                    builtin = if st.is_list && !builtin_list {
                         &BuiltInType::AnySimpleType
                     } else {
                         &st.base
@@ -1169,6 +1201,15 @@ impl XsdValidator {
         let mut nilled = false;
         if doc.has_attributes(node) {
             if let Some(value) = doc.get_attribute_ns(node, XSI_NAMESPACE, "nil") {
+                // cvc-elt 3.1: a non-nillable declaration prohibits the
+                // attribute itself, whatever its value.
+                if !decl.nillable {
+                    errors.push(ValidationError {
+                        message: format!("xsi:nil='{}' on non-nillable element", value),
+                        line: Some(doc.node_line(node)),
+                        column: Some(doc.node_column(node)),
+                    });
+                }
                 match value.trim_matches([' ', '\t', '\n', '\r']) {
                     "true" | "1" => nilled = true,
                     "false" | "0" => {}
@@ -1181,12 +1222,7 @@ impl XsdValidator {
             }
             if nilled {
                 if !decl.nillable {
-                    errors.push(ValidationError {
-                        message: "xsi:nil='true' on non-nillable element".to_string(),
-                        line: Some(doc.node_line(node)),
-                        column: Some(doc.node_column(node)),
-                    });
-                    return;
+                    return; // reported above
                 }
                 if decl.fixed.is_some() {
                     errors.push(ValidationError {
@@ -1225,6 +1261,7 @@ impl XsdValidator {
         // Dispatch once for both the declared and overridden type. Fixed
         // values and identity constraints always come from the declaration.
         let builtin_override;
+        let overridden = xsi_type.is_some();
         let mut type_ref = &decl.type_ref;
         let type_def = match xsi_type {
             Some(XsiTypeResult::Named(_, td)) => Some(td),
@@ -1266,7 +1303,12 @@ impl XsdValidator {
             None => match type_ref {
                 TypeRef::BuiltIn(bt) => match bt {
                     BuiltInType::AnyType => {
-                        self.validate_children_against_global_decls(doc, node, errors);
+                        self.validate_children_against_global_decls(
+                            doc,
+                            node,
+                            errors,
+                            parallel_available,
+                        );
                     }
                     _ => {
                         Self::validate_simple_attributes(doc, node, errors);
@@ -1307,10 +1349,20 @@ impl XsdValidator {
             },
         }
 
-        // Check fixed-value constraint (raw lexical comparison, no whitespace normalization)
+        // Check the fixed-value constraint. A simple value is compared in the
+        // value space of the declared type, after each side's own whitespace
+        // normalization: an xsi:type override may narrow that normalization.
         if let Some(fixed_value) = decl.fixed.as_ref().filter(|_| !nilled) {
+            let declared =
+                self.simple_value_kind(&decl.type_ref, self.resolve_type(&decl.type_ref));
+            let actual = if overridden {
+                self.simple_value_kind(type_ref, type_def)
+            } else {
+                declared.clone()
+            };
             with_element_text(doc, node, |text| {
-                if text != *fixed_value {
+                if !Self::fixed_value_matches(text, actual.as_ref(), fixed_value, declared.as_ref())
+                {
                     errors.push(ValidationError {
                         message: format!(
                             "Element '{}' has fixed value '{}' but content is '{}'",
@@ -1329,6 +1381,108 @@ impl XsdValidator {
         }
     }
 
+    /// The built-in type whose value space a simple value belongs to, its
+    /// whiteSpace mode, and the item type when the value is a list. `None`
+    /// when the type has no simple value (element-only or mixed content).
+    fn simple_value_kind(
+        &self,
+        type_ref: &TypeRef,
+        type_def: Option<&TypeDef>,
+    ) -> Option<SimpleValueKind> {
+        let mut type_ref = type_ref;
+        let mut type_def = type_def;
+        // At most one visit per named type in an acyclic chain.
+        for _ in 0..=self.types.len() {
+            match type_def {
+                Some(TypeDef::Simple(st)) => {
+                    let mut ws = if st.is_list {
+                        WhiteSpaceHandling::Collapse
+                    } else {
+                        whitespace_for_type(&st.base)
+                    };
+                    let mut layer = st;
+                    for _ in 0..=self.types.len() {
+                        for facet in &layer.facets {
+                            if let Facet::WhiteSpace(facet_ws) = facet {
+                                ws = ws.max(*facet_ws);
+                            }
+                        }
+                        match layer.base_type_ref.as_ref().map(|key| self.types.get(key)) {
+                            Some(Some(TypeDef::Simple(base))) => layer = base,
+                            _ => break,
+                        }
+                    }
+                    let item = st
+                        .is_list
+                        .then(|| st.item_type.clone().unwrap_or(BuiltInType::String));
+                    return Some((st.base.clone(), ws, item));
+                }
+                Some(TypeDef::Complex(ct)) => {
+                    let ContentModel::SimpleContent(inner) = &ct.content else {
+                        return None;
+                    };
+                    type_ref = inner.as_ref();
+                    type_def = self.resolve_type(type_ref);
+                    if matches!(type_def, Some(TypeDef::Complex(base))
+                        if !matches!(base.content, ContentModel::SimpleContent(_)))
+                    {
+                        return None;
+                    }
+                }
+                None => {
+                    let TypeRef::BuiltIn(bt) = type_ref else {
+                        return None;
+                    };
+                    let item = match bt {
+                        BuiltInType::AnyType => return None,
+                        BuiltInType::NMTOKENS => Some(BuiltInType::NMTOKEN),
+                        BuiltInType::IDREFS => Some(BuiltInType::IDREF),
+                        BuiltInType::ENTITIES => Some(BuiltInType::ENTITY),
+                        _ => None,
+                    };
+                    return Some((bt.clone(), whitespace_for_type(bt), item));
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether element content equals the declaration's fixed value. `actual`
+    /// describes the type the content was validated against and `declared`
+    /// the type the fixed value was written for.
+    fn fixed_value_matches(
+        text: &str,
+        actual: Option<&SimpleValueKind>,
+        fixed: &str,
+        declared: Option<&SimpleValueKind>,
+    ) -> bool {
+        if text == fixed {
+            return true;
+        }
+        // Without a simple value on both sides only the text can be compared.
+        let (Some((_, text_ws, _)), Some((base, fixed_ws, item))) = (actual, declared) else {
+            return false;
+        };
+        let text = apply_whitespace_normalization(text, text_ws);
+        let fixed = apply_whitespace_normalization(fixed, fixed_ws);
+        match item {
+            Some(item) => {
+                let mut left = text.split(crate::parser::is_xml_whitespace);
+                let mut right = fixed.split(crate::parser::is_xml_whitespace);
+                loop {
+                    match (left.next(), right.next()) {
+                        (None, None) => return true,
+                        (Some(a), Some(b)) if builtin_values_equal(a, b, item) => {}
+                        _ => return false,
+                    }
+                }
+            }
+            None => builtin_values_equal(&text, &fixed, base),
+        }
+    }
+
+    /// Validate an element inside an already-dispatched batch: its worker
+    /// team is the only one of the validation, so no budget is passed down.
     #[inline]
     fn validate_element(
         &self,
@@ -1354,6 +1508,7 @@ impl XsdValidator {
         doc: &Document,
         node: NodeId,
         errors: &mut Vec<ValidationError>,
+        parallel_available: &mut bool,
     ) {
         for child in doc.children_iter(node) {
             if let Some((ns_uri, _pfx, local_name)) = doc.element_qname_parts(child) {
@@ -1366,9 +1521,14 @@ impl XsdValidator {
                 });
 
                 if let Some(decl) = child_decl {
-                    self.validate_element(doc, child, decl, errors);
+                    self.validate_element_impl(doc, child, decl, errors, parallel_available);
                 } else {
-                    self.validate_children_against_global_decls(doc, child, errors);
+                    self.validate_children_against_global_decls(
+                        doc,
+                        child,
+                        errors,
+                        parallel_available,
+                    );
                 }
             }
         }
@@ -1598,7 +1758,7 @@ impl XsdValidator {
 
         // Single-pass zero-materialization child scan: collect element children
         // and reject non-whitespace text in element-only content models.
-        let check_non_ws_text = !ct.mixed
+        let check_non_ws_text = !cache.mixed
             && (cache.effective_particles.is_some()
                 || matches!(
                     ct.content,
@@ -1680,7 +1840,7 @@ impl XsdValidator {
                         column: Some(doc.node_column(node)),
                     });
                 }
-                if !ct.mixed {
+                if !cache.mixed {
                     with_element_text(doc, node, |text| {
                         if !text.trim().is_empty() {
                             errors.push(ValidationError {
@@ -1736,7 +1896,14 @@ impl XsdValidator {
                 }
             }
             ContentModel::All(particles) => {
-                self.validate_all(doc, &child_elements, particles, node, errors);
+                self.validate_all(
+                    doc,
+                    &child_elements,
+                    particles,
+                    node,
+                    errors,
+                    parallel_available,
+                );
             }
             ContentModel::SimpleContent(type_ref) => {
                 let mut current = type_ref.as_ref();
@@ -1775,8 +1942,15 @@ impl XsdValidator {
                             ContentModel::SimpleContent(base_ref) => current = base_ref.as_ref(),
                             // An inherited all group keeps its unordered semantics.
                             ContentModel::All(particles) => {
-                                self.validate_all(doc, &child_elements, particles, node, errors);
-                                if !ct.mixed
+                                self.validate_all(
+                                    doc,
+                                    &child_elements,
+                                    particles,
+                                    node,
+                                    errors,
+                                    parallel_available,
+                                );
+                                if !cache.mixed
                                     && doc.children_iter(node).any(|c| {
                                         doc.text_content(c).is_some_and(|text| {
                                             !text.chars().all(crate::parser::is_xml_whitespace)
@@ -1856,7 +2030,14 @@ impl XsdValidator {
         errors: &mut Vec<ValidationError>,
         parallel_available: &mut bool,
     ) {
-        if jobs.len() < PARALLEL_VALIDATE_THRESHOLD || !std::mem::take(parallel_available) {
+        if jobs.len() < PARALLEL_VALIDATE_THRESHOLD {
+            // No team starts here, so a descendant may still use the budget.
+            for &(child, decl) in jobs {
+                self.validate_element_impl(doc, child, decl, errors, parallel_available);
+            }
+            return;
+        }
+        if !std::mem::take(parallel_available) {
             for &(child, decl) in jobs {
                 self.validate_element(doc, child, decl, errors);
             }
@@ -2090,14 +2271,26 @@ impl XsdValidator {
                                         if let Some(global_decl) =
                                             self.find_global_element(elem_local, elem_ns)
                                         {
-                                            self.validate_element(doc, child, global_decl, errors);
+                                            self.validate_element_impl(
+                                                doc,
+                                                child,
+                                                global_decl,
+                                                errors,
+                                                parallel_available,
+                                            );
                                         }
                                     }
                                     ProcessContents::Strict => {
                                         if let Some(global_decl) =
                                             self.find_global_element(elem_local, elem_ns)
                                         {
-                                            self.validate_element(doc, child, global_decl, errors);
+                                            self.validate_element_impl(
+                                                doc,
+                                                child,
+                                                global_decl,
+                                                errors,
+                                                parallel_available,
+                                            );
                                         } else {
                                             errors.push(ValidationError {
                                                 message: format!(
@@ -2192,6 +2385,11 @@ impl XsdValidator {
         let mut jobs = Vec::new();
         let mut child_idx = 0;
         let mut choice_reps = 0u64;
+        // Each alternative consumes its longest run in one repetition. A run
+        // of `count` matches of a particle occurring `min..=max` times is
+        // also valid as up to `count / min` repetitions; count the spare
+        // ones so the choice's own minOccurs can still be met.
+        let mut spare_reps = 0u64;
 
         while choice_reps < max_reps && child_idx < children.len() {
             let current_child = children[child_idx];
@@ -2238,7 +2436,13 @@ impl XsdValidator {
                                 if batch_elements && *parallel_available {
                                     jobs.push((child, matched));
                                 } else {
-                                    self.validate_element(doc, child, matched, errors);
+                                    self.validate_element_impl(
+                                        doc,
+                                        child,
+                                        matched,
+                                        errors,
+                                        parallel_available,
+                                    );
                                 }
                                 child_idx += 1;
                                 count += 1;
@@ -2262,6 +2466,8 @@ impl XsdValidator {
                                     column: Some(doc.node_column(current_child)),
                                 });
                             }
+                            spare_reps = spare_reps
+                                .saturating_add((count / p.min_occurs.max(1)).saturating_sub(1));
                             matched_any = true;
                             break;
                         }
@@ -2332,11 +2538,12 @@ impl XsdValidator {
                                             if let Some(global_decl) =
                                                 self.find_global_element(clocal, cns)
                                             {
-                                                self.validate_element(
+                                                self.validate_element_impl(
                                                     doc,
                                                     child,
                                                     global_decl,
                                                     errors,
+                                                    parallel_available,
                                                 );
                                             }
                                         }
@@ -2344,11 +2551,12 @@ impl XsdValidator {
                                             if let Some(global_decl) =
                                                 self.find_global_element(clocal, cns)
                                             {
-                                                self.validate_element(
+                                                self.validate_element_impl(
                                                     doc,
                                                     child,
                                                     global_decl,
                                                     errors,
+                                                    parallel_available,
                                                 );
                                             } else {
                                                 errors.push(ValidationError {
@@ -2380,6 +2588,9 @@ impl XsdValidator {
                             }
                             matched_any = count > 0;
                             if matched_any {
+                                spare_reps = spare_reps.saturating_add(
+                                    (count / p.min_occurs.max(1)).saturating_sub(1),
+                                );
                                 break;
                             }
                         }
@@ -2400,7 +2611,9 @@ impl XsdValidator {
         if !jobs.is_empty() {
             self.validate_matched_batch(doc, &jobs, errors, parallel_available);
         }
-        if choice_reps < compositor_min && !Self::choice_is_nullable(particles) {
+        if choice_reps.saturating_add(spare_reps) < compositor_min
+            && !Self::choice_is_nullable(particles)
+        {
             let (node, message) = match children.get(child_idx) {
                 Some(&child) => {
                     let local = doc
@@ -2464,6 +2677,7 @@ impl XsdValidator {
         particles: &[Particle],
         parent: NodeId,
         errors: &mut Vec<ValidationError>,
+        parallel_available: &mut bool,
     ) {
         let mut matched = vec![false; particles.len()];
 
@@ -2493,9 +2707,21 @@ impl XsdValidator {
                                 } else {
                                     matched[i] = true;
                                     if let Some(sd) = subst_decl {
-                                        self.validate_element(doc, child, sd, errors);
+                                        self.validate_element_impl(
+                                            doc,
+                                            child,
+                                            sd,
+                                            errors,
+                                            parallel_available,
+                                        );
                                     } else {
-                                        self.validate_element(doc, child, decl, errors);
+                                        self.validate_element_impl(
+                                            doc,
+                                            child,
+                                            decl,
+                                            errors,
+                                            parallel_available,
+                                        );
                                     }
                                 }
                                 found = true;
@@ -2513,14 +2739,26 @@ impl XsdValidator {
                                     if let Some(global_decl) =
                                         self.find_global_element(elem_local, elem_ns)
                                     {
-                                        self.validate_element(doc, child, global_decl, errors);
+                                        self.validate_element_impl(
+                                            doc,
+                                            child,
+                                            global_decl,
+                                            errors,
+                                            parallel_available,
+                                        );
                                     }
                                 }
                                 ProcessContents::Strict => {
                                     if let Some(global_decl) =
                                         self.find_global_element(elem_local, elem_ns)
                                     {
-                                        self.validate_element(doc, child, global_decl, errors);
+                                        self.validate_element_impl(
+                                            doc,
+                                            child,
+                                            global_decl,
+                                            errors,
+                                            parallel_available,
+                                        );
                                     } else {
                                         errors.push(ValidationError {
                                             message: format!(

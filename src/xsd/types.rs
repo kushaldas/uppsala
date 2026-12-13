@@ -758,6 +758,9 @@ impl Drop for EffectiveAttrs {
 #[derive(Debug, Clone)]
 pub(crate) struct ComplexTypeCache {
     pub(super) has_cycle: bool,
+    /// Whether character data is allowed between child elements. An
+    /// extension that adds no particles inherits this from its base type.
+    pub(super) mixed: bool,
     pub(super) effective_attributes: Arc<EffectiveAttrs>,
     pub(super) has_required_attr: bool,
     pub(super) effective_wildcard: Option<Arc<EffectiveWildcard>>,
@@ -771,6 +774,7 @@ impl ComplexTypeCache {
     pub(super) fn cycle() -> Self {
         ComplexTypeCache {
             has_cycle: true,
+            mixed: false,
             effective_attributes: EffectiveAttrs::empty(),
             has_required_attr: false,
             effective_wildcard: None,

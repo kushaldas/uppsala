@@ -4516,6 +4516,9 @@ impl<'a> Document<'a> {
             let mut batch = PARALLEL_SERIALIZE_MIN_CHILDREN;
             let mut cursor = t.nodes[idx as usize].first_child;
             let mut wave = Vec::new();
+            // One chunk buffer for every child the caller streams itself, so
+            // small children reach the writer in chunks, not one write each.
+            let mut stream_buf: Vec<u8> = Vec::new();
             while cursor != IDX_NONE {
                 wave.clear();
                 let limit = (lanes * batch).min(PARALLEL_MAX_WAVE_CHILDREN);
@@ -4544,7 +4547,14 @@ impl<'a> Document<'a> {
                         debug_assert!(buf.capacity() <= cap);
                         match &mut output {
                             CompactOutput::Bytes(out) => out.extend_from_slice(&buf),
-                            CompactOutput::Stream(writer) => writer.write_all(&buf)?,
+                            CompactOutput::Stream(writer) => {
+                                // Replayed children come first in document order.
+                                if !stream_buf.is_empty() {
+                                    writer.write_all(&stream_buf)?;
+                                    stream_buf.clear();
+                                }
+                                writer.write_all(&buf)?
+                            }
                         }
                         buffered += buf.len();
                         completed += done;
@@ -4569,12 +4579,13 @@ impl<'a> Document<'a> {
                         }
                         CompactOutput::Stream(writer) => {
                             for &cid in remaining {
-                                self.write_compact_subtree_streamed_to_writer(
+                                self.stream_compact_subtree_into(
                                     t,
                                     cid,
                                     opts,
                                     &[],
                                     ascii_charrefs,
+                                    &mut stream_buf,
                                     writer,
                                 )?;
                             }
@@ -4585,6 +4596,11 @@ impl<'a> Document<'a> {
                     Some(avg) => (target / avg.max(1)).clamp(1, PARALLEL_MAX_WAVE_CHILDREN),
                     None => (batch / 2).max(1),
                 };
+            }
+            if let CompactOutput::Stream(writer) = &mut output {
+                if !stream_buf.is_empty() {
+                    writer.write_all(&stream_buf)?;
+                }
             }
             // Dropping the senders ends the workers before scope joins them.
             Ok(())
@@ -4749,10 +4765,39 @@ impl<'a> Document<'a> {
         ascii_charrefs: bool,
         writer: &mut W,
     ) -> std::io::Result<()> {
+        let mut buf: Vec<u8> = Vec::with_capacity(STREAM_CHUNK_FLUSH_BYTES);
+        self.stream_compact_subtree_into(
+            t,
+            root_idx,
+            opts,
+            extra_root_ns,
+            ascii_charrefs,
+            &mut buf,
+            writer,
+        )?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        writer.write_all(&buf)
+    }
+
+    /// Stream `root_idx` through the caller's chunk buffer. Output below the
+    /// flush threshold stays in `buf`, so consecutive subtrees share one
+    /// buffer and reach `writer` in chunks; the caller writes what is left.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_compact_subtree_into<W: std::io::Write>(
+        &self,
+        t: &CompactTree<'a>,
+        root_idx: u32,
+        opts: &XmlWriteOptions,
+        extra_root_ns: &[(&str, &str)],
+        ascii_charrefs: bool,
+        buf: &mut Vec<u8>,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
         let input = self.input;
         let nodes = &t.nodes;
         let expand_empty = opts.expand_empty_elements;
-        let mut buf: Vec<u8> = Vec::with_capacity(STREAM_CHUNK_FLUSH_BYTES);
         let mut close_stack: Vec<u32> = Vec::with_capacity(32);
         let mut cur = root_idx;
         let mut is_root = true;
@@ -4765,7 +4810,7 @@ impl<'a> Document<'a> {
                         let extra = if is_root { extra_root_ns } else { &[] };
                         is_root = false;
                         if !buf.is_empty() {
-                            writer.write_all(&buf)?;
+                            writer.write_all(buf)?;
                             buf.clear();
                         }
                         let mut bridge = FmtIoBridge::new(writer);
@@ -4784,27 +4829,20 @@ impl<'a> Document<'a> {
                         let raw_name = t.elem_raw_name(n, input);
                         let extra = if is_root { extra_root_ns } else { &[] };
                         is_root = false;
-                        self.stream_compact_open_tag(
-                            t,
-                            cur,
-                            extra,
-                            ascii_charrefs,
-                            &mut buf,
-                            writer,
-                        )?;
+                        self.stream_compact_open_tag(t, cur, extra, ascii_charrefs, buf, writer)?;
 
                         if n.first_child == IDX_NONE {
                             if expand_empty {
                                 buf.extend_from_slice(b"></");
-                                write_raw_chunked(&mut buf, writer, raw_name)?;
+                                write_raw_chunked(buf, writer, raw_name)?;
                                 buf.push(b'>');
                             } else {
                                 buf.extend_from_slice(b"/>");
                             }
-                            flush_if_full(&mut buf, writer)?;
+                            flush_if_full(buf, writer)?;
                         } else {
                             buf.push(b'>');
-                            flush_if_full(&mut buf, writer)?;
+                            flush_if_full(buf, writer)?;
                             close_stack.push(cur);
                             cur = n.first_child;
                             continue;
@@ -4814,7 +4852,7 @@ impl<'a> Document<'a> {
                 KIND_TEXT => {
                     is_root = false;
                     write_escaped_chunked(
-                        &mut buf,
+                        buf,
                         writer,
                         t.text_str(n, input),
                         false,
@@ -4825,33 +4863,33 @@ impl<'a> Document<'a> {
                     is_root = false;
                     buf.extend_from_slice(b"<![CDATA[");
                     crate::writer::stream_split_cdata_content(t.text_str(n, input), |part| {
-                        write_raw_chunked(&mut buf, writer, part)
+                        write_raw_chunked(buf, writer, part)
                     })?;
                     buf.extend_from_slice(b"]]>");
-                    flush_if_full(&mut buf, writer)?;
+                    flush_if_full(buf, writer)?;
                 }
                 KIND_COMMENT => {
                     is_root = false;
                     buf.extend_from_slice(b"<!--");
                     crate::writer::stream_sanitize_comment_content(t.text_str(n, input), |part| {
-                        write_raw_chunked(&mut buf, writer, part)
+                        write_raw_chunked(buf, writer, part)
                     })?;
                     buf.extend_from_slice(b"-->");
-                    flush_if_full(&mut buf, writer)?;
+                    flush_if_full(buf, writer)?;
                 }
                 KIND_PI => {
                     is_root = false;
                     let target = crate::writer::sanitize_pi_target(t.pi_target_str(n, input));
                     buf.extend_from_slice(b"<?");
-                    write_raw_chunked(&mut buf, writer, &target)?;
+                    write_raw_chunked(buf, writer, &target)?;
                     if let Some(data) = t.pi_data_str(n, input) {
                         buf.push(b' ');
                         crate::writer::stream_sanitize_pi_data(data, |part| {
-                            write_raw_chunked(&mut buf, writer, part)
+                            write_raw_chunked(buf, writer, part)
                         })?;
                     }
                     buf.extend_from_slice(b"?>");
-                    flush_if_full(&mut buf, writer)?;
+                    flush_if_full(buf, writer)?;
                 }
                 KIND_DOCUMENT => {
                     is_root = false;
@@ -4868,9 +4906,6 @@ impl<'a> Document<'a> {
 
             loop {
                 if cur == root_idx {
-                    if !buf.is_empty() {
-                        writer.write_all(&buf)?;
-                    }
                     return Ok(());
                 }
                 let next = nodes[cur as usize].next_sibling;
@@ -4879,18 +4914,15 @@ impl<'a> Document<'a> {
                     break;
                 }
                 let Some(parent_idx) = close_stack.pop() else {
-                    if !buf.is_empty() {
-                        writer.write_all(&buf)?;
-                    }
                     return Ok(());
                 };
                 let pn = nodes[parent_idx as usize];
                 if pn.kind == KIND_ELEMENT {
                     let raw_name = t.elem_raw_name(pn, input);
                     buf.extend_from_slice(b"</");
-                    write_raw_chunked(&mut buf, writer, raw_name)?;
+                    write_raw_chunked(buf, writer, raw_name)?;
                     buf.push(b'>');
-                    flush_if_full(&mut buf, writer)?;
+                    flush_if_full(buf, writer)?;
                 }
                 cur = parent_idx;
             }
@@ -9313,6 +9345,49 @@ mod dom_tests {
                 assert_eq!(buf, raw.as_bytes());
             }
             assert!(buf.capacity() <= raw.len());
+        }
+    }
+
+    #[test]
+    fn streaming_fallback_writes_small_children_in_chunks() {
+        struct CountingSink {
+            out: Vec<u8>,
+            writes: usize,
+        }
+        impl std::io::Write for CountingSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.out.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let xml = format!("<r>{}</r>", "<a>1</a>".repeat(100_000));
+        let doc = Parser::new().parse(&xml).unwrap();
+        let t = compact_tree(&doc);
+        let root = doc.document_element().unwrap().0 as u32;
+        let opts = XmlWriteOptions::compact();
+        // With no worker started, every child is streamed by the caller.
+        for budget in [0, 1, 3] {
+            let _guard = SerializeSpawnBudgetGuard::new(budget);
+            let mut sink = CountingSink {
+                out: Vec::new(),
+                writes: 0,
+            };
+            doc.write_compact_subtree_parallel_to_writer(t, root, &opts, &[], false, &mut sink, 4)
+                .unwrap();
+            assert!(sink.out == xml.as_bytes(), "budget={budget}");
+            if budget == 0 {
+                let chunks = xml.len() / STREAM_CHUNK_FLUSH_BYTES;
+                assert!(
+                    sink.writes <= chunks + 4,
+                    "{} writes for {chunks} chunks",
+                    sink.writes
+                );
+            }
         }
     }
 
