@@ -119,6 +119,7 @@ fn is_xs_element(elem: &crate::dom::Element<'_>) -> bool {
 
 // ── Re-exports ───────────────────────────────────────────────────────────────
 
+pub use builder::XsdOptions;
 /// The primary public type: construct via `XsdValidator::from_schema()` and call
 /// `validator.validate(&doc)` to obtain a list of validation errors.
 pub use types::XsdValidator;

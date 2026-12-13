@@ -294,3 +294,27 @@ fn duration_keys_use_exact_calendar_months_and_elapsed_seconds() {
         );
     }
 }
+
+#[test]
+fn temporal_keys_normalize_offsets_and_keep_local_values_distinct() {
+    for (ty, a, b, local) in [
+        (
+            "dateTime",
+            "2000-01-01T00:00:00Z",
+            "1999-12-31T19:00:00.000-05:00",
+            "2000-01-01T00:00:00",
+        ),
+        ("time", "12:00:00.1Z", "13:00:00.10+01:00", "12:00:00.1"),
+        ("date", "2000-01-01+12:00", "1999-12-31-12:00", "2000-01-01"),
+    ] {
+        let v = schema(&format!("<xs:element name='r'><xs:complexType><xs:sequence>
+            <xs:element name='d' type='xs:{ty}' maxOccurs='unbounded'/>
+            </xs:sequence></xs:complexType><xs:unique name='k'><xs:selector xpath='d'/><xs:field xpath='.'/></xs:unique></xs:element>"));
+        check(
+            &v,
+            &format!("<r><d>{a}</d><d>{b}</d></r>"),
+            Some("duplicate value"),
+        );
+        check(&v, &format!("<r><d>{a}</d><d>{local}</d></r>"), None);
+    }
+}

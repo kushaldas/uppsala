@@ -15,16 +15,27 @@ use crate::writer::{is_valid_xml_ncname, is_valid_xml_qname};
 use super::{is_xs_element, SchemaAttributes, XSI_NAMESPACE, XS_NAMESPACE};
 
 /// Check the document in source order without recursing on schema depth.
+/// Return whether the document defines or references model groups.
 /// Annotation payloads are application data even when they contain XSD examples.
-pub(super) fn check_document(doc: &Document, root: NodeId) -> XmlResult<()> {
+pub(super) fn check_document(
+    doc: &Document,
+    root: NodeId,
+    inherited_target: Option<&str>,
+) -> XmlResult<bool> {
+    let mut has_groups = false;
     let schema = doc.element(root).unwrap();
-    let target = schema.schema_attribute("targetNamespace");
+    // Chameleon inclusion assigns the effective namespace before
+    // checking import and local declaration constraints (§4.2.3).
+    let target = schema
+        .schema_attribute("targetNamespace")
+        .or(inherited_target);
     let mut names = HashSet::new();
     let mut ids = HashSet::new();
     let mut pending = vec![(root, "")];
     while let Some((node, parent)) = pending.pop() {
         let elem = doc.element(node).unwrap();
         let kind = elem.name.local_name.as_ref();
+        has_groups |= kind == "group";
         let attr = |name| elem.schema_attribute(name);
         let global = matches!(parent, "schema" | "redefine" | "override");
         let error = |why: &str| {
@@ -334,6 +345,9 @@ pub(super) fn check_document(doc: &Document, root: NodeId) -> XmlResult<()> {
                     return Err(error("missing base"));
                 }
                 if kind == "restriction" && parent == "simpleContent" {
+                    if has("simpleType") {
+                        return Err(error("unsupported inline simpleContent restriction type"));
+                    }
                     check_facets(&children)?;
                 }
             }
@@ -370,7 +384,7 @@ pub(super) fn check_document(doc: &Document, root: NodeId) -> XmlResult<()> {
             return Err(error("unsupported notQName exclusions"));
         }
     }
-    Ok(())
+    Ok(has_groups)
 }
 
 /// src-element 4.3 and src-attribute 6.3 allow a different namespace

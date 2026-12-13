@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `XsdValidator::from_schema_with_options` and `XsdOptions` to configure
+  anyURI leniency and QName length checks before validating schema defaults
+  and fixed values. The same settings apply to instance validation.
 - Support XSD union types, inherited attributes and a subset of XPath
   expressions for type alternatives and complex-type assertions.
 - Add `Document::set_attribute_compact` and
@@ -35,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Report a validation error when nested element assessments and model groups
+  exceed a combined depth of 128, including in programmatically built trees.
+- Resolve model group references across included schemas. Reuse resolved
+  attribute groups while preserving wildcard order in cycles.
 - Check XSD declaration syntax, default and fixed values, derivation cycles,
   substitution groups and identity references during schema construction.
   Report unsupported open content, `xs:override`, `notQName` exclusions,
@@ -73,6 +80,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Apply simple-content restriction facets to instance and schema values.
+  Reject unsupported inline simple types in these restrictions.
+- Compare assessed nodes by value in assertion equality tests. Preserve
+  scalar union whitespace and account for timezones in identity keys.
+- Enforce complex type derivation prohibitions and check inherited particles
+  for ambiguity. Reject conflicting attribute uses from distinct groups.
 - Enforce occurrence ranges, wildcard precedence and identity constraints.
   Check ID and IDREF bindings across the entire document, including
   siblings validated by different workers.

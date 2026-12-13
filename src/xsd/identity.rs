@@ -44,6 +44,10 @@ type Tuple = Vec<Vec<AtomicKey>>;
 pub(super) enum AtomicKey {
     Text(String),
     Decimal(String),
+    Temporal(
+        std::mem::Discriminant<BuiltInType>,
+        super::builtins::TemporalInstant,
+    ),
     Boolean(bool),
     Name(bool, Option<String>, String),
     Other(std::mem::Discriminant<BuiltInType>, String),
@@ -117,6 +121,12 @@ impl XsdValidator {
                 }
                 String | NormalizedString | Token | Language | Name | NCName | NMTOKEN | ID
                 | IDREF | ENTITY | AnySimpleType => AtomicKey::Text(token.to_string()),
+                DateTime | Date | Time | GYear | GYearMonth | GMonth | GMonthDay | GDay => {
+                    match super::builtins::temporal_key(token, ty) {
+                        Some(value) => AtomicKey::Temporal(std::mem::discriminant(ty), value),
+                        None => other(token.to_string()),
+                    }
+                }
                 Duration => {
                     other(super::datetime::duration_key(token).unwrap_or_else(|| token.to_string()))
                 }

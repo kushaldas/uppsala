@@ -306,3 +306,33 @@ fn wildcard_precedence_applies_only_at_reachable_choice_boundaries() {
     check(&root("<xs:choice><xs:any processContents='skip' maxOccurs='2'/><xs:element name='x' type='xs:int'/></xs:choice>"),
         &[("<y/><x/>", true), ("<x/>", false)]);
 }
+
+#[test]
+fn sequence_wildcard_yields_only_to_reachable_elements_after_its_minimum() {
+    check(&root("<xs:sequence><xs:any processContents='skip' minOccurs='0' maxOccurs='unbounded'/>
+        <xs:sequence><xs:element name='opt' minOccurs='0'/><xs:element name='x' type='xs:int'/></xs:sequence></xs:sequence>"),
+        &[("<x>1</x>",true),("<y/><x>2</x>",true),("<x>bad</x><x>2</x>",false)]);
+    check(&root("<xs:sequence><xs:any processContents='skip' maxOccurs='2'/><xs:element name='x' type='xs:int'/></xs:sequence>"),
+        &[("<x/><x>1</x>",true),("<x>1</x>",false)]);
+    check(&root("<xs:sequence><xs:any processContents='skip' minOccurs='0'/><xs:element name='a'/><xs:element name='x'/></xs:sequence>"),
+        &[("<x/><a/><x/>",true)]);
+}
+
+#[test]
+fn effective_extension_particles_compete_across_segment_boundaries() {
+    for (model, first, second) in [
+        ("all", "name='x'", "name='x'"),
+        ("sequence", "name='x' minOccurs='0'", "name='x'"),
+        (
+            "sequence",
+            "name='x' type='xs:int'",
+            "name='x' type='xs:string'",
+        ),
+    ] {
+        let schema = format!("<xs:complexType name='A'><xs:{model}><xs:element {first}/></xs:{model}></xs:complexType>
+            <xs:complexType name='B'><xs:complexContent><xs:extension base='A'/></xs:complexContent></xs:complexType>
+            <xs:complexType name='C'><xs:complexContent><xs:extension base='B'>
+            <xs:{model}><xs:element {second}/></xs:{model}></xs:extension></xs:complexContent></xs:complexType>");
+        reject(&schema);
+    }
+}

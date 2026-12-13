@@ -151,7 +151,7 @@ pub use parser::Parser;
 pub use pull::{NamespaceDeclaration, PullEvent, PullParser};
 pub use writer::XmlWriter;
 pub use xpath::{XPathEvaluator, XPathValue};
-pub use xsd::{XsdValidator, XSI_NAMESPACE, XS_NAMESPACE};
+pub use xsd::{XsdOptions, XsdValidator, XSI_NAMESPACE, XS_NAMESPACE};
 pub use xsd_regex::XsdRegex;
 pub use xslt::{Stylesheet, DEFAULT_MAX_XSLT_DEPTH, XSLT_NAMESPACE};
 

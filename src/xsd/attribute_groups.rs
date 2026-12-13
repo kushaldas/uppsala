@@ -69,17 +69,57 @@ pub(super) fn build_attribute_groups(
         definitions.insert(key, Definition { local, references });
     }
 
-    for root in order {
+    // Iterative Kosaraju traversal. Finish dependencies first and
+    // identify precisely the groups that can reach one another. Only
+    // within a cycle can the first wildcard depend on the entry point.
+    let mut reverse: HashMap<_, Vec<_>> = HashMap::new();
+    let mut finished = Vec::new();
+    let mut seen = HashSet::new();
+    for root in &order {
+        let mut stack = vec![(root, false)];
+        while let Some((key, exit)) = stack.pop() {
+            if exit {
+                finished.push(key);
+            } else if seen.insert(key) {
+                stack.push((key, true));
+                for dep in &definitions[key].references {
+                    if definitions.contains_key(dep) {
+                        reverse.entry(dep).or_default().push(key);
+                        stack.push((dep, false));
+                    }
+                }
+            }
+        }
+    }
+    let mut component = HashMap::new();
+    let mut component_order = Vec::new();
+    for (id, &root) in finished.iter().enumerate().rev() {
+        let mut stack = vec![root];
+        while let Some(key) = stack.pop() {
+            if let std::collections::hash_map::Entry::Vacant(slot) = component.entry(key) {
+                slot.insert(id);
+                component_order.push(key);
+                stack.extend(reverse.get(key).into_iter().flatten().copied());
+            }
+        }
+    }
+
+    // Finish whole components in dependency order. A vertex inside
+    // a cycle may have finished earlier than an outgoing dependency.
+    for root in component_order.into_iter().rev() {
         let mut attributes = Vec::new();
         let mut wildcard: Option<AttributeWildcard> = None;
         let mut names = HashMap::new();
         let mut visited = HashSet::new();
-        let mut pending = vec![&root];
+        let mut pending = vec![root];
         while let Some(key) = pending.pop() {
             if !visited.insert(key) {
                 continue;
             }
-            let group = if let Some(def) = definitions.get(key) {
+            #[cfg(test)]
+            GROUP_VISITS.with(|n| n.set(n.get() + 1));
+            let group = if component.get(key) == component.get(root) {
+                let def = &definitions[key];
                 pending.extend(def.references.iter().rev());
                 &def.local
             } else {
@@ -123,7 +163,7 @@ pub(super) fn build_attribute_groups(
             }
         }
         validator.attribute_groups.insert(
-            root,
+            root.clone(),
             AttributeGroupDef {
                 attributes,
                 wildcard,
@@ -131,4 +171,29 @@ pub(super) fn build_attribute_groups(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static GROUP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn acyclic_attribute_groups_visit_each_dependency_once() {
+    use std::fmt::Write;
+    let mut xml = String::from("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>");
+    const N: usize = 1024;
+    for i in 1..N {
+        write!(
+            xml,
+            "<xs:attributeGroup name='g{i}'><xs:attributeGroup ref='g{}'/></xs:attributeGroup>",
+            i - 1
+        )
+        .unwrap();
+    }
+    xml.push_str("<xs:attributeGroup name='g0'/></xs:schema>");
+    GROUP_VISITS.with(|n| n.set(0));
+    XsdValidator::from_schema(&crate::parse(&xml).unwrap()).unwrap();
+    // Count work, independent of host CPU load.
+    assert_eq!(GROUP_VISITS.with(|n| n.get()), N + (N - 1));
 }

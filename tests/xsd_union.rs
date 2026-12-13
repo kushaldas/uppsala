@@ -286,3 +286,39 @@ fn deeply_nested_union_enumerations_share_member_trials() {
         &[("<r>07</r>", true), ("<r>8</r>", false)],
     );
 }
+
+/// A scalar union delegates whitespace to its selected member. A list
+/// splits the lexical form into tokens before testing union membership.
+#[test]
+fn string_union_enumeration_preserves_internal_and_outer_spaces() {
+    let v=build("<xs:simpleType name='U'><xs:union memberTypes='xs:string'/></xs:simpleType>
+        <xs:simpleType name='E'><xs:restriction base='U'><xs:enumeration value='a b'/></xs:restriction></xs:simpleType>
+        <xs:element name='s' type='E'/><xs:element name='u' type='U' fixed='a b'/>
+        <xs:element name='l' fixed='a b'><xs:simpleType><xs:list itemType='U'/></xs:simpleType></xs:element>").unwrap();
+    check(
+        &v,
+        &[
+            ("<s>a b</s>", true),
+            ("<s>a  b</s>", false),
+            ("<s> a b </s>", false),
+            ("<u>a  b</u>", false),
+            ("<l>a  b</l>", true),
+        ],
+    );
+}
+
+#[test]
+fn temporal_union_members_compare_by_instant_and_timezone_presence() {
+    let v=build("<xs:simpleType name='U'><xs:union memberTypes='xs:dateTime xs:int'/></xs:simpleType>
+        <xs:simpleType name='E'><xs:restriction base='U'><xs:enumeration value='2000-01-01T00:00:00Z'/></xs:restriction></xs:simpleType>
+        <xs:element name='e' type='E'/><xs:element name='f' type='U' fixed='2000-01-01T00:00:00Z'/>").unwrap();
+    for tag in ["e", "f"] {
+        for (value, ok) in [
+            ("1999-12-31T19:00:00.00-05:00", true),
+            ("2000-01-01T00:00:00", false),
+            ("2000-01-01T00:00:00.00001Z", false),
+        ] {
+            check(&v, &[(&format!("<{tag}>{value}</{tag}>"), ok)]);
+        }
+    }
+}

@@ -1006,3 +1006,63 @@ fn attribute_group_diamond_across_include_preserves_use_identity() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// Resolve dependencies across the complete component set, independent
+/// of include order. A genuine cycle across documents must still fail.
+#[test]
+fn included_model_groups_can_reference_parent_and_sibling_groups() {
+    let dir = mkdir_unique("group-dependencies");
+    fs::write(dir.join("inner.xsd"),"<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+        <xs:group name='Inner'><xs:sequence><xs:group ref='Outer'/><xs:group ref='Sibling'/></xs:sequence></xs:group>
+        <xs:element name='r'><xs:complexType><xs:group ref='Inner'/></xs:complexType></xs:element>
+    </xs:schema>").unwrap();
+    fs::write(dir.join("sibling.xsd"),"<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+        <xs:group name='Sibling'><xs:sequence><xs:element name='b'/></xs:sequence></xs:group></xs:schema>").unwrap();
+    for (first, second) in [("inner", "sibling"), ("sibling", "inner")] {
+        let xml=format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+          <xs:include schemaLocation='{first}.xsd'/><xs:include schemaLocation='{second}.xsd'/>
+          <xs:group name='Outer'><xs:sequence><xs:element name='a'/></xs:sequence></xs:group></xs:schema>");
+        let build = |source: &str| {
+            XsdValidator::from_schema_with_base_path(&parse(source).unwrap(), Some(&dir))
+        };
+        let v = build(&xml).unwrap();
+        assert!(v.validate(&parse("<r><a/><b/></r>").unwrap()).is_empty());
+        assert!(!v.validate(&parse("<r><b/><a/></r>").unwrap()).is_empty());
+        let cycle = xml.replace("<xs:element name='a'/>", "<xs:group ref='Inner'/>");
+        assert!(build(&cycle)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Circular model group"));
+        assert!(build(&xml.replace("name='Outer'", "name='Other'")).is_err());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn chameleon_import_checks_use_the_effective_target_namespace() {
+    let dir = mkdir_unique("chameleon-import");
+    let inner = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'><xs:import/>
+          <xs:group name='Inner'><xs:sequence><xs:group ref='Outer'/><xs:element name='local'/></xs:sequence></xs:group>
+          </xs:schema>";
+    let outer = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' targetNamespace='urn:outer' xmlns:t='urn:outer'
+           elementFormDefault='qualified'><xs:include schemaLocation='inner.xsd'/>
+           <xs:group name='Outer'><xs:sequence><xs:element name='a'/></xs:sequence></xs:group>
+           <xs:element name='r'><xs:complexType><xs:group ref='t:Inner'/></xs:complexType></xs:element></xs:schema>";
+    fs::write(dir.join("inner.xsd"), inner).unwrap();
+    let schema = parse(outer).unwrap();
+    let v = XsdValidator::from_schema_with_base_path(&schema, Some(&dir)).unwrap();
+    assert!(v
+        .validate(&parse("<r xmlns='urn:outer'><a/><local xmlns=''/></r>").unwrap())
+        .is_empty());
+    assert!(!v
+        .validate(&parse("<r xmlns='urn:outer'><a/><local/></r>").unwrap())
+        .is_empty());
+    fs::write(
+        dir.join("inner.xsd"),
+        inner.replace("<xs:import/>", "<xs:import namespace='urn:outer'/>"),
+    )
+    .unwrap();
+    assert!(XsdValidator::from_schema_with_base_path(&schema, Some(&dir)).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}

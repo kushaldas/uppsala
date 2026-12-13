@@ -67,7 +67,12 @@ pub(super) struct CompositionState {
     /// even when its components have already been merged (§§4.2.3, 4.2.6).
     targets: HashMap<PathBuf, Option<String>>,
     /// Effective namespace passed down through nested chameleon includes.
-    inherited_target: Option<String>,
+    pub(super) inherited_target: Option<String>,
+    pub(super) options: super::XsdOptions,
+    /// External documents containing group declarations or references
+    /// wait until their complete set of dependencies is available.
+    pub(super) group_documents: Vec<(Document<'static>, Option<String>)>,
+    pub(super) group_boundary: u8,
     /// Current recursion depth. Incremented on each external schema
     /// build; errors out when it reaches [`MAX_INCLUDE_DEPTH`].
     pub(super) depth: u8,
@@ -105,8 +110,11 @@ fn file_identity(_metadata: &fs::Metadata) -> Option<FileIdentity> {
 }
 
 impl CompositionState {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(options: super::XsdOptions) -> Self {
         CompositionState {
+            options,
+            group_documents: Vec::new(),
+            group_boundary: 0,
             targets: HashMap::new(),
             inherited_target: None,
             depth: 0,
@@ -393,11 +401,21 @@ pub(super) fn process_schema_composition(
                     let previous =
                         std::mem::replace(&mut state.inherited_target, effective_target.clone());
                     state.depth += 1;
+                    // Redefinition must expand the original group before
+                    // the replacement can refer to it (§4.2.4).
+                    let outer = is_redefine.then(|| {
+                        let boundary = std::mem::replace(&mut state.group_boundary, state.depth);
+                        (boundary, std::mem::take(&mut state.group_documents))
+                    });
                     let result = XsdValidator::from_schema_with_composition_state(
                         &ext_doc,
                         Some(&resolved_schema.path),
                         state,
                     );
+                    if let Some((boundary, documents)) = outer {
+                        state.group_boundary = boundary;
+                        state.group_documents = documents;
+                    }
                     state.depth -= 1;
                     state.inherited_target = previous;
                     let ext_validator = result?;
@@ -612,10 +630,10 @@ fn merge_external_declarations(
     Ok(())
 }
 
-/// Fix up an element declaration's namespace for chameleon include:
-/// Set the element's namespace and recursively fix up inline type defs.
-fn chameleon_fixup_element_decl(decl: &mut ElementDecl, target_ns: &Option<String>) {
-    if decl.namespace.is_none() {
+/// References follow the global declaration. A local declaration's form
+/// has already been applied in the context of its own schema document.
+pub(super) fn chameleon_fixup_element_decl(decl: &mut ElementDecl, target_ns: &Option<String>) {
+    if decl.is_ref && decl.namespace.is_none() {
         decl.namespace = target_ns.clone();
     }
     for (ns, _) in &mut decl.substitution_heads {
@@ -669,7 +687,7 @@ fn chameleon_fixup_type_ref(type_ref: &mut TypeRef, target_ns: &Option<String>) 
 /// Fix up a type definition for chameleon include.
 /// For complex types, fixes the `base_type` reference, the attribute uses,
 /// and recurses into the content model.
-fn chameleon_fixup_type_def(td: &mut TypeDef, target_ns: &Option<String>) {
+pub(super) fn chameleon_fixup_type_def(td: &mut TypeDef, target_ns: &Option<String>) {
     match td {
         TypeDef::Complex(ref mut ct) => {
             // Fix base_type reference
@@ -723,7 +741,10 @@ fn chameleon_fixup_attribute_decls(attributes: &mut [AttributeDecl], target_ns: 
 
 /// Fix up a content model for chameleon include.
 /// Recurses into sequences, choices, all groups, and simple content.
-fn chameleon_fixup_content_model(content: &mut ContentModel, target_ns: &Option<String>) {
+pub(super) fn chameleon_fixup_content_model(
+    content: &mut ContentModel,
+    target_ns: &Option<String>,
+) {
     match content {
         ContentModel::Sequence(ref mut particles, _, _)
         | ContentModel::Choice(ref mut particles, _, _) => {

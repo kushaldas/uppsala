@@ -29,6 +29,67 @@ use super::types::{TypeDef, XsdValidator};
 use super::SchemaAttributes;
 use super::{is_xs_element, XS_NAMESPACE};
 
+/// Datatype rules used for schema literals and subsequent instance validation.
+/// Pass these to [XsdValidator::from_schema_with_options] when defaults or
+/// fixed values depend on the datatype settings.
+#[derive(Clone, Copy, Debug)]
+pub struct XsdOptions {
+    /// Allow spaces in xs:anyURI, as in [XsdValidator::set_lenient].
+    pub lenient: bool,
+    /// Enforce length facets on QName and NOTATION values.
+    pub enforce_qname_length_facets: bool,
+}
+
+impl Default for XsdOptions {
+    fn default() -> Self {
+        Self {
+            lenient: false,
+            enforce_qname_length_facets: true,
+        }
+    }
+}
+
+/// Keep the defaults and QName context of the document that owns each
+/// component, even when its dependencies are declared in another module.
+pub(super) struct SchemaSource<'a> {
+    pub(super) doc: &'a Document<'a>,
+    pub(super) root: crate::dom::NodeId,
+    pub(super) target: Option<String>,
+    pub(super) local: Option<String>,
+    pub(super) block_extension: bool,
+    pub(super) block_restriction: bool,
+    pub(super) chameleon: bool,
+}
+
+impl<'a> SchemaSource<'a> {
+    fn new(doc: &'a Document<'a>, inherited: Option<String>) -> Self {
+        let root = doc.document_element().expect("checked schema root");
+        let elem = doc.element(root).unwrap();
+        let declared = elem.schema_attribute("targetNamespace");
+        let target = declared.map(str::to_owned).or(inherited);
+        let local = if elem.schema_attribute("elementFormDefault") == Some("qualified") {
+            target.clone()
+        } else {
+            None
+        };
+        let blocks = |method| {
+            elem.schema_attribute("blockDefault")
+                .unwrap_or("")
+                .split_ascii_whitespace()
+                .any(|t| t == "#all" || t == method)
+        };
+        Self {
+            doc,
+            root,
+            local,
+            chameleon: declared.is_none() && target.is_some(),
+            target,
+            block_extension: blocks("extension"),
+            block_restriction: blocks("restriction"),
+        }
+    }
+}
+
 impl XsdValidator {
     /// Build a validator from a parsed XSD schema document.
     ///
@@ -188,11 +249,26 @@ impl XsdValidator {
         schema_doc: &Document,
         base_path: Option<&Path>,
     ) -> XmlResult<Self> {
-        // Public entry creates fresh composition state (visited paths +
-        // depth counter) and delegates to the internal variant. The
-        // state is what lets `xs:include` / `xs:import` chains detect
-        // cycles and enforce a nesting cap.
-        let mut state = CompositionState::new();
+        Self::from_schema_with_options(schema_doc, base_path, XsdOptions::default())
+    }
+
+    /// Build a schema with datatype rules in effect before checking defaults.
+    /// The optional base path has the same meaning as in [Self::from_schema_with_base_path].
+    ///
+    /// ```
+    /// use uppsala::{parse, XsdOptions, XsdValidator};
+    /// let schema = parse("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+    ///     <xs:element name='url' type='xs:anyURI' default='a b'/></xs:schema>").unwrap();
+    /// let options = XsdOptions { lenient: true, ..Default::default() };
+    /// let validator = XsdValidator::from_schema_with_options(&schema, None, options).unwrap();
+    /// assert!(validator.validate(&parse("<url/>").unwrap()).is_empty());
+    /// ```
+    pub fn from_schema_with_options(
+        schema_doc: &Document,
+        base_path: Option<&Path>,
+        options: XsdOptions,
+    ) -> XmlResult<Self> {
+        let mut state = CompositionState::new(options);
         Self::from_schema_with_composition_state(schema_doc, base_path, &mut state)
     }
 
@@ -215,9 +291,9 @@ impl XsdValidator {
             target_namespace: None,
             block_default_extension: false,
             block_default_restriction: false,
-            enforce_qname_length_facets: true,
+            enforce_qname_length_facets: state.options.enforce_qname_length_facets,
             substitution_groups: HashMap::new(),
-            lenient: false,
+            lenient: state.options.lenient,
             elements_by_local: HashMap::new(),
             types_by_local: HashMap::new(),
             global_attrs_by_local: HashMap::new(),
@@ -245,36 +321,16 @@ impl XsdValidator {
             )));
         }
 
-        super::representation::check_document(schema_doc, schema_elem)?;
+        let has_groups = super::representation::check_document(
+            schema_doc,
+            schema_elem,
+            state.inherited_target.as_deref(),
+        )?;
 
-        // Get target namespace and elementFormDefault
-        validator.target_namespace = root_elem
-            .schema_attribute("targetNamespace")
-            .map(|s| s.to_string());
-        let element_form_qualified =
-            root_elem.schema_attribute("elementFormDefault") == Some("qualified");
-        // Parse blockDefault
-        if let Some(block_default) = root_elem.schema_attribute("blockDefault") {
-            for token in block_default.split_whitespace() {
-                match token {
-                    "extension" => validator.block_default_extension = true,
-                    "restriction" => validator.block_default_restriction = true,
-                    "#all" => {
-                        validator.block_default_extension = true;
-                        validator.block_default_restriction = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Determine the effective namespace for local element declarations:
-        // If elementFormDefault="qualified", local elements inherit the target namespace.
-        let local_elem_ns = if element_form_qualified {
-            validator.target_namespace.clone()
-        } else {
-            None
-        };
+        let source = SchemaSource::new(schema_doc, None);
+        validator.target_namespace = source.target.clone();
+        validator.block_default_extension = source.block_extension;
+        validator.block_default_restriction = source.block_restriction;
 
         // Pass 0: Process xs:include and xs:redefine to merge external schema declarations
         if base_path.is_some() {
@@ -302,70 +358,29 @@ impl XsdValidator {
         // Pass 1: Parse attribute group and model group definitions
         // (both needed by complexType parsing in Pass 2)
         super::attribute_groups::build_attribute_groups(schema_doc, schema_elem, &mut validator)?;
-        super::model_groups::build_model_groups(
-            schema_doc,
-            schema_elem,
-            &mut validator,
-            &local_elem_ns,
-        )?;
-
-        // Pass 2: Process all other top-level children
-        for child in schema_doc.children(schema_elem) {
-            if let Some(NodeKind::Element(elem)) = schema_doc.node_kind(child) {
-                if !is_xs_element(elem) {
-                    continue;
-                }
-                let local = &elem.name.local_name;
-
-                match &**local {
-                    "element" => {
-                        let decl = parse_element_decl(
-                            schema_doc,
-                            child,
-                            &validator.target_namespace,
-                            &local_elem_ns,
-                            &validator.target_namespace,
-                            &validator.attribute_groups,
-                            &validator.model_groups,
-                            validator.block_default_extension,
-                            validator.block_default_restriction,
-                        )?;
-                        let key = (validator.target_namespace.clone(), decl.name.clone());
-                        insert_component(&mut validator.elements, key, decl)?;
-                    }
-                    "complexType" => {
-                        let type_def = parse_complex_type(
-                            schema_doc,
-                            child,
-                            &local_elem_ns,
-                            &validator.target_namespace,
-                            &validator.target_namespace,
-                            &validator.attribute_groups,
-                            &validator.model_groups,
-                            validator.block_default_extension,
-                            validator.block_default_restriction,
-                        )?;
-                        if let TypeDef::Complex(ref ct) = type_def {
-                            if let Some(name) = &ct.name {
-                                let key = (validator.target_namespace.clone(), name.clone());
-                                insert_component(&mut validator.types, key, type_def)?;
-                            }
-                        }
-                    }
-                    "simpleType" => {
-                        let type_def = parse_simple_type(schema_doc, child)?;
-                        if let TypeDef::Simple(ref st) = type_def {
-                            if let Some(name) = &st.name {
-                                let key = (validator.target_namespace.clone(), name.clone());
-                                insert_component(&mut validator.types, key, type_def)?;
-                            }
-                        }
-                    }
-                    _ => {
-                        // Ignore other top-level declarations for now
-                    }
-                }
+        if state.depth == state.group_boundary {
+            // §3.7.2. Group dependencies may point back into the including
+            // document or forward to another include. Resolve one graph.
+            let documents = std::mem::take(&mut state.group_documents);
+            let mut sources: Vec<_> = documents
+                .iter()
+                .map(|(doc, target)| SchemaSource::new(doc, target.clone()))
+                .collect();
+            sources.push(source);
+            super::model_groups::build_model_groups(&sources, &mut validator)?;
+            for module in &sources {
+                validator.parse_declarations(module)?;
             }
+        } else if has_groups
+            || (validator.target_namespace.is_none() && state.inherited_target.is_some())
+        {
+            // Chameleon local elements also need their source form defaults
+            // when the effective target is assigned.
+            state
+                .group_documents
+                .push((schema_doc.clone_as_static(), state.inherited_target.clone()));
+        } else {
+            validator.parse_declarations(&source)?;
         }
 
         // Simple-type resolution (run once on the fully composed top-level
@@ -426,5 +441,87 @@ impl XsdValidator {
         }
 
         Ok(validator)
+    }
+
+    fn parse_declarations(&mut self, source: &SchemaSource<'_>) -> XmlResult<()> {
+        let schema_doc = source.doc;
+        // Pass 2: Process all other top-level children
+        for child in schema_doc.children(source.root) {
+            if let Some(NodeKind::Element(elem)) = schema_doc.node_kind(child) {
+                if !is_xs_element(elem) {
+                    continue;
+                }
+                let local = &elem.name.local_name;
+
+                match &**local {
+                    "element" => {
+                        let mut decl = parse_element_decl(
+                            schema_doc,
+                            child,
+                            &source.target,
+                            &source.local,
+                            &source.target,
+                            &self.attribute_groups,
+                            &self.model_groups,
+                            source.block_extension,
+                            source.block_restriction,
+                        )?;
+                        if source.chameleon {
+                            super::composition::chameleon_fixup_element_decl(
+                                &mut decl,
+                                &source.target,
+                            );
+                        }
+                        let key = (source.target.clone(), decl.name.clone());
+                        insert_component(&mut self.elements, key, decl)?;
+                    }
+                    "complexType" => {
+                        let mut type_def = parse_complex_type(
+                            schema_doc,
+                            child,
+                            &source.local,
+                            &source.target,
+                            &source.target,
+                            &self.attribute_groups,
+                            &self.model_groups,
+                            source.block_extension,
+                            source.block_restriction,
+                        )?;
+                        if source.chameleon {
+                            super::composition::chameleon_fixup_type_def(
+                                &mut type_def,
+                                &source.target,
+                            );
+                        }
+                        if let TypeDef::Complex(ref ct) = type_def {
+                            if let Some(name) = &ct.name {
+                                let key = (source.target.clone(), name.clone());
+                                insert_component(&mut self.types, key, type_def)?;
+                            }
+                        }
+                    }
+                    "simpleType" => {
+                        let mut type_def = parse_simple_type(schema_doc, child)?;
+                        if source.chameleon {
+                            super::composition::chameleon_fixup_type_def(
+                                &mut type_def,
+                                &source.target,
+                            );
+                        }
+                        if let TypeDef::Simple(ref st) = type_def {
+                            if let Some(name) = &st.name {
+                                let key = (source.target.clone(), name.clone());
+                                insert_component(&mut self.types, key, type_def)?;
+                            }
+                        }
+                    }
+                    _ => {
+                        // Ignore other top-level declarations for now
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 }

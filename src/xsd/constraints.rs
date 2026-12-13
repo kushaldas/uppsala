@@ -20,6 +20,10 @@ impl XsdValidator {
         let mut declarations: Vec<_> = self.elements.values().collect();
         let mut attrs: Vec<_> = self.global_attributes.values().collect();
         let mut complex = Vec::new();
+        // An extension checks its whole inherited prefix. Validate each
+        // maximal list once, avoiding quadratic walks down long chains.
+        let mut models = std::collections::HashMap::new();
+        let mut prefixes = std::collections::HashSet::new();
         for td in self.types.values() {
             if let TypeDef::Complex(ct) = td {
                 complex.push(ct);
@@ -35,8 +39,44 @@ impl XsdValidator {
 
         loop {
             while let Some(ct) = complex.pop() {
+                // ct-props-correct (§3.4.6.1) counts a shared use once
+                // even if two group references reach it.
+                let mut uses = std::collections::HashMap::new();
+                for a in ct.attributes.iter().filter(|a| !a.prohibited) {
+                    if let Some(origin) = uses.insert((&a.namespace, &a.name), &a.origin) {
+                        if !std::sync::Arc::ptr_eq(origin, &a.origin) {
+                            return Err(XmlError::validation(format!(
+                                "Duplicate attribute use '{}'",
+                                a.name
+                            )));
+                        }
+                    }
+                }
+                if let Some(TypeDef::Complex(base)) =
+                    ct.base_type.as_ref().and_then(|k| self.types.get(k))
+                {
+                    if matches!(ct.derived_by_extension, Some(true) if base.final_extension)
+                        || matches!(ct.derived_by_extension, Some(false) if base.final_restriction)
+                    {
+                        return Err(XmlError::validation(
+                            "Complex type derivation prohibited by final",
+                        ));
+                    }
+                }
                 attrs.extend(&ct.attributes);
-                self.check_model(&ct.content)?;
+                let cache = self.cached_type(ct);
+                if let Some((list, ordered)) = cache.and_then(|c| {
+                    c.effective_particles
+                        .as_ref()
+                        .map(|list| (list, c.all_min.is_none()))
+                }) {
+                    models.insert(std::sync::Arc::as_ptr(list), (list, ordered));
+                    if let Some(prefix) = list.prefix() {
+                        prefixes.insert(std::sync::Arc::as_ptr(prefix));
+                    }
+                } else {
+                    self.check_model(&ct.content)?;
+                }
                 pending.extend(particles(&ct.content));
             }
             while let Some(p) = pending.pop() {
@@ -83,6 +123,12 @@ impl XsdValidator {
                         complex.push(ct);
                     }
                 }
+            }
+        }
+
+        for (ptr, (model, sequence)) in models {
+            if !prefixes.contains(&ptr) {
+                self.check_particles(model.segments().iter(), sequence)?;
             }
         }
 
@@ -208,6 +254,9 @@ impl XsdValidator {
                 }
                 Some(TypeDef::Complex(ct)) if !attribute => {
                     if let ContentModel::SimpleContent(base) = &ct.content {
+                        if !ct.simple_facets.is_empty() {
+                            self.check_content_facets(ct, &value.text, doc, context, &mut errors);
+                        }
                         ty = base;
                         continue;
                     }
@@ -243,12 +292,9 @@ impl XsdValidator {
     }
 
     fn mixed_and_emptiable(&self, ct: &ComplexTypeDef) -> bool {
-        let cache = ct.cache.get().or_else(|| {
-            self.inline_caches
-                .get(&Self::inline_cache_key(ct))
-                .map(|(_, c)| c)
-        });
-        let Some(cache) = cache else { return false };
+        let Some(cache) = self.cached_type(ct) else {
+            return false;
+        };
         if cache.content_kind != ContentKind::Mixed {
             return false;
         }

@@ -86,3 +86,30 @@ fn duplicate_expanded_attribute_names_and_missing_groups_fail_compilation() {
         );
     }
 }
+
+#[test]
+fn cyclic_wildcard_order_depends_on_the_group_being_expanded() {
+    let source = schema("<xs:attributeGroup name='a'><xs:attributeGroup ref='b'/><xs:attributeGroup ref='strict'/></xs:attributeGroup>
+        <xs:attributeGroup name='b'><xs:attributeGroup ref='a'/><xs:attributeGroup ref='skip'/></xs:attributeGroup>
+        <xs:attributeGroup name='strict'><xs:anyAttribute processContents='strict'/></xs:attributeGroup>
+        <xs:attributeGroup name='skip'><xs:anyAttribute processContents='skip'/></xs:attributeGroup>
+        <xs:element name='a'><xs:complexType><xs:attributeGroup ref='a'/></xs:complexType></xs:element>
+        <xs:element name='b'><xs:complexType><xs:attributeGroup ref='b'/></xs:complexType></xs:element>");
+    let v = XsdValidator::from_schema(&parse(&source).unwrap()).unwrap();
+    check(&v, "<a extra='1'/>", true);
+    check(&v, "<b extra='1'/>", false);
+}
+
+/// B finishes before C in one DFS order, but both members of the A/B
+/// cycle need C's resolved attributes before expansion can start.
+#[test]
+fn an_entire_cycle_waits_for_its_external_dependencies() {
+    let source = schema("<xs:attributeGroup name='A'>
+        <xs:attributeGroup ref='C'/><xs:attributeGroup ref='B'/></xs:attributeGroup>
+        <xs:attributeGroup name='B'><xs:attributeGroup ref='A'/></xs:attributeGroup>
+        <xs:attributeGroup name='C'><xs:attribute name='code' use='required'/></xs:attributeGroup>
+        <xs:element name='r'><xs:complexType><xs:attributeGroup ref='B'/></xs:complexType></xs:element>");
+    let v = XsdValidator::from_schema(&parse(&source).unwrap()).unwrap();
+    check(&v, "<r code='a'/>", true);
+    check(&v, "<r/>", false);
+}

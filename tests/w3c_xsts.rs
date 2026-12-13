@@ -15,7 +15,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use uppsala::xsd::XsdValidator;
+use uppsala::xsd::{XsdOptions, XsdValidator};
 
 /// A test group from the XSTS.
 #[derive(Debug)]
@@ -225,8 +225,13 @@ fn run_xsts_instance_tests(
         };
 
         eprintln!("  DEBUG: Compiling schema for group '{}'...", group.name);
-        let mut validator =
-            match XsdValidator::from_schema_with_base_path(&schema_doc, Some(schema_path)) {
+        // Use the suite's QName policy while checking schema literals too.
+        let options = XsdOptions {
+            enforce_qname_length_facets,
+            ..Default::default()
+        };
+        let validator =
+            match XsdValidator::from_schema_with_options(&schema_doc, Some(schema_path), options) {
                 Ok(v) => v,
                 Err(e) => {
                     // Can't compile the schema — skip these tests
@@ -242,7 +247,6 @@ fn run_xsts_instance_tests(
                     continue;
                 }
             };
-        validator.set_enforce_qname_length_facets(enforce_qname_length_facets);
 
         for inst_test in &group.instance_tests {
             eprintln!("    DEBUG: Validating instance '{}'", inst_test.name);

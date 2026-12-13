@@ -6,14 +6,14 @@
 
 use std::collections::HashMap;
 
-use crate::dom::{Document, NodeId};
+use super::builder::SchemaSource;
 use crate::error::{XmlError, XmlResult};
 
-use super::parser::{occurrence_bounds, parse_model_group_def, resolve_qname};
+use super::parser::{occurrence_bounds, parse_model_group_def, resolve_group_name};
 use super::types::{ContentModel, MaxOccurs, ParticleKind, XsdValidator};
 use super::{is_xs_element, SchemaAttributes};
 
-/// Per schema document, bound additional particles copied by references.
+/// Bound total copies across all modules in this model group graph.
 /// Bound nesting separately because particle matching and drop are recursive.
 const MAX_GROUP_COPIES: usize = 100_000;
 const MAX_GROUP_DEPTH: usize = crate::parser::DEFAULT_MAX_DEPTH as usize;
@@ -65,32 +65,33 @@ fn measure(model: &ContentModel) -> (usize, usize) {
 }
 
 pub(super) fn build_model_groups(
-    doc: &Document,
-    root: NodeId,
+    sources: &[SchemaSource<'_>],
     validator: &mut XsdValidator,
-    local_ns: &Option<String>,
 ) -> XmlResult<()> {
     let mut indices = HashMap::new();
     let mut definitions = Vec::new();
-    for node in doc.children_iter(root) {
-        let Some(elem) = doc
-            .element(node)
-            .filter(|e| is_xs_element(e) && e.name.local_name == "group")
-        else {
-            continue;
-        };
-        let name = elem
-            .schema_attribute("name")
-            .ok_or_else(|| XmlError::validation("Expected named group"))?;
-        let key = (validator.target_namespace.clone(), name.to_string());
-        if indices.insert(key.clone(), definitions.len()).is_some()
-            || validator.model_groups.contains_key(&key)
-        {
-            return Err(XmlError::validation(format!(
-                "Duplicate model group definition: {name}"
-            )));
+    for source in sources {
+        let doc = source.doc;
+        for node in doc.children_iter(source.root) {
+            let Some(elem) = doc
+                .element(node)
+                .filter(|e| is_xs_element(e) && e.name.local_name == "group")
+            else {
+                continue;
+            };
+            let name = elem
+                .schema_attribute("name")
+                .ok_or_else(|| XmlError::validation("Expected named group"))?;
+            let key = (source.target.clone(), name.to_string());
+            if indices.insert(key.clone(), definitions.len()).is_some()
+                || validator.model_groups.contains_key(&key)
+            {
+                return Err(XmlError::validation(format!(
+                    "Duplicate model group definition: {name}"
+                )));
+            }
+            definitions.push((key, node, source));
         }
-        definitions.push((key, node));
     }
     if definitions.is_empty() && validator.model_groups.is_empty() {
         // The parser still rejects references to missing groups.
@@ -100,56 +101,59 @@ pub(super) fn build_model_groups(
     let outside = definitions.len();
     let mut groups: Vec<Group> = (0..=outside).map(|_| Group::default()).collect();
     let mut copies = MAX_GROUP_COPIES;
-    let mut stack = vec![(root, outside, 0)];
-    while let Some((node, owner, depth)) = stack.pop() {
-        for child in doc.children_iter(node) {
-            let Some(elem) = doc.element(child).filter(|e| is_xs_element(e)) else {
-                continue;
-            };
-            let kind = elem.name.local_name.as_ref();
-            if matches!(kind, "annotation" | "redefine" | "override") {
-                continue;
-            }
-            if node == root && kind == "group" {
-                let key = (
-                    validator.target_namespace.clone(),
-                    elem.schema_attribute("name").unwrap().to_string(),
+    for source in sources {
+        let doc = source.doc;
+        let root = source.root;
+        let mut stack = vec![(root, outside, 0)];
+        while let Some((node, owner, depth)) = stack.pop() {
+            for child in doc.children_iter(node) {
+                let Some(elem) = doc.element(child).filter(|e| is_xs_element(e)) else {
+                    continue;
+                };
+                let kind = elem.name.local_name.as_ref();
+                if matches!(kind, "annotation" | "redefine" | "override") {
+                    continue;
+                }
+                if node == root && kind == "group" {
+                    let key = (
+                        source.target.clone(),
+                        elem.schema_attribute("name").unwrap().to_string(),
+                    );
+                    stack.push((child, indices[&key], 0));
+                    continue;
+                }
+                let particle = matches!(
+                    kind,
+                    "sequence" | "choice" | "all" | "element" | "any" | "group"
                 );
-                stack.push((child, indices[&key], 0));
-                continue;
-            }
-            let particle = matches!(
-                kind,
-                "sequence" | "choice" | "all" | "element" | "any" | "group"
-            );
-            if particle && matches!(occurrence_bounds(elem)?.1, MaxOccurs::Bounded(0)) {
-                continue;
-            }
-            let depth = depth + usize::from(particle);
-            groups[owner].size += usize::from(particle);
-            groups[owner].depth = groups[owner].depth.max(depth);
-            if kind != "group" {
-                stack.push((child, owner, depth));
-                continue;
-            }
-            let name = elem
-                .schema_attribute("ref")
-                .ok_or_else(|| XmlError::validation("Missing model group ref"))?;
-            let key = resolve_qname(doc, child, name, "ref")?;
-            if let Some(&dependency) = indices.get(&key) {
-                groups[owner].dependencies += 1;
-                groups[dependency].users.push((owner, depth));
-            } else if let Some(group) = validator.model_groups.get(&key) {
-                let (size, nested) = measure(&group.content);
-                groups[owner].include(size, depth + nested, &mut copies)?;
-            } else {
-                return Err(XmlError::validation(format!(
-                    "Unresolved model group '{name}'"
-                )));
+                if particle && matches!(occurrence_bounds(elem)?.1, MaxOccurs::Bounded(0)) {
+                    continue;
+                }
+                let depth = depth + usize::from(particle);
+                groups[owner].size += usize::from(particle);
+                groups[owner].depth = groups[owner].depth.max(depth);
+                if kind != "group" {
+                    stack.push((child, owner, depth));
+                    continue;
+                }
+                let name = elem
+                    .schema_attribute("ref")
+                    .ok_or_else(|| XmlError::validation("Missing model group ref"))?;
+                let key = resolve_group_name(doc, child, name, &source.target)?;
+                if let Some(&dependency) = indices.get(&key) {
+                    groups[owner].dependencies += 1;
+                    groups[dependency].users.push((owner, depth));
+                } else if let Some(group) = validator.model_groups.get(&key) {
+                    let (size, nested) = measure(&group.content);
+                    groups[owner].include(size, depth + nested, &mut copies)?;
+                } else {
+                    return Err(XmlError::validation(format!(
+                        "Unresolved model group '{name}'"
+                    )));
+                }
             }
         }
     }
-
     let mut ready: Vec<_> = (0..outside)
         .filter(|&i| groups[i].dependencies == 0)
         .collect();
@@ -169,17 +173,20 @@ pub(super) fn build_model_groups(
         return Err(XmlError::validation("Circular model group dependency"));
     }
     for index in ready {
-        let (key, node) = &definitions[index];
-        let group = parse_model_group_def(
-            doc,
+        let (key, node, source) = &definitions[index];
+        let mut group = parse_model_group_def(
+            source.doc,
             *node,
-            local_ns,
-            &validator.target_namespace,
+            &source.local,
+            &source.target,
             &validator.attribute_groups,
             &validator.model_groups,
-            validator.block_default_extension,
-            validator.block_default_restriction,
+            source.block_extension,
+            source.block_restriction,
         )?;
+        if source.chameleon {
+            super::composition::chameleon_fixup_content_model(&mut group.content, &source.target);
+        }
         validator.model_groups.insert(key.clone(), group);
     }
     Ok(())

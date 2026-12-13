@@ -332,6 +332,7 @@ impl XPathEvaluator {
             namespaces: &self.namespaces,
             vars: &NoVariables,
             funcs: &NoFunctions,
+            compare_nodes: None,
             budget: &budget,
         };
         let result = evaluate_expr(&program, &ctx);
@@ -493,20 +494,22 @@ impl CompiledXPath {
         doc: &Document<'_>,
         node: NodeId,
         namespaces: &HashMap<String, String>,
+        compare_nodes: Option<&NodeComparison<'_>>,
     ) -> XmlResult<bool> {
-        eval_compiled(
-            self,
+        let budget = EvalBudget::new(DEFAULT_MAX_XPATH_NODE_VISITS);
+        let ctx = EvalContext {
+            node,
+            current: node,
+            position: 1,
+            size: 1,
             doc,
-            node,
-            node,
-            1,
-            1,
             namespaces,
-            &NoVariables,
-            &NoFunctions,
-            DEFAULT_MAX_XPATH_NODE_VISITS,
-        )
-        .map(|v| v.to_boolean())
+            vars: &NoVariables,
+            funcs: &NoFunctions,
+            budget: &budget,
+            compare_nodes,
+        };
+        evaluate_expr(&self.ast, &ctx).map(|v| v.to_boolean())
     }
 
     /// If this expression is exactly a bare variable reference (`$name`), return
@@ -545,6 +548,7 @@ pub(crate) fn eval_compiled(
         namespaces,
         vars,
         funcs,
+        compare_nodes: None,
         budget: &budget,
     };
     evaluate_expr(&compiled.ast, &ctx)
@@ -617,6 +621,7 @@ impl CompiledPattern {
             namespaces,
             vars,
             funcs,
+            compare_nodes: None,
             budget: &budget,
         };
         let mut best: Option<f64> = None;
@@ -886,6 +891,7 @@ fn matches_steps(
                     namespaces: ctx.namespaces,
                     vars: ctx.vars,
                     funcs: ctx.funcs,
+                    compare_nodes: ctx.compare_nodes,
                     budget: ctx.budget,
                 };
                 for pred in &last.predicates {
@@ -1919,7 +1925,12 @@ fn parse_axis_name(name: &str) -> XmlResult<Axis> {
 
 // ─── XPath Evaluator ───────────────────────────────────
 
+/// Schema assertions may supply assessed values for node comparisons.
+/// Other XPath callers keep the XPath 1.0 string-value rules.
+pub(crate) type NodeComparison<'a> = dyn Fn(NodeId, NodeId, bool) -> Option<bool> + 'a;
+
 struct EvalContext<'a, 'b> {
+    compare_nodes: Option<&'a NodeComparison<'a>>,
     node: NodeId,
     /// The XSLT "current node" (the node `current()` returns). For plain XPath
     /// this equals `node`; inside a predicate it stays fixed at the node the
@@ -2005,17 +2016,26 @@ fn evaluate_expr(expr: &Expr, ctx: &EvalContext) -> XmlResult<XPathValue> {
             let r = evaluate_expr(right, ctx)?.to_boolean();
             Ok(XPathValue::Boolean(r))
         }
-        Expr::Eq(left, right) => {
+        Expr::Eq(left, right) | Expr::NotEq(left, right) => {
             let l = evaluate_expr(left, ctx)?;
             let r = evaluate_expr(right, ctx)?;
             charge_comparison(&l, &r, ctx)?;
-            Ok(XPathValue::Boolean(xpath_equal(&l, &r, ctx.doc)))
-        }
-        Expr::NotEq(left, right) => {
-            let l = evaluate_expr(left, ctx)?;
-            let r = evaluate_expr(right, ctx)?;
-            charge_comparison(&l, &r, ctx)?;
-            Ok(XPathValue::Boolean(!xpath_equal(&l, &r, ctx.doc)))
+            let unequal = matches!(expr, Expr::NotEq(..));
+            if let (Some(compare), XPathValue::NodeSet(ls), XPathValue::NodeSet(rs)) =
+                (ctx.compare_nodes, &l, &r)
+            {
+                // Both general comparisons are existential, including !=.
+                return Ok(XPathValue::Boolean(ls.iter().any(|&a| {
+                    rs.iter().any(|&b| {
+                        compare(a, b, unequal).unwrap_or_else(|| {
+                            unequal
+                                != (string_value_of_node(ctx.doc, a)
+                                    == string_value_of_node(ctx.doc, b))
+                        })
+                    })
+                })));
+            }
+            Ok(XPathValue::Boolean(unequal != xpath_equal(&l, &r, ctx.doc)))
         }
         Expr::Lt(left, right) => {
             let l = evaluate_expr(left, ctx)?.to_number(ctx.doc);
@@ -2531,6 +2551,7 @@ fn apply_predicate(
             namespaces: ctx.namespaces,
             vars: ctx.vars,
             funcs: ctx.funcs,
+            compare_nodes: ctx.compare_nodes,
             budget: ctx.budget,
         };
         let val = evaluate_expr(pred, &pred_ctx)?;

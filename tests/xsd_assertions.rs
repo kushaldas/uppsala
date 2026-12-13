@@ -187,3 +187,44 @@ fn parent_assertion_sees_descendant_defaults_and_explicit_overrides() {
         ],
     );
 }
+
+/// Atomization changes equality, but string() must retain the lexical form.
+#[test]
+fn assertions_compare_assessed_attribute_and_descendant_values() {
+    check(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="r"><xs:complexType>
+        <xs:sequence><xs:element name="x" type="xs:int"/></xs:sequence>
+        <xs:attribute name="a" type="xs:int"/>
+        <xs:attribute name="b" type="xs:int" default="1"/>
+        <xs:assert test="@a = @b and not(@a != @b) and x = @a and string(@a) = '01'"/>
+      </xs:complexType></xs:element></xs:schema>"#,
+        &[
+            ("<r a='01' b='1'><x>+1</x></r>", true),
+            ("<r a='01'><x>1</x></r>", true),
+            ("<r a='01' b='2'><x>1</x></r>", false),
+            ("<r a='1'><x>1</x></r>", false),
+        ],
+    );
+    check(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="r"><xs:complexType>
+        <xs:attribute name="a" type="xs:string"/><xs:attribute name="b" type="xs:string"/>
+        <xs:assert test="@a = @b"/>
+      </xs:complexType></xs:element></xs:schema>"#,
+        &[("<r a='01' b='1'/>", false), ("<r a='01' b='01'/>", true)],
+    );
+}
+
+#[test]
+fn assertion_context_element_uses_its_assessed_simple_content() {
+    check(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="r"><xs:complexType><xs:simpleContent><xs:extension base="xs:decimal">
+        <xs:attribute name="n" type="xs:int" default="1"/>
+        <xs:assert test=". = @n"/>
+      </xs:extension></xs:simpleContent></xs:complexType></xs:element>
+    </xs:schema>"#,
+        &[("<r>01.0</r>", true), ("<r n='2'>1.00</r>", false)],
+    );
+}

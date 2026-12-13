@@ -215,12 +215,31 @@ pub(super) struct SimpleValueKind {
 /// fields so identity constraints can span sibling batches.
 #[derive(Default)]
 struct ValidationState {
+    depth: usize,
     parallel_available: bool,
     identity: Option<Box<super::identity::IdentityScope>>,
     ids: IdBindings,
     /// Inheritable ancestor attributes in document order. Descending into a
     /// child pushes entries and returning truncates this stack (sic-inheritedAttrs).
     inherited: Vec<(QNameKey, String)>,
+}
+
+impl ValidationState {
+    /// Programmatic DOMs can bypass parser limits. Count both element
+    /// assessments and recursive model groups so a recursive declaration
+    /// with nested compositors cannot multiply the call stack unchecked.
+    fn enter(&mut self, doc: &Document, node: NodeId, errors: &mut Vec<ValidationError>) -> bool {
+        if self.depth >= crate::parser::DEFAULT_MAX_DEPTH as usize {
+            errors.push(ValidationError {
+                message: "XSD validation depth limit exceeded".to_string(),
+                line: Some(doc.node_line(node)),
+                column: Some(doc.node_column(node)),
+            });
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
 }
 
 type Jobs<'a> = Vec<(NodeId, &'a ElementDecl)>;
@@ -911,7 +930,17 @@ impl XsdValidator {
         base: Option<(&ComplexTypeDef, &ComplexTypeCache)>,
     ) -> Option<Arc<EffectiveWildcard>> {
         if ct.derived_by_extension == Some(true) {
-            let base_wildcard = base.and_then(|(_, c)| c.effective_wildcard.as_ref());
+            // The built-in base has no named cache. Its attribute
+            // wildcard is ##any with lax assessment (§3.4.7).
+            let any = ct.extends_any_type.then(|| {
+                EffectiveWildcard::from_wildcard(&AttributeWildcard {
+                    namespace_constraint: NamespaceConstraint::Any,
+                    process_contents: ProcessContents::Lax,
+                })
+            });
+            let base_wildcard = any
+                .as_ref()
+                .or_else(|| base.and_then(|(_, c)| c.effective_wildcard.as_ref()));
             match (base_wildcard, &ct.attribute_wildcard) {
                 (Some(base_wc), Some(derived_wc)) => {
                     Some(EffectiveWildcard::extend(base_wc, derived_wc))
@@ -1091,6 +1120,10 @@ impl XsdValidator {
     /// part in validation without modifying the DOM. IDs and references
     /// are checked after all descendants have been assessed (§3.3.4.5),
     /// so references may precede their targets.
+    ///
+    /// Validation reports an error if nested element assessments and
+    /// model groups exceed the parser's default depth limit (128 combined).
+    /// This also applies to trees constructed directly with the DOM API.
     pub fn validate(&self, doc: &Document) -> Vec<ValidationError> {
         let mut errors = Vec::new();
 
@@ -1643,6 +1676,21 @@ impl XsdValidator {
         errors: &mut Vec<ValidationError>,
         state: &mut ValidationState,
     ) {
+        if !state.enter(doc, node, errors) {
+            return;
+        }
+        self.assess_element(doc, node, decl, errors, state);
+        state.depth -= 1;
+    }
+
+    fn assess_element(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        decl: Option<&ElementDecl>,
+        errors: &mut Vec<ValidationError>,
+        state: &mut ValidationState,
+    ) {
         // §3.3.4.1 selects an alternative before xsi:type is checked.
         // An override must narrow that selection, even if the declaration
         // itself permits a broader type.
@@ -1769,8 +1817,12 @@ impl XsdValidator {
         }
 
         let inherited_start = state.inherited.len();
-        let starts_scope =
-            state.identity.is_none() && decl.is_some_and(|d| !d.identity_constraints.is_empty());
+        // Assertions and identity fields both require the assessed values
+        // of the current element and its descendants. Retain the outermost
+        // scope across child batches and nested assertions.
+        let starts_scope = state.identity.is_none()
+            && (decl.is_some_and(|d| !d.identity_constraints.is_empty())
+                || matches!(type_def, Some(TypeDef::Complex(ct)) if self.cached_type(ct).is_some_and(|cache| cache.assertions.is_some())));
         if starts_scope {
             state.identity = Some(Box::default());
         }
@@ -1884,6 +1936,9 @@ impl XsdValidator {
             if let Some(scope) = &mut state.identity {
                 self.evaluate_identity_constraints(doc, node, &[], scope, errors);
             }
+            if starts_scope {
+                state.identity = None;
+            }
             return;
         };
 
@@ -1965,6 +2020,7 @@ impl XsdValidator {
         type_ref: &TypeRef,
         type_def: Option<&TypeDef>,
     ) -> Option<SimpleValueKind> {
+        let mut content_ws = WhiteSpaceHandling::Preserve;
         let mut type_ref = type_ref;
         let mut type_def = type_def;
         // Allow an inline type, each named type once, and a terminal built-in.
@@ -1993,7 +2049,7 @@ impl XsdValidator {
                         .then(|| st.item_type.clone().unwrap_or(BuiltInType::String));
                     return Some(SimpleValueKind {
                         base: st.base.clone(),
-                        ws,
+                        ws: ws.max(content_ws),
                         item,
                         union: self.union_members(st).cloned(),
                     });
@@ -2002,6 +2058,11 @@ impl XsdValidator {
                     let ContentModel::SimpleContent(inner) = &ct.content else {
                         return None;
                     };
+                    for facet in &ct.simple_facets {
+                        if let Facet::WhiteSpace(mode) = facet {
+                            content_ws = content_ws.max(*mode);
+                        }
+                    }
                     type_ref = inner.as_ref();
                     type_def = self.resolve_type(type_ref);
                     if matches!(type_def, Some(TypeDef::Complex(base))
@@ -2023,7 +2084,7 @@ impl XsdValidator {
                     };
                     return Some(SimpleValueKind {
                         base: bt.clone(),
-                        ws: whitespace_for_type(bt),
+                        ws: whitespace_for_type(bt).max(content_ws),
                         item,
                         union: None,
                     });
@@ -2145,6 +2206,20 @@ impl XsdValidator {
         }
     }
 
+    pub(super) fn cached_type<'a>(
+        &'a self,
+        ct: &'a ComplexTypeDef,
+    ) -> Option<&'a ComplexTypeCache> {
+        ct.cache
+            .get()
+            .or_else(|| {
+                self.inline_caches
+                    .get(&Self::inline_cache_key(ct))
+                    .map(|(_, c)| c)
+            })
+            .map(Arc::as_ref)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn validate_complex_content(
         &self,
@@ -2161,15 +2236,12 @@ impl XsdValidator {
         // Compute dynamically only for uncached test-constructed
         // ComplexTypeDefs.
         let fallback_cache;
-        let cache: &ComplexTypeCache = match ct.cache.get() {
+        let cache = match self.cached_type(ct) {
             Some(c) => c,
-            None => match self.inline_caches.get(&Self::inline_cache_key(ct)) {
-                Some((_, c)) => c,
-                None => {
-                    fallback_cache = Self::complex_type_cache(ct, &self.types, false);
-                    &fallback_cache
-                }
-            },
+            None => {
+                fallback_cache = Self::complex_type_cache(ct, &self.types, false);
+                &fallback_cache
+            }
         };
 
         if cache.has_cycle {
@@ -2408,22 +2480,12 @@ impl XsdValidator {
             });
         }
 
-        // Assertions and identity fields both require the assessed values
-        // of descendants. Keep their per-node records until the outermost
-        // consumer finishes, including records returned by sibling workers.
-        let assertion_scope = cache.assertions.is_some() && state.identity.is_none();
-        if assertion_scope {
-            state.identity = Some(Box::default());
-        }
         if !nilled {
             self.validate_complex_body(doc, node, ct, cache, errors, supplied, state);
         }
         // cvc-complex-type clause 6 also applies to a nilled element.
         if let (Some(tests), Some(scope)) = (&cache.assertions, &state.identity) {
-            self.validate_assertions(doc, node, tests, (effective_attrs, supplied), scope, errors);
-        }
-        if assertion_scope {
-            state.identity = None;
+            self.validate_assertions(doc, node, tests, scope, errors);
         }
     }
 
@@ -2602,6 +2664,11 @@ impl XsdValidator {
                 );
             }
             ContentModel::SimpleContent(type_ref) => {
+                if !ct.simple_facets.is_empty() {
+                    with_element_value(doc, node, supplied, |text, context| {
+                        self.check_content_facets(ct, text, doc, context, errors);
+                    });
+                }
                 let mut current = type_ref.as_ref();
                 let mut seen = HashSet::new();
                 let failure = loop {
@@ -2637,7 +2704,14 @@ impl XsdValidator {
                             break None;
                         }
                         Some(TypeDef::Complex(base)) => match &base.content {
-                            ContentModel::SimpleContent(base_ref) => current = base_ref.as_ref(),
+                            ContentModel::SimpleContent(base_ref) => {
+                                if !base.simple_facets.is_empty() {
+                                    with_element_value(doc, node, supplied, |text, context| {
+                                        self.check_content_facets(base, text, doc, context, errors);
+                                    });
+                                }
+                                current = base_ref.as_ref();
+                            }
                             // An inherited all group keeps its unordered semantics.
                             ContentModel::All(particles, min) => {
                                 self.validate_all(
@@ -2722,8 +2796,10 @@ impl XsdValidator {
         jobs: &[(NodeId, &ElementDecl)],
         inherited: &[(QNameKey, String)],
         collect_identity: bool,
+        depth: usize,
     ) -> ChunkResult {
         let mut worker = ValidationState {
+            depth,
             identity: collect_identity.then(Box::default),
             inherited: inherited.to_vec(),
             ..Default::default()
@@ -2758,6 +2834,7 @@ impl XsdValidator {
         PARALLEL_BATCHES.with(|c| c.set(c.get() + 1));
         let n_threads = self.effective_validation_threads();
         let collect_identity = state.identity.is_some();
+        let depth = state.depth;
         if !team.active {
             let scope = team.scope.expect("only a parallel run can queue jobs");
             state.parallel_available = false;
@@ -2768,7 +2845,8 @@ impl XsdValidator {
                 let inherited = state.inherited.clone();
                 let spawned = spawn_validation_worker(scope, move || {
                     while let Ok(chunk) = input.recv() {
-                        let result = self.validate_chunk(doc, &chunk, &inherited, collect_identity);
+                        let result =
+                            self.validate_chunk(doc, &chunk, &inherited, collect_identity, depth);
                         if output.send((chunk, result)).is_err() {
                             break;
                         }
@@ -2799,7 +2877,7 @@ impl XsdValidator {
         let local: Vec<_> = chunks
             .clone()
             .skip(team.workers.len())
-            .map(|chunk| self.validate_chunk(doc, chunk, &state.inherited, collect_identity))
+            .map(|chunk| self.validate_chunk(doc, chunk, &state.inherited, collect_identity, depth))
             .collect();
         let parallel = team.workers.iter_mut().take(chunks.len()).map(|worker| {
             let (mut buffer, result) = worker
@@ -2864,6 +2942,9 @@ impl XsdValidator {
     where
         I: Iterator<Item = &'p Particle> + Clone,
     {
+        if !state.enter(doc, parent, errors) {
+            return 0;
+        }
         let max_reps = match compositor_max {
             MaxOccurs::Bounded(n) => *n,
             MaxOccurs::Unbounded => u64::MAX,
@@ -2878,7 +2959,8 @@ impl XsdValidator {
         'outer: while seq_reps < max_reps {
             let start_idx = child_idx;
 
-            for particle in particles.clone() {
+            let mut remaining = particles.clone();
+            while let Some(particle) = remaining.next() {
                 let mut count = 0u64;
                 let max = match particle.max_occurs {
                     MaxOccurs::Bounded(n) => n,
@@ -2974,11 +3056,27 @@ impl XsdValidator {
                         namespace_constraint,
                         process_contents,
                     } => {
+                        // §3.9.4.3 gives an eligible element precedence over
+                        // a wildcard. Look through nullable intervening groups.
+                        let mut starts = Vec::new();
+                        if particle.min_occurs < max {
+                            for following in remaining.clone() {
+                                super::attribution::first_terms(following, &mut starts);
+                                if !Self::particle_is_nullable(following) {
+                                    break;
+                                }
+                            }
+                        }
                         while child_idx < children.len() && count < max {
                             let child = children[child_idx];
-                            let Some((elem_ns, _, _)) = doc.element_qname_parts(child) else {
+                            let Some((elem_ns, _, local)) = doc.element_qname_parts(child) else {
                                 break;
                             };
+                            if count >= particle.min_occurs && starts.iter().any(|term| {
+                                matches!(&term.kind, ParticleKind::Element(d)
+                                    if (d.name == local && d.namespace.as_deref() == elem_ns)
+                                    || self.element_matches_with_substitution(local, elem_ns, d).is_some())
+                            }) { break; }
                             if wildcard_allows_namespace(namespace_constraint, elem_ns) {
                                 self.validate_wildcard_element(
                                     doc,
@@ -3035,6 +3133,7 @@ impl XsdValidator {
             });
         }
 
+        state.depth -= 1;
         child_idx
     }
 
@@ -3094,6 +3193,9 @@ impl XsdValidator {
         state: &mut ValidationState,
         team: &mut ValidationTeam<'_, 'env>,
     ) -> usize {
+        if !state.enter(doc, parent, errors) {
+            return 0;
+        }
         let batch_elements = team.scope.is_some();
         // A competing wildcard can itself be nested in a group. Choose
         // the branch whose first element matches before trying any wildcard.
@@ -3367,6 +3469,7 @@ impl XsdValidator {
                 column: Some(doc.node_column(node)),
             });
         }
+        state.depth -= 1;
         child_idx
     }
 
@@ -3459,6 +3562,9 @@ impl XsdValidator {
         if compositor_min == 0 && children.is_empty() {
             return;
         }
+        if !state.enter(doc, parent, errors) {
+            return;
+        }
         let mut counts = vec![0_u64; particles.clone().count()];
 
         'children: for &child in children {
@@ -3508,6 +3614,7 @@ impl XsdValidator {
             }
         }
 
+        state.depth -= 1;
         for (particle, count) in particles.zip(counts) {
             if count < particle.min_occurs {
                 let member = match &particle.kind {
@@ -3539,6 +3646,49 @@ impl XsdValidator {
                     unreachable!("union source always declares its own members")
                 };
                 Some(members)
+            }
+        }
+    }
+
+    /// Simple content inherits the value type and all restrictions along
+    /// its base chain (§3.4.2). Apply the current layer to both instance
+    /// content and schema value constraints.
+    pub(super) fn check_content_facets(
+        &self,
+        ct: &ComplexTypeDef,
+        text: &str,
+        doc: &Document,
+        context: ValueContext<'_>,
+        errors: &mut Vec<ValidationError>,
+    ) {
+        let ContentModel::SimpleContent(base) = &ct.content else {
+            return;
+        };
+        let Some(mut kind) = self.simple_value_kind(base, self.resolve_type(base)) else {
+            return;
+        };
+        for facet in &ct.simple_facets {
+            if let Facet::WhiteSpace(mode) = facet {
+                kind.ws = kind.ws.max(*mode);
+            }
+        }
+        let text = apply_whitespace_normalization(text, &kind.ws);
+        for facet in &ct.simple_facets {
+            if let Facet::Enumeration(values) = facet {
+                self.check_enumeration(&text, values, &kind, doc, context, errors);
+            } else if kind.item.is_some() {
+                let items = text.split_ascii_whitespace().collect::<Vec<_>>();
+                validate_list_facet(&items, facet, &text, doc, context.node, errors);
+            } else {
+                validate_facet(
+                    &text,
+                    facet,
+                    &kind.base,
+                    doc,
+                    context,
+                    errors,
+                    self.enforce_qname_length_facets,
+                );
             }
         }
     }
@@ -3702,12 +3852,29 @@ impl XsdValidator {
         };
         let kind = SimpleValueKind {
             base: st.base.clone(),
-            ws: WhiteSpaceHandling::Collapse,
+            ws: if st.is_list {
+                WhiteSpaceHandling::Collapse
+            } else {
+                WhiteSpaceHandling::Preserve
+            },
             item: st.item_type.clone(),
             union: Some(Arc::clone(members)),
         };
+        self.check_enumeration(text, values, &kind, doc, context, errors);
+        true
+    }
+
+    fn check_enumeration(
+        &self,
+        text: &str,
+        values: &[ValueConstraint],
+        kind: &SimpleValueKind,
+        doc: &Document,
+        context: ValueContext<'_>,
+        errors: &mut Vec<ValidationError>,
+    ) {
         let found = self
-            .typed_value(doc, context, text, &kind)
+            .typed_value(doc, context, text, kind)
             .is_some_and(|actual| {
                 values.iter().any(|v| {
                     let expected = ValueContext {
@@ -3715,18 +3882,17 @@ impl XsdValidator {
                         fixed: Some(v),
                         item: 0,
                     };
-                    self.typed_value(doc, expected, &v.text, &kind)
+                    self.typed_value(doc, expected, &v.text, kind)
                         .is_some_and(|key| key == actual)
                 })
             });
         if !found {
             errors.push(ValidationError {
-                message: format!("'{text}' is not one of the allowed union values"),
+                message: format!("'{text}' is not one of the allowed values"),
                 line: Some(doc.node_line(context.node)),
                 column: Some(doc.node_column(context.node)),
             });
         }
-        true
     }
 
     /// Validate a value string against a simple type definition, walking

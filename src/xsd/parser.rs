@@ -382,6 +382,27 @@ pub(super) fn resolve_qname(
     }
 }
 
+/// An unprefixed reference in a chameleon document acquires the
+/// including namespace together with the group declaration (§4.2.3).
+pub(super) fn resolve_group_name(
+    doc: &Document,
+    node: NodeId,
+    name: &str,
+    target: &Option<String>,
+) -> XmlResult<(Option<String>, String)> {
+    let mut key = resolve_qname(doc, node, name, "ref")?;
+    if key.0.is_none()
+        && doc
+            .document_element()
+            .and_then(|id| doc.element(id))
+            .and_then(|e| e.schema_attribute("targetNamespace"))
+            .is_none()
+    {
+        key.0 = target.clone();
+    }
+    Ok(key)
+}
+
 /// Resolve a type QName attribute (`type` or `base`) to a `TypeRef`.
 ///
 /// Resolves the expanded QName against in-scope namespace declarations first
@@ -573,6 +594,8 @@ pub(super) fn parse_complex_type(
     let mut attribute_wildcard: Option<AttributeWildcard> = None;
     let mut base_type: Option<(Option<String>, String)> = None;
     let mut derived_by_extension: Option<bool> = None;
+    let mut extends_any_type = false;
+    let mut simple_facets = Vec::new();
     let mut group_ref = None;
     let mut attribute_group_refs: Vec<(Option<String>, String)> = Vec::new();
 
@@ -588,7 +611,7 @@ pub(super) fn parse_complex_type(
             if elem.name.local_name == "group" {
                 if let Some(name) = elem.schema_attribute("ref") {
                     let reference = ModelGroupRef {
-                        key: resolve_qname(doc, id, name, "ref")?,
+                        key: resolve_group_name(doc, id, name, schema_target_ns)?,
                         min_occurs,
                         max_occurs,
                     };
@@ -684,6 +707,11 @@ pub(super) fn parse_complex_type(
                                         if let TypeRef::Named(ns, ln) = &base_ref {
                                             base_type = Some((ns.clone(), ln.clone()));
                                         }
+                                        extends_any_type = is_extension
+                                            && matches!(
+                                                base_ref,
+                                                TypeRef::BuiltIn(BuiltInType::AnyType)
+                                            );
                                         content = ContentModel::SimpleContent(Box::new(base_ref));
                                     }
                                     // A complexContent restriction replaces the base
@@ -694,6 +722,14 @@ pub(super) fn parse_complex_type(
                                         && child_elem.name.local_name == "complexContent";
                                     if restricts_complex {
                                         content = ContentModel::Empty;
+                                    } else if !is_extension {
+                                        // §3.4.2 maps the restriction's facets to
+                                        // the simple value, separately from its attributes.
+                                        if let TypeDef::Simple(value) =
+                                            parse_simple_type(doc, child)?
+                                        {
+                                            simple_facets = value.facets;
+                                        }
                                     }
                                     // Parse attributes and anyAttribute within extension/restriction
                                     let mut local_wildcard: Option<AttributeWildcard> = None;
@@ -812,7 +848,24 @@ pub(super) fn parse_complex_type(
         }
     }
 
+    let final_set = elem
+        .schema_attribute("final")
+        .or_else(|| {
+            doc.document_element()
+                .and_then(|id| doc.element(id))?
+                .schema_attribute("finalDefault")
+        })
+        .unwrap_or("");
+    let prohibits = |method| {
+        final_set
+            .split_ascii_whitespace()
+            .any(|t| t == "#all" || t == method)
+    };
     Ok(TypeDef::Complex(ComplexTypeDef {
+        final_extension: prohibits("extension"),
+        final_restriction: prohibits("restriction"),
+        extends_any_type,
+        simple_facets,
         name,
         assertions,
         is_abstract: elem.schema_attribute("abstract").is_some_and(is_true),
@@ -1186,7 +1239,7 @@ fn parse_particles(
                 }
                 "group" => {
                     if let Some(ref_name) = child_elem.schema_attribute("ref") {
-                        let key = resolve_qname(doc, child, ref_name, "ref")?;
+                        let key = resolve_group_name(doc, child, ref_name, schema_target_ns)?;
                         let mg = model_groups.get(&key).ok_or_else(|| {
                             XmlError::validation(format!("Unresolved model group '{ref_name}'"))
                         })?;

@@ -461,3 +461,168 @@ fn model_group_copies_retain_declaration_identity() {
     );
     assert!(build("<xs:complexType name='T'><xs:sequence><xs:element name='x'><xs:complexType/></xs:element><xs:element name='x'><xs:complexType/></xs:element></xs:sequence></xs:complexType>").is_err());
 }
+
+/// The simple value and attributes of a simpleContent restriction both apply
+/// to further extensions, including when a schema supplies the element value.
+#[test]
+fn simple_content_restriction_facets_survive_extension() {
+    let source = "<xs:complexType name='Amount'><xs:simpleContent><xs:extension base='xs:decimal'/></xs:simpleContent></xs:complexType>
+        <xs:complexType name='Minimum'><xs:simpleContent><xs:restriction base='Amount'>
+            <xs:minInclusive value='10'/><xs:maxExclusive value='20'/>
+        </xs:restriction></xs:simpleContent></xs:complexType>
+        <xs:complexType name='Price'><xs:simpleContent><xs:extension base='Minimum'>
+            <xs:attribute name='code' use='required'/>
+        </xs:extension></xs:simpleContent></xs:complexType>
+        <xs:element name='r' type='Price'/>";
+    check(
+        source,
+        &[
+            ("<r code='a'>10</r>", true),
+            ("<r code='a'>5</r>", false),
+            ("<r code='a'>20</r>", false),
+            ("<r>11</r>", false),
+        ],
+    );
+    assert!(build(&source.replace("type='Price'", "type='Price' default='5'")).is_err());
+}
+
+#[test]
+fn lax_assessment_bounds_the_depth_of_programmatic_documents() {
+    for (declaration, child_name) in [
+        ("<xs:element name='r'/>", "x"),
+        (
+            "<xs:element name='r'><xs:complexType><xs:sequence>
+          <xs:element ref='r' minOccurs='0'/></xs:sequence></xs:complexType></xs:element>",
+            "r",
+        ),
+    ] {
+        let validator = build(declaration).unwrap();
+        let mut doc = uppsala::Document::new();
+        let mut parent = doc.root();
+        for i in 0..2048 {
+            let child =
+                doc.create_element(uppsala::QName::local(if i == 0 { "r" } else { child_name }));
+            doc.append_child(parent, child);
+            parent = child;
+        }
+        let errors = validator.validate(&doc);
+        assert!(
+            errors.iter().any(|e| e.message.contains("depth limit")),
+            "{errors:?}"
+        );
+        assert!(validator.validate(&parse("<r/>").unwrap()).is_empty());
+    }
+}
+
+#[test]
+fn datatype_options_apply_to_schema_literals_and_instance_values() {
+    use uppsala::XsdOptions;
+    let schema = parse(
+        "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+        <xs:element name='url' type='xs:anyURI' default='a b'/>
+        <xs:element name='q' default='long'><xs:simpleType><xs:restriction base='xs:QName'>
+          <xs:maxLength value='1'/></xs:restriction></xs:simpleType></xs:element></xs:schema>",
+    )
+    .unwrap();
+    for (lenient, enforce_qname_length_facets) in
+        [(false, false), (true, true), (false, true), (true, false)]
+    {
+        let options = XsdOptions {
+            lenient,
+            enforce_qname_length_facets,
+        };
+        let result = XsdValidator::from_schema_with_options(&schema, None, options);
+        if !lenient || enforce_qname_length_facets {
+            assert!(result.is_err());
+            continue;
+        }
+        let v = result.unwrap();
+        for xml in ["<url/>", "<url>two words</url>", "<q/>", "<q>longer</q>"] {
+            assert!(v.validate(&parse(xml).unwrap()).is_empty(), "{xml}");
+        }
+    }
+}
+
+#[test]
+fn complex_type_requires_distinct_attribute_uses_except_for_diamonds() {
+    let shared = "<xs:attributeGroup name='A'><xs:attribute name='a' type='xs:int'/></xs:attributeGroup>
+        <xs:attributeGroup name='B'><xs:attributeGroup ref='A'/></xs:attributeGroup>
+        <xs:element name='r'><xs:complexType><xs:attributeGroup ref='B'/><xs:attributeGroup ref='A'/></xs:complexType></xs:element>";
+    check(shared, &[("<r a='2'/>", true), ("<r a='bad'/>", false)]);
+    for ty in ["xs:int", "xs:string"] {
+        let conflict = shared.replacen(
+            "<xs:attributeGroup ref='A'/>",
+            &format!("<xs:attribute name='a' type='{ty}'/>"),
+            1,
+        );
+        assert!(build(&conflict).is_err());
+    }
+}
+
+#[test]
+fn complex_type_final_and_block_control_different_operations() {
+    for method in ["extension", "restriction"] {
+        let source = format!(
+            "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' finalDefault='{method}'>
+            <xs:complexType name='A'/><xs:complexType name='B'><xs:complexContent>
+              <xs:{method} base='A'/></xs:complexContent></xs:complexType></xs:schema>"
+        );
+        for (attr, ok) in [
+            ("", false),
+            ("final='#all'", false),
+            ("final=''", true),
+            ("block='#all' final=''", true),
+        ] {
+            let xml = source.replace("name='A'", &format!("name='A' {attr}"));
+            assert_eq!(
+                XsdValidator::from_schema(&parse(&xml).unwrap()).is_ok(),
+                ok,
+                "{xml}"
+            );
+        }
+    }
+}
+
+#[test]
+fn extending_any_type_keeps_the_lax_attribute_wildcard() {
+    let source = "<xs:attribute name='n' type='xs:int'/>
+        <xs:element name='r'><xs:complexType><xs:complexContent>
+        <xs:extension base='xs:anyType'><xs:attribute name='a'/></xs:extension>
+        </xs:complexContent></xs:complexType></xs:element>";
+    for wildcard in [
+        "",
+        "<xs:anyAttribute namespace='urn:other' processContents='lax'/>",
+    ] {
+        check(
+            &source.replace("</xs:extension>", &format!("{wildcard}</xs:extension>")),
+            &[
+                ("<r a='a' extra='y'/>", true),
+                ("<r n='2'/>", true),
+                ("<r n='bad'/>", false),
+            ],
+        );
+    }
+}
+
+/// MS DataTypes dtZ107447_a_2245.i expects invalid. Fixed constraints
+/// compare the collapsed typed values, including those of ID and IDREF.
+#[test]
+fn fixed_token_and_id_values_collapse_schema_and_instance_whitespace() {
+    check(
+        "<xs:element name='r'><xs:complexType><xs:sequence>
+        <xs:element name='token' type='xs:token' fixed=' John    '/>
+        <xs:element name='id' type='xs:ID' fixed=' John    '/>
+        <xs:element name='ref' type='xs:IDREF' fixed=' John    '/>
+        </xs:sequence></xs:complexType></xs:element>",
+        &[
+            (
+                "<r><token> John </token><id> John </id><ref>John</ref></r>",
+                true,
+            ),
+            (
+                "<r><token>Jo hn</token><id>John</id><ref>John</ref></r>",
+                false,
+            ),
+        ],
+    );
+}

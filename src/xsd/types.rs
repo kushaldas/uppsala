@@ -341,6 +341,10 @@ pub(crate) struct SegList<T> {
 }
 
 impl<T> SegList<T> {
+    pub(super) fn prefix(&self) -> Option<&Arc<Self>> {
+        self.base.as_ref()
+    }
+
     /// A list holding exactly `own`.
     pub(super) fn root(own: Vec<T>) -> Arc<Self> {
         let len = own.len();
@@ -883,6 +887,12 @@ pub(crate) struct ComplexTypeDef {
     pub(super) base_type: Option<(Option<String>, String)>,
     /// Whether this type was derived by extension (true) or restriction (false).
     pub(super) derived_by_extension: Option<bool>,
+    /// A named base can prohibit schema derivations independently of
+    /// instance substitution blocking (§3.4.6).
+    pub(super) final_extension: bool,
+    pub(super) final_restriction: bool,
+    pub(super) extends_any_type: bool,
+    pub(super) simple_facets: Vec<Facet>,
     /// Block constraint: blocks xsi:type substitution by these derivation methods.
     pub(super) block_extension: bool,
     pub(super) block_restriction: bool,

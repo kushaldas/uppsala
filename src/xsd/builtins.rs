@@ -85,7 +85,8 @@ fn is_valid_date_like(s: &str, base_type: &BuiltInType) -> bool {
 /// A temporal value placed on the timeline: `seconds` is UTC-normalized when
 /// the lexical form carries a timezone, otherwise local. Local vs UTC-normalized
 /// instants are only partially ordered (see `compare_temporal_instants`).
-struct TemporalInstant {
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct TemporalInstant {
     seconds: i128,
     fraction: String,
     has_tz: bool,
@@ -127,6 +128,19 @@ fn compare_facet_values(
             compare_temporal_instants(&left, &right)
         }
         _ => Some(compare_values(value, facet_value)),
+    }
+}
+
+/// A timezone-less value occupies its own timeline. Keep the exact
+/// fractional digits used by the temporal ordering operation.
+pub(super) fn temporal_key(value: &str, ty: &BuiltInType) -> Option<TemporalInstant> {
+    match ty {
+        BuiltInType::DateTime if is_valid_datetime(value) => datetime_to_instant(value),
+        BuiltInType::Time if is_valid_time(value) => time_to_instant(value),
+        _ if is_temporal_type(ty) && is_valid_date_like(value, ty) => {
+            date_like_to_instant(value, ty)
+        }
+        _ => None,
     }
 }
 
@@ -210,6 +224,9 @@ fn date_like_to_instant(value: &str, base_type: &BuiltInType) -> Option<Temporal
         ),
         _ => return None,
     };
+    // gYear and gYearMonth allow arbitrarily many digits. Bound the
+    // conversion before multiplying by days per era or seconds per day.
+    year.checked_mul(366 * 86_400)?;
     Some(TemporalInstant {
         seconds: days_from_civil(year, month, day) * 86_400
             - i128::from(offset_minutes.unwrap_or(0)) * 60,

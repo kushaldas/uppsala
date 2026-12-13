@@ -66,18 +66,30 @@ pub(super) fn first_terms<'a>(p: &'a Particle, out: &mut Vec<&'a Particle>) {
 
 impl XsdValidator {
     /// Check competing starts, substitution members and adjacent variable
-    /// occurrence ranges. General follow sets across inherited particles
-    /// and repeated nested groups are not computed here.
+    /// occurrence ranges. General follow sets across repeated nested
+    /// groups are not computed here.
     pub(super) fn check_model(&self, model: &ContentModel) -> XmlResult<()> {
         let first = match model {
             ContentModel::Sequence(ps, ..) => (ps, true),
             ContentModel::Choice(ps, ..) | ContentModel::All(ps, _) => (ps, false),
             _ => return Ok(()),
         };
+        self.check_particles(first.0.iter(), first.1)
+    }
+
+    /// The top level may span multiple inherited particle segments.
+    pub(super) fn check_particles<'a>(
+        &'a self,
+        particles: impl Iterator<Item = &'a Particle>,
+        sequence: bool,
+    ) -> XmlResult<()> {
         let mut declarations = HashMap::new();
-        let mut groups = vec![first];
+        let mut groups = Vec::new();
         let mut starts = Vec::new();
-        while let Some((particles, sequence)) = groups.pop() {
+        let mut check = |particles: &mut dyn Iterator<Item = &'a Particle>,
+                         sequence: bool,
+                         groups: &mut Vec<(&'a [Particle], bool)>|
+         -> XmlResult<()> {
             let mut active = Competitors::default();
             for p in particles {
                 let repeats = sequence
@@ -152,6 +164,11 @@ impl XsdValidator {
                     active = next;
                 }
             }
+            Ok(())
+        };
+        check(&mut particles.into_iter(), sequence, &mut groups)?;
+        while let Some((ps, ordered)) = groups.pop() {
+            check(&mut ps.iter(), ordered, &mut groups)?;
         }
         Ok(())
     }

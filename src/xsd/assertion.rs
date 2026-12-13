@@ -1,7 +1,8 @@
 //! XSD 1.1 Part 1 §3.13. The internal XPath engine supports a subset of
 //! XPath 2.0 tests. Reject unsupported syntax, functions and variables at
 //! schema construction, including references in short-circuited branches.
-//! Values use the XPath engine's lexical and floating-point conversions.
+//! Equality between assessed nodes uses their typed values. Other operations
+//! retain the XPath engine's lexical and floating-point conversions.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -9,10 +10,9 @@ use crate::dom::{Document, NodeId, NodeKind, QName};
 use crate::error::{ValidationError, XmlError, XmlResult};
 use crate::xpath::CompiledXPath;
 
+use super::builtins::ValueContext;
 use super::identity::IdentityScope;
-use super::types::{
-    ComplexTypeCache, ComplexTypeDef, EffectiveAttrs, SegList, ValueConstraint, XsdValidator,
-};
+use super::types::{ComplexTypeCache, ComplexTypeDef, SegList, XsdValidator};
 use super::SchemaAttributes;
 
 #[derive(Debug, Clone)]
@@ -45,7 +45,8 @@ impl XPathTest {
 
     /// The caller supplies the isolated XPath tree for this particular host.
     pub(super) fn evaluate(&self, doc: &Document, node: NodeId) -> XmlResult<bool> {
-        self.compiled.evaluate_xsd_test(doc, node, &self.namespaces)
+        self.compiled
+            .evaluate_xsd_test(doc, node, &self.namespaces, None)
     }
 }
 
@@ -69,19 +70,18 @@ impl XsdValidator {
         doc: &Document,
         node: NodeId,
         tests: &SegList<XPathTest>,
-        context: (&EffectiveAttrs, Option<&ValueConstraint>),
         scope: &IdentityScope,
         errors: &mut Vec<ValidationError>,
     ) {
+        let mut assessed = Vec::new();
         let (mut tree, root) = assertion_subtree(doc, node, |tree, source, copy| {
-            let (attrs, supplied) = if source == node {
-                (Some(context.0), context.1)
-            } else if let Some(assessed) = scope.elements.get(&source) {
-                (assessed.attributes.as_deref(), assessed.supplied.as_deref())
-            } else {
+            let Some(element) = scope.elements.get(&source) else {
                 // Skipped descendants have no schema-supplied values.
                 return;
             };
+            let attrs = element.attributes.as_deref();
+            let supplied = element.supplied.as_deref();
+            assessed.push((source, copy, element));
             if let Some(attrs) = attrs {
                 attrs.for_each_active(|attr| {
                     let ns = attr.namespace.as_deref();
@@ -116,12 +116,76 @@ impl XsdValidator {
         // context element. Its internal order and attributes are unchanged.
         tree.prepare_xpath();
         tree.detach(root);
+        // §3.13.4.1. Atomize assessed nodes for comparisons without
+        // rewriting their lexical values (which string() must still see).
+        let mut values = HashMap::new();
+        for (source, copy, element) in assessed {
+            let attrs = element.attributes.as_deref();
+            if element.nilled {
+                values.insert(copy, Vec::new());
+            } else if let Some(kind) = &element.kind {
+                let ctx = ValueContext {
+                    node: source,
+                    fixed: element.supplied.as_deref(),
+                    item: 0,
+                };
+                if let Some(keys) = self.typed_value(doc, ctx, &tree.text_content_deep(copy), kind)
+                {
+                    values.insert(copy, keys);
+                }
+            }
+            for &id in tree.get_attribute_nodes(copy) {
+                let Some(NodeKind::Attribute(name, text)) = tree.node_kind(id) else {
+                    continue;
+                };
+                let (ns, local) = (name.namespace_uri.as_deref(), name.local_name.as_ref());
+                let usage = attrs.and_then(|a| a.find_attr(ns, local));
+                if usage.is_none() && element.skip_wildcard_attributes {
+                    continue;
+                }
+                let Some(decl) = usage
+                    .filter(|a| !a.is_ref)
+                    .or_else(|| self.lookup_global_attr(ns, local))
+                else {
+                    continue;
+                };
+                let Some(kind) =
+                    self.simple_value_kind(&decl.type_ref, self.resolve_type(&decl.type_ref))
+                else {
+                    continue;
+                };
+                let fixed = usage
+                    .and_then(|a| a.value_constraint.as_deref())
+                    .or(decl.value_constraint.as_deref())
+                    .filter(|_| doc.get_attribute_exact(source, ns, local).is_none());
+                let ctx = ValueContext {
+                    node: source,
+                    fixed,
+                    item: 0,
+                };
+                if let Some(keys) = self.typed_value(doc, ctx, text, &kind) {
+                    values.insert(id, keys);
+                }
+            }
+        }
+        let compare = |a, b, unequal| {
+            let left = values.get(&a)?;
+            let right = values.get(&b)?;
+            Some(
+                left.iter()
+                    .any(|l| right.iter().any(|r| unequal != (l == r))),
+            )
+        };
         for test in tests.segments().iter() {
-            let message = match test.evaluate(&tree, root) {
-                Ok(true) => continue,
-                Ok(false) => format!("Assertion '{}' failed", test.source),
-                Err(err) => format!("Assertion '{}' failed: {err}", test.source),
-            };
+            let message =
+                match test
+                    .compiled
+                    .evaluate_xsd_test(&tree, root, &test.namespaces, Some(&compare))
+                {
+                    Ok(true) => continue,
+                    Ok(false) => format!("Assertion '{}' failed", test.source),
+                    Err(err) => format!("Assertion '{}' failed: {err}", test.source),
+                };
             errors.push(ValidationError {
                 message,
                 line: Some(doc.node_line(node)),
