@@ -9,6 +9,7 @@ use crate::dom::{Document, NodeId, NodeKind, QName};
 use crate::error::{ValidationError, XmlError, XmlResult};
 use crate::xpath::CompiledXPath;
 
+use super::identity::IdentityScope;
 use super::types::{
     ComplexTypeCache, ComplexTypeDef, EffectiveAttrs, SegList, ValueConstraint, XsdValidator,
 };
@@ -68,40 +69,49 @@ impl XsdValidator {
         doc: &Document,
         node: NodeId,
         tests: &SegList<XPathTest>,
-        attrs: &EffectiveAttrs,
-        supplied: Option<&ValueConstraint>,
+        context: (&EffectiveAttrs, Option<&ValueConstraint>),
+        scope: &IdentityScope,
         errors: &mut Vec<ValidationError>,
     ) {
-        let (mut tree, root) = assertion_subtree(doc, node);
-        // Add defaults to the evaluation tree only. The caller's DOM stays
-        // unchanged, including when sibling batches are validated in parallel.
-        attrs.for_each_active(|attr| {
-            let ns = attr.namespace.as_deref();
-            if attr.required || doc.get_attribute_exact(node, ns, &attr.name).is_some() {
+        let (mut tree, root) = assertion_subtree(doc, node, |tree, source, copy| {
+            let (attrs, supplied) = if source == node {
+                (Some(context.0), context.1)
+            } else if let Some(assessed) = scope.elements.get(&source) {
+                (assessed.attributes.as_deref(), assessed.supplied.as_deref())
+            } else {
+                // Skipped descendants have no schema-supplied values.
                 return;
+            };
+            if let Some(attrs) = attrs {
+                attrs.for_each_active(|attr| {
+                    let ns = attr.namespace.as_deref();
+                    if attr.required || doc.get_attribute_exact(source, ns, &attr.name).is_some() {
+                        return;
+                    }
+                    let default = attr.value_constraint.as_deref().or_else(|| {
+                        if !attr.is_ref {
+                            return None;
+                        }
+                        self.lookup_global_attr(ns, &attr.name)?
+                            .value_constraint
+                            .as_deref()
+                    });
+                    if let Some(value) = default {
+                        let name = match ns {
+                            Some(uri) => QName::with_namespace(uri.to_string(), attr.name.clone()),
+                            None => QName::local(attr.name.clone()),
+                        };
+                        tree.element_mut(copy)
+                            .unwrap()
+                            .set_attribute(name, value.text.clone().into());
+                    }
+                });
             }
-            let default = attr.value_constraint.as_deref().or_else(|| {
-                if !attr.is_ref {
-                    return None;
-                }
-                self.lookup_global_attr(ns, &attr.name)?
-                    .value_constraint
-                    .as_deref()
-            });
-            if let Some(value) = default {
-                let name = match ns {
-                    Some(uri) => QName::with_namespace(uri.to_string(), attr.name.clone()),
-                    None => QName::local(attr.name.clone()),
-                };
-                tree.element_mut(root)
-                    .unwrap()
-                    .set_attribute(name, value.text.clone().into());
+            if let Some(value) = supplied {
+                let text = tree.create_text(value.text.clone());
+                tree.append_child_unchecked(copy, text);
             }
         });
-        if let Some(value) = supplied {
-            let text = tree.create_text(value.text.clone());
-            tree.append_child_unchecked(root, text);
-        }
         // Index document order and virtual attributes before detaching the
         // context element. Its internal order and attributes are unchanged.
         tree.prepare_xpath();
@@ -123,7 +133,11 @@ impl XsdValidator {
 
 /// §3.13.4.1 clauses 1.2–3 exclude comments, processing instructions,
 /// ancestors and siblings. Copy iteratively to handle deep programmatic DOMs.
-fn assertion_subtree<'a>(doc: &Document<'a>, node: NodeId) -> (Document<'a>, NodeId) {
+fn assertion_subtree<'a>(
+    doc: &Document<'a>,
+    node: NodeId,
+    mut supply: impl FnMut(&mut Document<'a>, NodeId, NodeId),
+) -> (Document<'a>, NodeId) {
     let mut tree = Document::new();
     let mut pending = vec![(node, tree.root())];
     while let Some((source, parent)) = pending.pop() {
@@ -131,6 +145,7 @@ fn assertion_subtree<'a>(doc: &Document<'a>, node: NodeId) -> (Document<'a>, Nod
             Some(NodeKind::Element(elem)) => {
                 let target = tree.create_element(elem.name.clone());
                 tree.element_mut(target).unwrap().attributes = elem.attributes.clone();
+                supply(&mut tree, source, target);
                 let start = pending.len();
                 pending.extend(doc.children_iter(source).map(|child| (child, target)));
                 pending[start..].reverse();

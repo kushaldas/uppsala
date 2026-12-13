@@ -113,3 +113,176 @@ fn deeply_shared_union_graph_is_walked_iteratively() {
         &[("<r>5</r>", true), ("<r>bad</r>", false)],
     );
 }
+
+/// A list of a restriction of B has two edges, restriction then list.
+/// The restriction base B controls only the first edge (§3.16.6.2).
+#[test]
+fn inline_list_item_checks_final_on_the_correct_edge() {
+    let source = "<xs:simpleType name='B' final='list'><xs:restriction base='xs:int'>
+        <xs:minInclusive value='1'/></xs:restriction></xs:simpleType>
+        <xs:simpleType name='L'><xs:list><xs:simpleType><xs:restriction base='B'>
+        <xs:maxInclusive value='4'/></xs:restriction></xs:simpleType></xs:list></xs:simpleType>
+        <xs:element name='r' type='L'/>";
+    let v = build(source).unwrap();
+    check(
+        &v,
+        &[
+            ("<r>1 4</r>", true),
+            ("<r>0</r>", false),
+            ("<r>5</r>", false),
+        ],
+    );
+    assert!(build(&source.replace("final='list'", "final='restriction'")).is_err());
+    assert!(build(&format!(
+        "{source}<xs:simpleType name='Direct'><xs:list itemType='B'/></xs:simpleType>"
+    ))
+    .is_err());
+}
+
+#[test]
+fn fixed_and_enumerated_union_values_use_the_selected_member_per_item() {
+    let v = build(r#"
+      <xs:simpleType name="U"><xs:union memberTypes="xs:int xs:boolean"/></xs:simpleType>
+      <xs:simpleType name="Seven"><xs:restriction base="U"><xs:enumeration value="7"/></xs:restriction></xs:simpleType>
+      <xs:simpleType name="Nested"><xs:union memberTypes="Seven xs:date"/></xs:simpleType>
+      <xs:simpleType name="L"><xs:list itemType="U"/></xs:simpleType>
+      <xs:simpleType name="Pair"><xs:restriction base="L"><xs:enumeration value="7 true"/></xs:restriction></xs:simpleType>
+      <xs:element name="u" type="U" fixed="1"/>
+      <xs:element name="l" type="L" fixed="1 true"/>
+      <xs:element name="s" type="Seven"/>
+      <xs:element name="n" type="Nested"/>
+      <xs:element name="p" type="Pair"/>
+      <xs:element name="items"><xs:simpleType><xs:list itemType="Seven"/></xs:simpleType></xs:element>
+      <xs:element name="r"><xs:complexType><xs:attribute name="a" type="U" fixed="1"/></xs:complexType></xs:element>
+      "#).unwrap();
+    check(
+        &v,
+        &[
+            ("<u>01</u>", true),
+            ("<u>true</u>", false),
+            ("<u>2</u>", false),
+            ("<l>01 true</l>", true),
+            ("<l>01 1</l>", false),
+            ("<s>07</s>", true),
+            ("<s>8</s>", false),
+            ("<n>07</n>", true),
+            ("<n>8</n>", false),
+            ("<p>07 true</p>", true),
+            ("<p>07 false</p>", false),
+            ("<items>07 7</items>", true),
+            ("<items>07 8</items>", false),
+            ("<r a='01'/>", true),
+            ("<r a='true'/>", false),
+        ],
+    );
+}
+
+/// The first matching member controls equality. With xs:int first, "1"
+/// is an integer and "true" a boolean, even though both are boolean lexemes.
+#[test]
+fn union_keys_distinguish_primitive_spaces_and_normalize_lists() {
+    let v = build("<xs:simpleType name='U'><xs:union memberTypes='xs:int xs:boolean'/></xs:simpleType>
+        <xs:simpleType name='L'><xs:list itemType='U'/></xs:simpleType>
+        <xs:element name='r'><xs:complexType><xs:sequence>
+        <xs:element name='x' type='U' minOccurs='0' maxOccurs='unbounded'/>
+        <xs:element name='y' type='L' minOccurs='0' maxOccurs='unbounded'/>
+        </xs:sequence></xs:complexType><xs:unique name='k'><xs:selector xpath='x|y'/><xs:field xpath='.'/></xs:unique></xs:element>").unwrap();
+    check(
+        &v,
+        &[
+            ("<r><x>1</x><x>01</x></r>", false),
+            ("<r><x>1</x><x>true</x></r>", true),
+            ("<r><y>1 true</y><y>01 true</y></r>", false),
+            ("<r><y>1 true</y><y>01 1</y></r>", true),
+        ],
+    );
+}
+
+#[test]
+fn union_derivation_requires_a_facet_free_member_path() {
+    let source = "<xs:simpleType name='U'><xs:union memberTypes='xs:integer xs:boolean'/></xs:simpleType>
+        <xs:simpleType name='Nested'><xs:union memberTypes='U xs:date'/></xs:simpleType>
+        <xs:simpleType name='Limited'><xs:restriction base='U'><xs:enumeration value='7'/></xs:restriction></xs:simpleType>
+        <xs:simpleType name='Outer'><xs:union memberTypes='Limited xs:date'/></xs:simpleType>
+        <xs:element name='r' type='Nested'/>
+        <xs:element name='direct' type='U'/>
+        <xs:element name='blocked' type='U' block='restriction'/>
+        <xs:element name='limited' type='Limited'/>
+        <xs:element name='outer' type='Outer'/>
+        <xs:element name='a' type='U'><xs:alternative type='xs:int'/></xs:element>";
+    let v = build(source).unwrap();
+    for (name, ty, valid) in [
+        ("direct", "integer", true),
+        ("direct", "int", true),
+        ("direct", "string", false),
+        ("r", "int", true),
+        ("r", "boolean", true),
+        ("r", "string", false),
+        ("blocked", "int", false),
+        ("limited", "int", false),
+        ("outer", "int", false),
+    ] {
+        let xml = format!("<{name} xmlns:i='http://www.w3.org/2001/XMLSchema-instance' xmlns:s='http://www.w3.org/2001/XMLSchema' i:type='s:{ty}'>1</{name}>");
+        check(&v, &[(&xml, valid)]);
+    }
+    check(&v, &[("<a>1</a>", true), ("<a>true</a>", false)]);
+    assert!(build(&source.replace("name='a' type='U'", "name='a' type='Limited'")).is_err());
+}
+
+/// Resolve schema literals in their own namespace context, including
+/// the second token of a list whose first member is numeric.
+#[test]
+fn union_qnames_use_the_schema_bindings_for_enumerations_and_fixed_lists() {
+    let v = build(
+        "<xs:simpleType name='U'><xs:union memberTypes='xs:int xs:QName'/></xs:simpleType>
+        <xs:simpleType name='E'><xs:restriction base='U'>
+          <xs:enumeration xmlns:p='urn:a' value='p:x'/>
+        </xs:restriction></xs:simpleType>
+        <xs:simpleType name='L'><xs:list itemType='U'/></xs:simpleType>
+        <xs:simpleType name='F'><xs:restriction base='U'>
+          <xs:enumeration xmlns:p='urn:b' value='p:x'/>
+        </xs:restriction></xs:simpleType>
+        <xs:element name='either'><xs:simpleType><xs:union memberTypes='E F'/></xs:simpleType></xs:element>
+        <xs:element name='e' type='E'/>
+        <xs:element name='l' type='L' xmlns:p='urn:a' fixed='01 p:x'/>",
+    )
+    .unwrap();
+    check(
+        &v,
+        &[
+            ("<e xmlns:q='urn:a'>q:x</e>", true),
+            ("<e xmlns:p='urn:b'>p:x</e>", false),
+            // Two restrictions share the same member list and spelling,
+            // but each schema literal has its own prefix binding.
+            ("<either xmlns:q='urn:b'>q:x</either>", true),
+            ("<either xmlns:q='urn:c'>q:x</either>", false),
+            ("<l xmlns:q='urn:a'>1 q:x</l>", true),
+            ("<l xmlns:p='urn:b'>01 p:x</l>", false),
+        ],
+    );
+}
+
+/// Shared edges plus enumeration literals used to cause repeated member
+/// selection. Each layer has the same two typed inputs, 07 and 7.
+#[test]
+fn deeply_nested_union_enumerations_share_member_trials() {
+    use std::fmt::Write;
+    let mut body = String::from(
+        "<xs:simpleType name='U0'><xs:union memberTypes='xs:int xs:boolean'/></xs:simpleType>",
+    );
+    for n in 1..=128 {
+        write!(
+            body,
+            "<xs:simpleType name='R{n}'><xs:restriction base='U{}'>
+            <xs:enumeration value='7'/></xs:restriction></xs:simpleType>
+            <xs:simpleType name='U{n}'><xs:union memberTypes='R{n} R{n}'/></xs:simpleType>",
+            n - 1
+        )
+        .unwrap();
+    }
+    body.push_str("<xs:element name='r' type='U128'/>");
+    check(
+        &build(&body).unwrap(),
+        &[("<r>07</r>", true), ("<r>8</r>", false)],
+    );
+}

@@ -49,15 +49,25 @@ fn parse_value_constraint(
 ) -> Option<Box<super::types::ValueConstraint>> {
     let fixed = elem.schema_attribute("fixed");
     let value = fixed.or_else(|| elem.schema_attribute("default"))?;
-    Some(Box::new(super::types::ValueConstraint {
-        is_fixed: fixed.is_some(),
+    Some(Box::new(schema_value(doc, node, value, fixed.is_some())))
+}
+
+/// Each enumeration literal also has its own schema namespace context.
+fn schema_value(
+    doc: &Document,
+    node: NodeId,
+    value: &str,
+    is_fixed: bool,
+) -> super::types::ValueConstraint {
+    super::types::ValueConstraint {
+        is_fixed,
         text: value.to_string(),
         qnames: value
             .split(crate::parser::is_xml_whitespace)
             .filter(|token| !token.is_empty())
             .map(|token| resolve_qname(doc, node, token, "value constraint").ok())
             .collect(),
-    }))
+    }
 }
 
 /// Parse a top-level or local `<xs:element>` declaration into an `ElementDecl`.
@@ -191,6 +201,7 @@ pub(super) fn parse_element_decl(
         && matches!(type_ref, TypeRef::BuiltIn(BuiltInType::AnyType));
 
     Ok(ElementDecl {
+        origin: std::sync::Arc::new(()),
         name,
         namespace: effective_ns,
         type_ref,
@@ -282,6 +293,7 @@ fn parse_identity_constraints(
             return Err(XmlError::validation("Identity constraint missing fields"));
         }
         constraints.push(IdentityUse::Definition(Box::new(IdentityConstraint {
+            origin: std::sync::Arc::new(()),
             name: (schema_target_ns.clone(), name.to_string()),
             kind,
             selector,
@@ -587,31 +599,22 @@ pub(super) fn parse_complex_type(
                     group_ref = Some(reference);
                 }
             } else {
-                // §3.4.2, explicit content clauses 2.1.2–3. An empty
-                // required choice accepts no sequence, even the empty one.
-                if (elem.name.local_name != "choice" || min_occurs == 0)
-                    && !doc.children_iter(id).any(|c| {
-                        doc.element(c)
-                            .is_some_and(|e| is_xs_element(e) && e.name.local_name != "annotation")
-                    })
-                {
+                let particles = parse_particles(
+                    doc,
+                    id,
+                    local_elem_ns,
+                    schema_target_ns,
+                    attribute_groups,
+                    model_groups,
+                    block_default_ext,
+                    block_default_rst,
+                )?;
+                // §3.4.2 clauses 2.1.2–3 apply after zero/zero particles
+                // have been omitted. A required empty choice accepts nothing.
+                if particles.is_empty() && (elem.name.local_name != "choice" || min_occurs == 0) {
                     return Ok(());
                 }
-                *content = compositor(
-                    elem,
-                    min_occurs,
-                    max_occurs,
-                    parse_particles(
-                        doc,
-                        id,
-                        local_elem_ns,
-                        schema_target_ns,
-                        attribute_groups,
-                        model_groups,
-                        block_default_ext,
-                        block_default_rst,
-                    )?,
-                );
+                *content = compositor(elem, min_occurs, max_occurs, particles);
             }
             Ok(())
         };
@@ -1107,6 +1110,7 @@ fn parse_particles(
                         let ref_ns = resolve_ref_namespace(doc, child, ref_name, schema_target_ns);
                         particles.push(Particle {
                             kind: ParticleKind::Element(ElementDecl {
+                                origin: std::sync::Arc::new(()),
                                 name: local_name.to_string(),
                                 namespace: ref_ns,
                                 type_ref: TypeRef::BuiltIn(BuiltInType::AnyType),
@@ -1317,6 +1321,7 @@ pub(super) fn parse_attribute_decl(
     let prohibited = elem.schema_attribute("use") == Some("prohibited");
 
     Ok(AttributeDecl {
+        origin: std::sync::Arc::new(()),
         name,
         namespace,
         type_ref,
@@ -1363,7 +1368,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
             .any(|token| token == "#all" || token == method)
     };
     let mut item_type = None;
-    let mut item_facets = Vec::new();
+    let mut inline_item = None;
     let mut item_type_ref: Option<(Option<String>, String)> = None;
     // Store non-builtin base type expanded QName for post-build resolution.
     let mut base_type_ref: Option<(Option<String>, String)> = None;
@@ -1390,7 +1395,9 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                         )?)));
                     }
                 }
-                union_members = Some(Box::new(super::types::UnionMembers::Local(members)));
+                union_members = Some(Box::new(super::types::UnionMembers::Local(
+                    std::sync::Arc::new(members),
+                )));
             } else if child_elem.name.local_name == "list" {
                 // This is a list type
                 is_list = true;
@@ -1419,20 +1426,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                                 if let TypeDef::Simple(inner_st) =
                                     parse_simple_type(doc, inner_child)?
                                 {
-                                    if inner_st.is_list {
-                                        return Err(XmlError::validation(
-                                            "A list cannot be a list item",
-                                        ));
-                                    }
-                                    union_members = inner_st.union_members;
-                                    if let Some(bref) = inner_st.base_type_ref {
-                                        item_type = None;
-                                        item_type_ref = Some(bref);
-                                        item_facets = inner_st.facets;
-                                    } else {
-                                        item_type = Some(inner_st.base);
-                                        item_facets = inner_st.facets;
-                                    }
+                                    inline_item = Some(Box::new(inner_st));
                                 }
                                 break;
                             }
@@ -1475,7 +1469,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                                     is_list = inner_st.is_list;
                                     union_members = inner_st.union_members;
                                     item_type = inner_st.item_type;
-                                    item_facets = inner_st.item_facets;
+                                    inline_item = inner_st.inline_item;
                                     base_type_ref = inner_st.base_type_ref;
                                     item_type_ref = inner_st.item_type_ref;
                                     facets.extend(inner_st.facets);
@@ -1526,6 +1520,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                                 own_facets.push(Facet::Pattern(value));
                             }
                             "enumeration" => {
+                                let value = schema_value(doc, facet_child, &value, false);
                                 // Collect all sibling enumerations in this restriction step
                                 if let Some(Facet::Enumeration(ref mut vals)) = own_facets
                                     .iter_mut()
@@ -1578,7 +1573,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
         final_list: blocks("list"),
         final_restriction: blocks("restriction"),
         item_type,
-        item_facets,
+        inline_item,
         base_type_ref,
         item_type_ref,
     }))

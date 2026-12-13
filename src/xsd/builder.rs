@@ -192,7 +192,7 @@ impl XsdValidator {
         // depth counter) and delegates to the internal variant. The
         // state is what lets `xs:include` / `xs:import` chains detect
         // cycles and enforce a nesting cap.
-        let mut state = CompositionState::new(base_path);
+        let mut state = CompositionState::new();
         Self::from_schema_with_composition_state(schema_doc, base_path, &mut state)
     }
 

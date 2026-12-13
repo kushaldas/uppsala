@@ -72,7 +72,7 @@ pub(super) fn build_attribute_groups(
     for root in order {
         let mut attributes = Vec::new();
         let mut wildcard: Option<AttributeWildcard> = None;
-        let mut names = HashSet::new();
+        let mut names = HashMap::new();
         let mut visited = HashSet::new();
         let mut pending = vec![&root];
         while let Some(key) = pending.pop() {
@@ -95,7 +95,12 @@ pub(super) fn build_attribute_groups(
                 if attr.prohibited {
                     continue;
                 }
-                if !names.insert((&attr.namespace, &attr.name)) {
+                if let Some(previous) = names.insert((&attr.namespace, &attr.name), &attr.origin) {
+                    // An imported group may already contain the same use
+                    // through a second branch of this dependency graph.
+                    if std::sync::Arc::ptr_eq(previous, &attr.origin) {
+                        continue;
+                    }
                     return Err(XmlError::validation(format!(
                         "Duplicate attribute use '{}' in attributeGroup '{}'",
                         attr.name, root.1

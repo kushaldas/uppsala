@@ -151,3 +151,39 @@ fn simple_content_assertions_see_the_supplied_default() {
         &[("<v/>", true), ("<v>9</v>", true), ("<v>1</v>", false)],
     );
 }
+
+/// Part 1 §3.13.4.1 includes assessed descendant defaults in the assertion
+/// context. The source DOM must remain unchanged, including across workers.
+#[test]
+fn parent_assertion_sees_descendant_defaults_and_explicit_overrides() {
+    let source = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:attribute name="status" default="ready"/>
+      <xs:element name="root"><xs:complexType><xs:sequence>
+        <xs:element name="child" maxOccurs="unbounded"><xs:complexType>
+          <xs:sequence><xs:element name="value" type="xs:int" default="7"/></xs:sequence>
+          <xs:attribute ref="status"/>
+        </xs:complexType></xs:element>
+      </xs:sequence>
+      <xs:assert test="count(child[@status = 'ready']) = count(child)"/>
+      <xs:assert test="count(child[value = 7]) = count(child)"/>
+      </xs:complexType></xs:element>
+    </xs:schema>"#;
+    let v = XsdValidator::from_schema(&parse(source).unwrap()).unwrap();
+    let xml = format!("<root>{}</root>", "<child><value/></child>".repeat(128));
+    let doc = parse(&xml).unwrap();
+    let errors = v.validate(&doc);
+    assert!(errors.is_empty(), "{errors:?}");
+    let child = doc.first_child(doc.document_element().unwrap()).unwrap();
+    assert_eq!(doc.get_attribute(child, "status"), None);
+    assert!(doc.text_content_deep(child).is_empty());
+    check(
+        source,
+        &[
+            (
+                "<root><child status='waiting'><value/></child></root>",
+                false,
+            ),
+            ("<root><child><value>8</value></child></root>", false),
+        ],
+    );
+}

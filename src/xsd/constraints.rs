@@ -54,7 +54,13 @@ impl XsdValidator {
                     IdentityUse::Definition(c) => {
                         // Model group expansion can visit one definition
                         // through several particles. Index the component once.
-                        identities.entry(&c.name).or_insert(c.as_ref());
+                        let previous = identities.entry(&c.name).or_insert(c.as_ref());
+                        if !std::sync::Arc::ptr_eq(&previous.origin, &c.origin) {
+                            return Err(XmlError::validation(format!(
+                                "Duplicate identity constraint '{}'",
+                                c.name.1
+                            )));
+                        }
                     }
                     IdentityUse::Reference(name, kind) => references.push((name, kind)),
                 }
@@ -140,17 +146,25 @@ impl XsdValidator {
             {
                 let kind = self.simple_value_kind(ty, self.resolve_type(ty));
                 let same = match &kind {
-                    Some((bt, _, item))
-                        if matches!(
-                            item.as_ref().unwrap_or(bt),
-                            BuiltInType::QName | BuiltInType::NOTATION
-                        ) =>
+                    Some(super::validation::SimpleValueKind {
+                        base: bt,
+                        item,
+                        union: None,
+                        ..
+                    }) if matches!(
+                        item.as_ref().unwrap_or(bt),
+                        BuiltInType::QName | BuiltInType::NOTATION
+                    ) =>
                     {
                         value.qnames == fixed.qnames
                     }
-                    _ => Self::fixed_value_matches(
+                    _ => self.fixed_value_matches(
                         doc,
-                        root,
+                        ValueContext {
+                            node: root,
+                            item: 0,
+                            fixed: Some(value),
+                        },
                         &value.text,
                         kind.as_ref(),
                         fixed,

@@ -273,3 +273,24 @@ fn invalid_constraint_expressions_fail_during_schema_construction() {
         );
     }
 }
+
+#[test]
+fn duration_keys_use_exact_calendar_months_and_elapsed_seconds() {
+    let v = schema("<xs:element name='r'><xs:complexType><xs:sequence>
+        <xs:element name='d' type='xs:duration' maxOccurs='unbounded'/>
+        </xs:sequence></xs:complexType><xs:unique name='k'><xs:selector xpath='d'/><xs:field xpath='.'/></xs:unique></xs:element>");
+    for (a, b, duplicate) in [
+        ("PT60S", "PT1M", true),
+        ("P1Y", "P12M", true),
+        ("P1M", "P30D", false),
+        ("-PT60.500S", "-PT1M0.5S", true),
+        ("-PT0S", "P0D", true),
+        ("PT1.000000000000000000001S", "PT1S", false),
+    ] {
+        check(
+            &v,
+            &format!("<r><d>{a}</d><d>{b}</d></r>"),
+            duplicate.then_some("duplicate value"),
+        );
+    }
+}

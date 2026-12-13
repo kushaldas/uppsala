@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::builtins::apply_whitespace_normalization;
+use super::builtins::{apply_whitespace_normalization, ValueContext};
 use super::types::{
     BuiltInType, EffectiveAttrs, IdentityConstraint, IdentityConstraintKind, IdentityUse, QNameKey,
     ValueConstraint, XsdValidator,
@@ -49,70 +49,106 @@ pub(super) enum AtomicKey {
     Other(std::mem::Discriminant<BuiltInType>, String),
 }
 
-fn typed_value(
-    doc: &Document,
-    node: NodeId,
-    text: &str,
-    kind: &SimpleValueKind,
-    supplied: Option<&ValueConstraint>,
-) -> Vec<AtomicKey> {
-    let (base, ws, item) = kind;
-    let normalized = apply_whitespace_normalization(text, ws);
-    let atomic = |(index, token): (usize, &str)| {
-        use BuiltInType::*;
-        let ty = item.as_ref().unwrap_or(base);
-        let other = |value| AtomicKey::Other(std::mem::discriminant(ty), value);
-        match ty {
-            Decimal | Integer | Long | Int | Short | Byte | NonNegativeInteger
-            | PositiveInteger | NonPositiveInteger | NegativeInteger | UnsignedLong
-            | UnsignedInt | UnsignedShort | UnsignedByte => {
-                AtomicKey::Decimal(idc_parse_decimal(token).unwrap_or_else(|| token.to_string()))
-            }
-            Boolean => AtomicKey::Boolean(matches!(token, "true" | "1")),
-            QName | NOTATION => {
-                let notation = matches!(ty, NOTATION);
-                if let Some(Some((ns, local))) = supplied.and_then(|v| v.qnames.get(index)) {
-                    return AtomicKey::Name(notation, ns.clone(), local.clone());
-                }
-                let resolver = build_resolver_for_node(doc, node);
-                let (ns, local) = match token.split_once(':') {
-                    Some((prefix, local)) => (resolver.resolve(prefix), local),
-                    None => (resolver.resolve_default(), token),
-                };
-                AtomicKey::Name(notation, ns.map(|s| s.to_string()), local.to_string())
-            }
-            String | NormalizedString | Token | Language | Name | NCName | NMTOKEN | ID | IDREF
-            | ENTITY | AnySimpleType => AtomicKey::Text(token.to_string()),
-            HexBinary => other(token.to_ascii_uppercase()),
-            Base64Binary => other(token.replace(' ', "")),
-            Float | Double => {
-                let value = if matches!(ty, Float) {
-                    token.parse::<f32>().map(f64::from)
-                } else {
-                    token.parse::<f64>()
-                };
-                other(match value {
-                    Ok(0.0) => "0".to_string(),
-                    Ok(n) => n.to_string(),
-                    Err(_) => token.to_string(),
-                })
-            }
-            _ => other(token.to_string()),
-        }
-    };
-    if item.is_some() {
-        normalized
-            .split(crate::parser::is_xml_whitespace)
-            .filter(|s| !s.is_empty())
-            .enumerate()
-            .map(atomic)
-            .collect()
-    } else {
-        vec![atomic((0, &normalized))]
-    }
-}
-
 impl XsdValidator {
+    /// Preserve the first successful member's value space, even for
+    /// different members of one list. A union member may itself be a list.
+    pub(super) fn typed_value(
+        &self,
+        doc: &Document,
+        context: ValueContext<'_>,
+        text: &str,
+        kind: &SimpleValueKind,
+    ) -> Option<Vec<AtomicKey>> {
+        let SimpleValueKind {
+            base,
+            ws,
+            item,
+            union,
+        } = kind;
+        let normalized = apply_whitespace_normalization(text, ws);
+        let ValueContext {
+            node,
+            fixed: supplied,
+            ..
+        } = context;
+        if let Some(members) = union {
+            let selected = |token: &str, context: ValueContext<'_>| {
+                let ty = self.validate_union(token, members, doc, context, &mut Vec::new())?;
+                let actual = self.simple_value_kind(ty, self.resolve_type(ty))?;
+                self.typed_value(doc, context, token, &actual)
+            };
+            if item.is_none() {
+                return selected(&normalized, context);
+            }
+            let mut keys = Vec::new();
+            for (index, token) in normalized.split_ascii_whitespace().enumerate() {
+                keys.extend(selected(
+                    token,
+                    ValueContext {
+                        item: index,
+                        ..context
+                    },
+                )?);
+            }
+            return Some(keys);
+        }
+        let atomic = |(index, token): (usize, &str)| {
+            use BuiltInType::*;
+            let ty = item.as_ref().unwrap_or(base);
+            let other = |value| AtomicKey::Other(std::mem::discriminant(ty), value);
+            match ty {
+                Decimal | Integer | Long | Int | Short | Byte | NonNegativeInteger
+                | PositiveInteger | NonPositiveInteger | NegativeInteger | UnsignedLong
+                | UnsignedInt | UnsignedShort | UnsignedByte => AtomicKey::Decimal(
+                    idc_parse_decimal(token).unwrap_or_else(|| token.to_string()),
+                ),
+                Boolean => AtomicKey::Boolean(matches!(token, "true" | "1")),
+                QName | NOTATION => {
+                    let notation = matches!(ty, NOTATION);
+                    if let Some(Some((ns, local))) = supplied.and_then(|v| v.qnames.get(index)) {
+                        return AtomicKey::Name(notation, ns.clone(), local.clone());
+                    }
+                    let resolver = build_resolver_for_node(doc, node);
+                    let (ns, local) = match token.split_once(':') {
+                        Some((prefix, local)) => (resolver.resolve(prefix), local),
+                        None => (resolver.resolve_default(), token),
+                    };
+                    AtomicKey::Name(notation, ns.map(|s| s.to_string()), local.to_string())
+                }
+                String | NormalizedString | Token | Language | Name | NCName | NMTOKEN | ID
+                | IDREF | ENTITY | AnySimpleType => AtomicKey::Text(token.to_string()),
+                Duration => {
+                    other(super::datetime::duration_key(token).unwrap_or_else(|| token.to_string()))
+                }
+                HexBinary => other(token.to_ascii_uppercase()),
+                Base64Binary => other(token.replace(' ', "")),
+                Float | Double => {
+                    let value = if matches!(ty, Float) {
+                        token.parse::<f32>().map(f64::from)
+                    } else {
+                        token.parse::<f64>()
+                    };
+                    other(match value {
+                        Ok(0.0) => "0".to_string(),
+                        Ok(n) => n.to_string(),
+                        Err(_) => token.to_string(),
+                    })
+                }
+                _ => other(token.to_string()),
+            }
+        };
+        Some(if item.is_some() {
+            normalized
+                .split(crate::parser::is_xml_whitespace)
+                .filter(|s| !s.is_empty())
+                .enumerate()
+                .map(atomic)
+                .collect()
+        } else {
+            vec![atomic((context.item, &normalized))]
+        })
+    }
+
     /// Build the node table bottom-up (§3.11.5). Two children exposing
     /// different nodes for one key make that entry ambiguous. A local
     /// binding takes precedence over any inherited entries.
@@ -284,9 +320,27 @@ impl XsdValidator {
                         continue;
                     }
                     if let Some(value) = element.supplied.as_deref() {
-                        typed_value(doc, owner, &value.text, kind, Some(value))
+                        self.typed_value(
+                            doc,
+                            ValueContext {
+                                node: owner,
+                                fixed: Some(value),
+                                item: 0,
+                            },
+                            &value.text,
+                            kind,
+                        )
                     } else {
-                        typed_value(doc, owner, &doc.text_content_deep(owner), kind, None)
+                        self.typed_value(
+                            doc,
+                            ValueContext {
+                                node: owner,
+                                fixed: None,
+                                item: 0,
+                            },
+                            &doc.text_content_deep(owner),
+                            kind,
+                        )
                     }
                 }
                 Match::Attribute(owner, ns, name) => {
@@ -308,13 +362,26 @@ impl XsdValidator {
                     if let Some(kind) = decl.and_then(|d| {
                         self.simple_value_kind(&d.type_ref, self.resolve_type(&d.type_ref))
                     }) {
-                        typed_value(doc, owner, value, &kind, supplied)
+                        self.typed_value(
+                            doc,
+                            ValueContext {
+                                node: owner,
+                                fixed: supplied,
+                                item: 0,
+                            },
+                            value,
+                            &kind,
+                        )
                     } else {
-                        vec![AtomicKey::Text(value.to_string())]
+                        Some(vec![AtomicKey::Text(value.to_string())])
                     }
                 }
             };
-            tuple.push(value);
+            // An invalid union value has no selected member. It cannot
+            // contribute a key equivalent to a valid empty list.
+            if let Some(value) = value {
+                tuple.push(value);
+            }
         }
         if tuple.len() == c.fields.len() {
             Ok(Some(tuple))

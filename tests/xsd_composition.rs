@@ -894,3 +894,115 @@ fn separate_schema_documents_cannot_redeclare_a_global_element() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn repeated_schema_paths_still_check_each_directives_namespace() {
+    let dir = mkdir_unique("repeat-directive");
+    fs::write(
+        dir.join("types.xsd"),
+        "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' targetNamespace='urn:t'/>",
+    )
+    .unwrap();
+    for (second, valid) in [
+        ("import namespace='urn:t'", true),
+        ("import namespace='urn:wrong'", false),
+        ("include", false),
+        ("redefine", false),
+    ] {
+        let schema = format!(
+            "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+            <xs:import namespace='urn:t' schemaLocation='types.xsd'/>
+            <xs:{second} schemaLocation='./types.xsd'/></xs:schema>"
+        );
+        assert_eq!(
+            XsdValidator::from_schema_with_base_path(&parse(&schema).unwrap(), Some(&dir)).is_ok(),
+            valid,
+            "{second}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn chameleon_xpath_defaults_follow_nested_includes() {
+    let dir = mkdir_unique("xpath-chameleon");
+    fs::write(
+        dir.join("inner.xsd"),
+        r###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+        xpathDefaultNamespace="##targetNamespace" elementFormDefault="qualified">
+        <xs:element name="r"><xs:complexType><xs:sequence>
+            <xs:element name="row" maxOccurs="unbounded"><xs:complexType><xs:sequence>
+                <xs:element name="value" type="xs:int"/>
+            </xs:sequence></xs:complexType></xs:element>
+        </xs:sequence>
+        <xs:assert test="count(row) = 2"/>
+        <xs:assert xpathDefaultNamespace="##local" test="count(row) = 0"/>
+        </xs:complexType>
+        <xs:key name="k"><xs:selector xpath="row"/><xs:field xpath="value"/></xs:key>
+        </xs:element>
+        <xs:element name="n"><xs:alternative test="self::n" type="xs:int"/></xs:element>
+    </xs:schema>"###,
+    )
+    .unwrap();
+    fs::write(dir.join("middle.xsd"), "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'><xs:include schemaLocation='inner.xsd'/></xs:schema>").unwrap();
+    let schema = parse("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' targetNamespace='urn:test'><xs:include schemaLocation='middle.xsd'/></xs:schema>").unwrap();
+    let v = XsdValidator::from_schema_with_base_path(&schema, Some(&dir)).unwrap();
+    for (xml, valid) in [
+        (
+            "<r xmlns='urn:test'><row><value>1</value></row><row><value>2</value></row></r>",
+            true,
+        ),
+        (
+            "<r xmlns='urn:test'><row><value>1</value></row><row><value>1</value></row></r>",
+            false,
+        ),
+        ("<n xmlns='urn:test'>bad</n>", false),
+        ("<n xmlns='urn:test'>2</n>", true),
+    ] {
+        let errors = v.validate(&parse(xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn identity_names_are_unique_across_included_documents() {
+    let dir = mkdir_unique("duplicate-keys");
+    for name in ["a", "b"] {
+        fs::write(dir.join(format!("{name}.xsd")), format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+            <xs:element name='{name}' type='xs:int'><xs:key name='k'><xs:selector xpath='.'/><xs:field xpath='.'/></xs:key></xs:element></xs:schema>")).unwrap();
+    }
+    let schema = parse("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'><xs:include schemaLocation='a.xsd'/><xs:include schemaLocation='b.xsd'/></xs:schema>").unwrap();
+    let error = XsdValidator::from_schema_with_base_path(&schema, Some(&dir))
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("Duplicate identity constraint"),
+        "{error}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn attribute_group_diamond_across_include_preserves_use_identity() {
+    let dir = mkdir_unique("shared-use");
+    fs::write(dir.join("base.xsd"), "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+        <xs:attributeGroup name='Shared'><xs:attribute name='code' use='required'/></xs:attributeGroup>
+        <xs:attributeGroup name='Left'><xs:attributeGroup ref='Shared'/></xs:attributeGroup>
+    </xs:schema>").unwrap();
+    let schema = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'><xs:include schemaLocation='base.xsd'/>
+        <xs:attributeGroup name='Both'><xs:attributeGroup ref='Left'/><xs:attributeGroup ref='Shared'/></xs:attributeGroup>
+        <xs:element name='r'><xs:complexType><xs:attributeGroup ref='Both'/></xs:complexType></xs:element>
+    </xs:schema>";
+    let v = XsdValidator::from_schema_with_base_path(&parse(schema).unwrap(), Some(&dir)).unwrap();
+    assert!(v.validate(&parse("<r code='a'/>").unwrap()).is_empty());
+    assert!(!v.validate(&parse("<r/>").unwrap()).is_empty());
+    let conflict = schema.replace(
+        "<xs:attributeGroup ref='Shared'/>",
+        "<xs:attribute name='code'/>",
+    );
+    assert!(
+        XsdValidator::from_schema_with_base_path(&parse(&conflict).unwrap(), Some(&dir)).is_err()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

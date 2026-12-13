@@ -262,7 +262,9 @@ fn test_simple_type_chain_shares_inherited_facets_without_quadratic_copying() {
         .types
         .values()
         .map(|td| match td {
-            TypeDef::Simple(st) => st.facets.len() + st.item_facets.len(),
+            TypeDef::Simple(st) => {
+                st.facets.len() + st.inline_item.as_ref().map_or(0, |item| item.facets.len())
+            }
             TypeDef::Complex(_) => 0,
         })
         .sum();
@@ -385,6 +387,7 @@ fn test_explicit_xsi_and_qualified_attribute_declarations_enforced() {
             "schemaLocation".to_string(),
         ),
         super::types::AttributeDecl {
+            origin: std::sync::Arc::new(()),
             name: "schemaLocation".to_string(),
             namespace: Some(super::XSI_NAMESPACE.to_string()),
             type_ref: super::types::TypeRef::BuiltIn(super::types::BuiltInType::Int),
@@ -1390,8 +1393,10 @@ fn test_validation_worker_spawn_failure_runs_unstarted_chunks_in_order() {
     let mut validator = XsdValidator::from_schema(&parse(xsd).unwrap()).unwrap();
 
     let mut xml = String::from("<root>\n");
-    for i in 0..320 {
-        match i % 19 {
+    // Exercise both sides of the 16K batch boundary and every chunk
+    // without computing line and column numbers for thousands of errors.
+    for i in 0..17_000 {
+        match i % 512 {
             0 => xml.push_str("<item id=\"bad\">1</item>\n"),
             5 => xml.push_str("<item>bad</item>\n"),
             _ => xml.push_str(&format!("<item id=\"{i}\">{i}</item>\n")),
@@ -1407,11 +1412,17 @@ fn test_validation_worker_spawn_failure_runs_unstarted_chunks_in_order() {
     validator.validation_threads = 4;
     for budget in [0usize, 1, 2, 3] {
         let batches_before = super::validation::PARALLEL_BATCHES.with(|c| c.get());
+        let spawned = super::validation::VALIDATION_SPAWNS.with(|c| c.get());
         let _guard = XsdSpawnBudgetGuard::new(budget);
         let got = validator.validate(&doc);
-        assert!(
-            super::validation::PARALLEL_BATCHES.with(|c| c.get()) > batches_before,
-            "budget={budget}: parallel batch path was not entered"
+        assert_eq!(
+            super::validation::PARALLEL_BATCHES.with(|c| c.get()) - batches_before,
+            2,
+            "budget={budget}: both batches must use the same team"
+        );
+        assert_eq!(
+            super::validation::VALIDATION_SPAWNS.with(|c| c.get()) - spawned,
+            budget
         );
         assert_eq!(
             got, expected,
@@ -2550,12 +2561,19 @@ fn long_sequence_runs_are_dispatched_in_bounded_batches() {
     let expected = validator.validate(&doc);
     assert_eq!(expected.len(), 110);
     validator.validation_threads = 4;
+    let spawned = super::validation::VALIDATION_SPAWNS.with(|c| c.get());
     let before = super::validation::PARALLEL_BATCHES.with(|c| c.get());
     assert_eq!(validator.validate(&doc), expected);
     // 40 000 items in batches of 16 384; the later run starts no team.
     assert_eq!(
         super::validation::PARALLEL_BATCHES.with(|c| c.get()),
         before + 3
+    );
+    // Three batches share one team. Counting successful spawns catches
+    // thread churn even when the validation output is identical.
+    assert_eq!(
+        super::validation::VALIDATION_SPAWNS.with(|c| c.get()),
+        spawned + 4
     );
 }
 
@@ -2748,6 +2766,7 @@ fn long_choices_bound_jobs_and_preserve_error_order_and_worker_budget() {
     let expected = validator.validate(&doc);
     assert_eq!(expected.len(), 104);
     validator.validation_threads = 4;
+    let spawned = super::validation::VALIDATION_SPAWNS.with(|c| c.get());
     let before = super::validation::PARALLEL_BATCHES.with(|c| c.get());
     assert_eq!(validator.validate(&doc), expected);
     let capacity = super::validation::CHOICE_JOB_CAPACITY.with(|c| c.get());
@@ -2755,6 +2774,12 @@ fn long_choices_bound_jobs_and_preserve_error_order_and_worker_budget() {
     assert_eq!(
         super::validation::PARALLEL_BATCHES.with(|c| c.get()),
         before + 3
+    );
+    // Three batches share one team. Counting successful spawns catches
+    // thread churn even when the validation output is identical.
+    assert_eq!(
+        super::validation::VALIDATION_SPAWNS.with(|c| c.get()),
+        spawned + 4
     );
 }
 

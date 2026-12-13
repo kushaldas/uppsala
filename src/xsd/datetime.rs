@@ -24,6 +24,16 @@ struct Duration<'a> {
     fraction: &'a str,
 }
 
+impl Duration<'_> {
+    fn month_digits(&self) -> impl Iterator<Item = u32> + '_ {
+        total_digits(self.months, [12, 1])
+    }
+
+    fn second_digits(&self) -> impl Iterator<Item = u32> + '_ {
+        total_digits(self.seconds, [86400, 3600, 60, 1])
+    }
+}
+
 /// Parse PnYnMnDTnHnMnS in order. Only seconds may have a fractional part.
 fn parse_duration(s: &str) -> Option<Duration<'_>> {
     fn digits(s: &str) -> bool {
@@ -85,9 +95,25 @@ pub(super) fn durations_equal(a: &str, b: &str) -> bool {
     };
     a.negative == b.negative
         && a.fraction == b.fraction
-        && total_digits(a.months, [12, 1]).eq(total_digits(b.months, [12, 1]))
-        && total_digits(a.seconds, [86400, 3600, 60, 1])
-            .eq(total_digits(b.seconds, [86400, 3600, 60, 1]))
+        && a.month_digits().eq(b.month_digits())
+        && a.second_digits().eq(b.second_digits())
+}
+
+/// Hashable counterpart of durations_equal. Digits are stored least
+/// significant first, with separators so months and seconds never mix.
+pub(super) fn duration_key(text: &str) -> Option<String> {
+    let d = parse_duration(text)?;
+    let mut key = String::new();
+    if d.negative {
+        key.push('-');
+    }
+    let digit = |n: u32| char::from(b'0' + n as u8);
+    key.extend(d.month_digits().map(digit));
+    key.push('/');
+    key.extend(d.second_digits().map(digit));
+    key.push('.');
+    key.push_str(d.fraction);
+    Some(key)
 }
 
 /// Yield the weighted sum from the units digit up, keeping only the carry.

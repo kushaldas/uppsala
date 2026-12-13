@@ -104,7 +104,12 @@ pub(super) fn check_document(doc: &Document, root: NodeId) -> XmlResult<()> {
             {
                 return Err(error("unexpected character content"));
             }
-            if let Some(e) = doc.element(child).filter(|e| is_xs_element(e)) {
+            if let Some(e) = doc.element(child) {
+                // Appendix A permits arbitrary element payloads under
+                // appinfo and documentation, handled above.
+                if !is_xs_element(e) {
+                    return Err(error("unexpected foreign element in schema content"));
+                }
                 pending.push((child, kind));
                 children.push(e);
             }

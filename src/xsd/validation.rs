@@ -142,6 +142,7 @@ fn validation_worker_threads() -> usize {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static VALIDATION_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Number of sibling batches validated on worker threads on this thread (test observability).
     pub(super) static PARALLEL_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Number of times sequence/choice matchers collected a child batch for
@@ -181,7 +182,10 @@ where
             ));
         }
     }
-    std::thread::Builder::new().spawn_scoped(scope, f)
+    let handle = std::thread::Builder::new().spawn_scoped(scope, f)?;
+    #[cfg(test)]
+    VALIDATION_SPAWNS.with(|c| c.set(c.get() + 1));
+    Ok(handle)
 }
 
 type ExpandedNameKey<'t> = (Option<&'t str>, &'t str);
@@ -197,8 +201,15 @@ struct ChoiceRun {
     spare: u64,
 }
 
-/// Built-in base type, whiteSpace mode, and list item type of a simple value.
-pub(super) type SimpleValueKind = (BuiltInType, WhiteSpaceHandling, Option<BuiltInType>);
+/// Union members are retained in schema order. An atomic member cannot
+/// be selected from a type alone, and each list item can select its own.
+#[derive(Clone)]
+pub(super) struct SimpleValueKind {
+    pub(super) base: BuiltInType,
+    pub(super) ws: WhiteSpaceHandling,
+    pub(super) item: Option<BuiltInType>,
+    pub(super) union: Option<Arc<Vec<TypeRef>>>,
+}
 
 /// Per-call context. Each worker returns its local bindings and assessed
 /// fields so identity constraints can span sibling batches.
@@ -210,6 +221,44 @@ struct ValidationState {
     /// Inheritable ancestor attributes in document order. Descending into a
     /// child pushes entries and returning truncates this stack (sic-inheritedAttrs).
     inherited: Vec<(QNameKey, String)>,
+}
+
+type Jobs<'a> = Vec<(NodeId, &'a ElementDecl)>;
+type ChunkResult = (Vec<ValidationError>, ValidationState);
+
+struct ValidationWorker<'a> {
+    send: std::sync::mpsc::Sender<Jobs<'a>>,
+    receive: std::sync::mpsc::Receiver<(Jobs<'a>, ChunkResult)>,
+    buffer: Jobs<'a>,
+}
+
+/// Only the first eligible sibling run can start workers. Dropping its
+/// senders ends their receive loops before the enclosing scope joins them.
+struct ValidationTeam<'scope, 'env> {
+    scope: Option<&'scope std::thread::Scope<'scope, 'env>>,
+    workers: Vec<ValidationWorker<'env>>,
+    active: bool,
+}
+
+fn with_validation_team<'env, T>(
+    enabled: bool,
+    run: impl for<'scope> FnOnce(&mut ValidationTeam<'scope, 'env>) -> T,
+) -> T {
+    if enabled {
+        std::thread::scope(|scope| {
+            run(&mut ValidationTeam {
+                scope: Some(scope),
+                workers: Vec::new(),
+                active: false,
+            })
+        })
+    } else {
+        run(&mut ValidationTeam {
+            scope: None,
+            workers: Vec::new(),
+            active: false,
+        })
+    }
 }
 
 /// XSD 1.1 Part 1 distinguishes registering a head (§3.3.6.1 clause 4)
@@ -270,6 +319,9 @@ impl XsdValidator {
                     cm_worklist.push(&ct.content);
                 }
             }
+            // Component checks also visit unused group declarations,
+            // including local defaults on their anonymous mixed types.
+            cm_worklist.extend(self.model_groups.values().map(|g| &g.content));
             for decl in self.elements.values() {
                 tr_worklist.push(&decl.type_ref);
                 tr_worklist.extend(decl.alternatives.iter().map(|alt| &alt.ty));
@@ -1229,9 +1281,71 @@ impl XsdValidator {
             .is_ok()
     }
 
+    /// §3.16.6.3 clause 2.2.4 also permits derivation through transitive
+    /// members of a union. A facet on the target or any intervening union
+    /// closes that path. Keep ordinary derivation available in either case.
+    fn check_xsi_type(
+        &self,
+        override_type: &XsiTypeResult<'_>,
+        decl: Option<&ElementDecl>,
+        selected: &TypeRef,
+        check: SubstitutionCheck,
+        first_step: Option<bool>,
+    ) -> Result<(), String> {
+        let result = self.check_direct_derivation(override_type, decl, selected, check, first_step);
+        if result.is_ok()
+            || decl.is_some_and(|d| {
+                if check == SubstitutionCheck::Affiliation {
+                    d.final_restriction
+                } else {
+                    d.block_restriction
+                }
+            })
+        {
+            return result;
+        }
+        let mut pending = vec![selected];
+        let mut seen = HashSet::new();
+        while let Some(ty) = pending.pop() {
+            let Some(TypeDef::Simple(st)) = self.resolve_type(ty) else {
+                continue;
+            };
+            if st.is_list || !seen.insert(std::ptr::from_ref(st)) {
+                continue;
+            }
+            let Some(members) = self.union_members(st) else {
+                continue;
+            };
+            let mut layer = st;
+            while layer.facets.is_empty() {
+                let Some(TypeDef::Simple(base)) = layer
+                    .base_type_ref
+                    .as_ref()
+                    .and_then(|name| self.types.get(name))
+                else {
+                    break;
+                };
+                layer = base;
+            }
+            if !layer.facets.is_empty() {
+                continue;
+            }
+            for member in members.iter() {
+                if self
+                    .check_direct_derivation(override_type, decl, member, check, first_step)
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                pending.push(member);
+            }
+        }
+        result
+    }
+
     /// Walk only the steps between the override and the declared type.
     /// Ancestors above the declaration do not participate in its block check.
-    fn check_xsi_type(
+    fn check_direct_derivation(
         &self,
         override_type: &XsiTypeResult<'_>,
         decl: Option<&ElementDecl>,
@@ -1803,9 +1917,13 @@ impl XsdValidator {
                 }
             } else {
                 with_element_text(doc, node, |text| {
-                    if !Self::fixed_value_matches(
+                    if !self.fixed_value_matches(
                         doc,
-                        node,
+                        ValueContext {
+                            node,
+                            fixed: None,
+                            item: 0,
+                        },
                         text,
                         actual.as_ref(),
                         fixed_value,
@@ -1873,7 +1991,12 @@ impl XsdValidator {
                     let item = st
                         .is_list
                         .then(|| st.item_type.clone().unwrap_or(BuiltInType::String));
-                    return Some((st.base.clone(), ws, item));
+                    return Some(SimpleValueKind {
+                        base: st.base.clone(),
+                        ws,
+                        item,
+                        union: self.union_members(st).cloned(),
+                    });
                 }
                 Some(TypeDef::Complex(ct)) => {
                     let ContentModel::SimpleContent(inner) = &ct.content else {
@@ -1898,7 +2021,12 @@ impl XsdValidator {
                         BuiltInType::ENTITIES => Some(BuiltInType::ENTITY),
                         _ => None,
                     };
-                    return Some((bt.clone(), whitespace_for_type(bt), item));
+                    return Some(SimpleValueKind {
+                        base: bt.clone(),
+                        ws: whitespace_for_type(bt),
+                        item,
+                        union: None,
+                    });
                 }
             }
         }
@@ -1909,8 +2037,9 @@ impl XsdValidator {
     /// describes the type the content was validated against and `declared`
     /// the type the fixed value was written for.
     pub(super) fn fixed_value_matches(
+        &self,
         doc: &Document,
-        node: NodeId,
+        context: ValueContext<'_>,
         text: &str,
         actual: Option<&SimpleValueKind>,
         fixed: &ValueConstraint,
@@ -1919,11 +2048,24 @@ impl XsdValidator {
         // Without a simple value on both sides only the text can be compared.
         // With one, equal text is not enough: the two sides may normalize
         // whitespace differently, or bind a prefix to different namespaces.
-        let (Some((_, text_ws, _)), Some((base, fixed_ws, item))) = (actual, declared) else {
+        let (Some(actual), Some(declared)) = (actual, declared) else {
             return text == fixed.text;
         };
-        let text = apply_whitespace_normalization(text, text_ws);
-        let fixed_text = apply_whitespace_normalization(&fixed.text, fixed_ws);
+        if actual.union.is_some() || declared.union.is_some() {
+            let expected = ValueContext {
+                fixed: Some(fixed),
+                ..context
+            };
+            return self
+                .typed_value(doc, context, text, actual)
+                .is_some_and(|value| {
+                    Some(value) == self.typed_value(doc, expected, &fixed.text, declared)
+                });
+        }
+        let node = context.node;
+        let (base, item) = (&declared.base, &declared.item);
+        let text = apply_whitespace_normalization(text, &actual.ws);
+        let fixed_text = apply_whitespace_normalization(&fixed.text, &declared.ws);
         fn tokens(s: &str) -> impl Iterator<Item = &str> {
             s.split(crate::parser::is_xml_whitespace)
                 .filter(|token| !token.is_empty())
@@ -2266,12 +2408,22 @@ impl XsdValidator {
             });
         }
 
+        // Assertions and identity fields both require the assessed values
+        // of descendants. Keep their per-node records until the outermost
+        // consumer finishes, including records returned by sibling workers.
+        let assertion_scope = cache.assertions.is_some() && state.identity.is_none();
+        if assertion_scope {
+            state.identity = Some(Box::default());
+        }
         if !nilled {
             self.validate_complex_body(doc, node, ct, cache, errors, supplied, state);
         }
         // cvc-complex-type clause 6 also applies to a nilled element.
-        if let Some(tests) = &cache.assertions {
-            self.validate_assertions(doc, node, tests, effective_attrs, supplied, errors);
+        if let (Some(tests), Some(scope)) = (&cache.assertions, &state.identity) {
+            self.validate_assertions(doc, node, tests, (effective_attrs, supplied), scope, errors);
+        }
+        if assertion_scope {
+            state.identity = None;
         }
     }
 
@@ -2562,112 +2714,103 @@ impl XsdValidator {
         None
     }
 
-    /// Flush one bounded batch in document order. Only the run that
-    /// started a worker team may reuse it for subsequent full-size batches.
-    /// A short serial batch may instead spend the budget in a descendant.
-    fn flush_matched_batch(
+    /// Handle one bounded chunk. An unstarted worker uses the same path
+    /// on the caller, including inherited attributes and identity records.
+    fn validate_chunk(
         &self,
         doc: &Document,
-        jobs: &mut Vec<(NodeId, &ElementDecl)>,
+        jobs: &[(NodeId, &ElementDecl)],
+        inherited: &[(QNameKey, String)],
+        collect_identity: bool,
+    ) -> ChunkResult {
+        let mut worker = ValidationState {
+            identity: collect_identity.then(Box::default),
+            inherited: inherited.to_vec(),
+            ..Default::default()
+        };
+        let mut errors = Vec::new();
+        for &(child, decl) in jobs {
+            self.validate_element_impl(doc, child, decl, &mut errors, &mut worker);
+        }
+        (errors, worker)
+    }
+
+    /// Keep a single scoped team for all batches in a run. At most one
+    /// chunk per worker is in flight, and the same buffers are recycled.
+    fn flush_matched_batch<'env>(
+        &'env self,
+        doc: &'env Document,
+        jobs: &mut Jobs<'env>,
         errors: &mut Vec<ValidationError>,
         state: &mut ValidationState,
-        owns_team: &mut bool,
+        team: &mut ValidationTeam<'_, 'env>,
     ) {
         if jobs.is_empty() {
             return;
         }
-        if jobs.len() < PARALLEL_VALIDATE_THRESHOLD {
+        if jobs.len() < PARALLEL_VALIDATE_THRESHOLD || !(team.active || state.parallel_available) {
             for (child, decl) in jobs.drain(..) {
-                self.validate_element_impl(doc, child, decl, errors, state);
-            }
-            return;
-        }
-
-        *owns_team |= std::mem::take(&mut state.parallel_available);
-        if *owns_team {
-            self.validate_matched_batch(doc, jobs, errors, state);
-        } else {
-            for &(child, decl) in jobs.iter() {
-                self.validate_element_impl(doc, child, decl, errors, state);
-            }
-        }
-        jobs.clear();
-    }
-
-    /// Validate one batch using the run's worker budget. Error ordering
-    /// matches sequential validation exactly.
-    fn validate_matched_batch(
-        &self,
-        doc: &Document,
-        jobs: &[(NodeId, &ElementDecl)],
-        errors: &mut Vec<ValidationError>,
-        state: &mut ValidationState,
-    ) {
-        let n_threads = self.effective_validation_threads();
-        if n_threads < 2 {
-            for &(child, decl) in jobs {
                 self.validate_element_impl(doc, child, decl, errors, state);
             }
             return;
         }
         #[cfg(test)]
         PARALLEL_BATCHES.with(|c| c.set(c.get() + 1));
-
-        type ChunkResult = (Vec<ValidationError>, ValidationState);
+        let n_threads = self.effective_validation_threads();
         let collect_identity = state.identity.is_some();
-        let process = |chunk: &[(NodeId, &ElementDecl)]| {
-            let mut worker = ValidationState {
-                identity: collect_identity.then(Box::default),
-                inherited: state.inherited.clone(),
-                ..Default::default()
-            };
-            let mut errors = Vec::new();
-            for &(child, decl) in chunk {
-                self.validate_element_impl(doc, child, decl, &mut errors, &mut worker);
-            }
-            (errors, worker)
-        };
-        enum ChunkTask<'scope, 'a> {
-            Spawned(std::thread::ScopedJoinHandle<'scope, ChunkResult>),
-            Local(&'a [(NodeId, &'a ElementDecl)]),
-        }
-
-        let chunk_size = jobs.len().div_ceil(n_threads);
-        let per_chunk: Vec<ChunkResult> = std::thread::scope(|s| {
-            let mut tasks: Vec<ChunkTask<'_, '_>> = Vec::with_capacity(n_threads);
-            let mut spawn_failed = false;
-            for chunk in jobs.chunks(chunk_size) {
-                if spawn_failed {
-                    tasks.push(ChunkTask::Local(chunk));
-                    continue;
-                }
-                match spawn_validation_worker(s, move || process(chunk)) {
-                    Ok(handle) => tasks.push(ChunkTask::Spawned(handle)),
-                    Err(_) => {
-                        spawn_failed = true;
-                        tasks.push(ChunkTask::Local(chunk));
+        if !team.active {
+            let scope = team.scope.expect("only a parallel run can queue jobs");
+            state.parallel_available = false;
+            team.active = true;
+            for _ in 0..n_threads.min(jobs.len()) {
+                let (send, input) = std::sync::mpsc::channel::<Jobs<'env>>();
+                let (output, receive) = std::sync::mpsc::channel();
+                let inherited = state.inherited.clone();
+                let spawned = spawn_validation_worker(scope, move || {
+                    while let Ok(chunk) = input.recv() {
+                        let result = self.validate_chunk(doc, &chunk, &inherited, collect_identity);
+                        if output.send((chunk, result)).is_err() {
+                            break;
+                        }
                     }
+                });
+                if spawned.is_err() {
+                    // Do not retry failed spawns on every subsequent batch.
+                    break;
                 }
+                team.workers.push(ValidationWorker {
+                    send,
+                    receive,
+                    buffer: Vec::new(),
+                });
             }
-            // Validate any chunks whose thread failed to spawn on the caller
-            // thread while started workers run, keeping errors in chunk order.
-            let local_results = tasks
-                .iter()
-                .map(|task| match task {
-                    ChunkTask::Local(chunk) => Some(process(chunk)),
-                    ChunkTask::Spawned(_) => None,
-                })
-                .collect::<Vec<_>>();
-            tasks
-                .into_iter()
-                .zip(local_results)
-                .map(|(task, local)| match task {
-                    ChunkTask::Spawned(h) => h.join().expect("XSD validation worker panicked"),
-                    ChunkTask::Local(_) => local.expect("local chunk already validated"),
-                })
-                .collect()
+        }
+        let size = jobs.len().div_ceil(n_threads);
+        let chunks = jobs.chunks(size);
+        for (worker, chunk) in team.workers.iter_mut().zip(chunks.clone()) {
+            worker.buffer.extend_from_slice(chunk);
+            worker
+                .send
+                .send(std::mem::take(&mut worker.buffer))
+                .expect("XSD validation worker exited");
+        }
+        // Unstarted chunks form a suffix. Run it concurrently with the
+        // worker prefix and merge both in document order.
+        let local: Vec<_> = chunks
+            .clone()
+            .skip(team.workers.len())
+            .map(|chunk| self.validate_chunk(doc, chunk, &state.inherited, collect_identity))
+            .collect();
+        let parallel = team.workers.iter_mut().take(chunks.len()).map(|worker| {
+            let (mut buffer, result) = worker
+                .receive
+                .recv()
+                .expect("XSD validation worker panicked");
+            buffer.clear();
+            worker.buffer = buffer;
+            result
         });
-        for (chunk_errs, worker) in per_chunk {
+        for (chunk_errs, worker) in parallel.chain(local) {
             state.ids.merge(worker.ids);
             if let (Some(scope), Some(chunk)) = (&mut state.identity, worker.identity) {
                 scope.elements.extend(chunk.elements);
@@ -2675,6 +2818,7 @@ impl XsdValidator {
             }
             errors.extend(chunk_errs);
         }
+        jobs.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2751,41 +2895,37 @@ impl XsdValidator {
                         if batch {
                             BATCH_COLLECTED.with(|c| c.set(c.get() + 1));
                         }
-                        // Whether this run started the validation's worker
-                        // team. Its later batches may then start one as well.
-                        let mut owns_team = false;
-                        while child_idx < children.len() && count < max {
-                            let child = children[child_idx];
-                            let Some((ns, _, local)) = doc.element_qname_parts(child) else {
-                                break;
-                            };
-                            let matched = if local == decl.name && ns == decl.namespace.as_deref() {
-                                decl
-                            } else if let Some(subst) =
-                                self.element_matches_with_substitution(local, ns, decl)
-                            {
-                                subst
-                            } else {
-                                break;
-                            };
-                            if batch {
-                                jobs.push((child, matched));
-                                if jobs.len() == PARALLEL_VALIDATE_MAX_BATCH {
-                                    self.flush_matched_batch(
-                                        doc,
-                                        &mut jobs,
-                                        errors,
-                                        state,
-                                        &mut owns_team,
-                                    );
+                        with_validation_team(batch, |team| {
+                            while child_idx < children.len() && count < max {
+                                let child = children[child_idx];
+                                let Some((ns, _, local)) = doc.element_qname_parts(child) else {
+                                    break;
+                                };
+                                let matched =
+                                    if local == decl.name && ns == decl.namespace.as_deref() {
+                                        decl
+                                    } else if let Some(subst) =
+                                        self.element_matches_with_substitution(local, ns, decl)
+                                    {
+                                        subst
+                                    } else {
+                                        break;
+                                    };
+                                if batch {
+                                    jobs.push((child, matched));
+                                    if jobs.len() == PARALLEL_VALIDATE_MAX_BATCH {
+                                        self.flush_matched_batch(
+                                            doc, &mut jobs, errors, state, team,
+                                        );
+                                    }
+                                } else {
+                                    self.validate_element_impl(doc, child, matched, errors, state);
                                 }
-                            } else {
-                                self.validate_element_impl(doc, child, matched, errors, state);
+                                count += 1;
+                                child_idx += 1;
                             }
-                            count += 1;
-                            child_idx += 1;
-                        }
-                        self.flush_matched_batch(doc, &mut jobs, errors, state, &mut owns_team);
+                            self.flush_matched_batch(doc, &mut jobs, errors, state, team);
+                        });
                         if count < particle.min_occurs {
                             if seq_reps >= compositor_min && child_idx == start_idx {
                                 break 'outer;
@@ -2926,7 +3066,67 @@ impl XsdValidator {
         if batch_elements {
             BATCH_COLLECTED.with(|c| c.set(c.get() + 1));
         }
-        let mut owns_team = false;
+        with_validation_team(batch_elements, |team| {
+            self.validate_choice_run(
+                doc,
+                children,
+                particles,
+                compositor_min,
+                max_reps,
+                parent,
+                errors,
+                state,
+                team,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_choice_run<'env>(
+        &'env self,
+        doc: &'env Document,
+        children: &[NodeId],
+        particles: &'env [Particle],
+        compositor_min: u64,
+        max_reps: u64,
+        parent: NodeId,
+        errors: &mut Vec<ValidationError>,
+        state: &mut ValidationState,
+        team: &mut ValidationTeam<'_, 'env>,
+    ) -> usize {
+        let batch_elements = team.scope.is_some();
+        // A competing wildcard can itself be nested in a group. Choose
+        // the branch whose first element matches before trying any wildcard.
+        let mut starts = Vec::new();
+        let mut elements = Vec::new();
+        let mut has_wildcard = false;
+        if particles
+            .iter()
+            .any(|p| !matches!(p.kind, ParticleKind::Element(_)))
+        {
+            for (index, p) in particles.iter().enumerate() {
+                super::attribution::first_terms(p, &mut starts);
+                for first in starts.drain(..) {
+                    match &first.kind {
+                        ParticleKind::Element(d) => elements.push((index, d)),
+                        ParticleKind::Any { .. } => has_wildcard = true,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        let preferred = |ns: Option<&str>, local: &str| {
+            if !has_wildcard {
+                return None;
+            }
+            elements.iter().find_map(|(index, d)| {
+                ((d.name == local && d.namespace.as_deref() == ns)
+                    || self
+                        .element_matches_with_substitution(local, ns, d)
+                        .is_some())
+                .then_some(*index)
+            })
+        };
         let mut jobs = Vec::new();
         let mut child_idx = 0;
         let mut choice_reps = 0u64;
@@ -2944,7 +3144,11 @@ impl XsdValidator {
 
             let mut matched_any = false;
 
-            for p in particles {
+            let selected = preferred(elem_ns, elem_local);
+            for (index, p) in particles.iter().enumerate() {
+                if selected.is_some_and(|i| i != index) {
+                    continue;
+                }
                 if matches!(p.max_occurs, MaxOccurs::Bounded(0)) {
                     continue;
                 }
@@ -2983,15 +3187,11 @@ impl XsdValidator {
                                 let Some(matched) = match_child(child) else {
                                     break;
                                 };
-                                if batch_elements && (state.parallel_available || owns_team) {
+                                if batch_elements && (state.parallel_available || team.active) {
                                     jobs.push((child, matched));
                                     if jobs.len() == PARALLEL_VALIDATE_MAX_BATCH {
                                         self.flush_matched_batch(
-                                            doc,
-                                            &mut jobs,
-                                            errors,
-                                            state,
-                                            &mut owns_team,
+                                            doc, &mut jobs, errors, state, team,
                                         );
                                     }
                                 } else {
@@ -3001,16 +3201,10 @@ impl XsdValidator {
                                 count += 1;
                             }
                             if count < p.min_occurs {
-                                self.flush_matched_batch(
-                                    doc,
-                                    &mut jobs,
-                                    errors,
-                                    state,
-                                    &mut owns_team,
-                                );
+                                self.flush_matched_batch(doc, &mut jobs, errors, state, team);
                                 // A structural error ends this run. Later matches
                                 // cannot reuse a budget spent before the error.
-                                owns_team = false;
+                                team.active = false;
                                 errors.push(ValidationError {
                                     message: format!(
                                         "Expected at least {} occurrence(s) of element '{}' in choice, found {}",
@@ -3074,56 +3268,49 @@ impl XsdValidator {
                         namespace_constraint,
                         process_contents,
                     } => {
-                        // cvc-accept (§3.9.4.3) gives an element priority
-                        // over a competing wildcard, even if the wildcard
-                        // is written first. Recheck at each choice boundary.
-                        let allows = |ns: Option<&str>, local: &str| {
-                            wildcard_allows_namespace(namespace_constraint, ns)
-                                && !particles.iter().any(|other| match &other.kind {
-                                    ParticleKind::Element(d) => {
-                                        (d.name == local && d.namespace.as_deref() == ns)
-                                            || self
-                                                .element_matches_with_substitution(local, ns, d)
-                                                .is_some()
-                                    }
-                                    _ => false,
-                                })
-                        };
-                        if allows(elem_ns, elem_local) {
+                        if wildcard_allows_namespace(namespace_constraint, elem_ns) {
                             let max = match p.max_occurs {
                                 MaxOccurs::Bounded(n) => n,
                                 MaxOccurs::Unbounded => u64::MAX,
                             };
+                            let remaining = max_reps - choice_reps;
+                            let mut matched = 0u64;
                             let run = Self::choice_run(
                                 &children[child_idx..],
                                 p.min_occurs,
                                 max,
-                                max_reps - choice_reps,
+                                remaining,
                                 |child| {
-                                    doc.element_qname_parts(child)
-                                        .is_some_and(|(cns, _, local)| allows(cns, local))
+                                    let Some((ns, _, local)) = doc.element_qname_parts(child)
+                                    else {
+                                        return false;
+                                    };
+                                    // cvc-accept (§3.9.4.3). The next element
+                                    // can compete only if the wildcard run so
+                                    // far can end and another choice can begin.
+                                    let reps = matched.div_ceil(max);
+                                    if !wildcard_allows_namespace(namespace_constraint, ns)
+                                        || (reps < remaining
+                                            && matched >= reps.saturating_mul(p.min_occurs)
+                                            && preferred(ns, local).is_some())
+                                    {
+                                        return false;
+                                    }
+                                    matched += 1;
+                                    true
                                 },
                             );
-                            let mut count = 0u64;
-                            while count < run.take {
-                                let child = children[child_idx];
-                                let Some((cns, _, local)) = doc.element_qname_parts(child) else {
-                                    break;
-                                };
-                                if allows(cns, local) {
-                                    self.validate_wildcard_element(
-                                        doc,
-                                        child,
-                                        process_contents,
-                                        errors,
-                                        state,
-                                    );
-                                    child_idx += 1;
-                                    count += 1;
-                                } else {
-                                    break;
-                                }
+                            let count = run.take;
+                            for &child in &children[child_idx..child_idx + count as usize] {
+                                self.validate_wildcard_element(
+                                    doc,
+                                    child,
+                                    process_contents,
+                                    errors,
+                                    state,
+                                );
                             }
+                            child_idx += count as usize;
                             if count < p.min_occurs {
                                 errors.push(ValidationError {
                                     message: format!(
@@ -3155,7 +3342,7 @@ impl XsdValidator {
         if batch_elements {
             CHOICE_JOB_CAPACITY.with(|c| c.set(jobs.capacity()));
         }
-        self.flush_matched_batch(doc, &mut jobs, errors, state, &mut owns_team);
+        self.flush_matched_batch(doc, &mut jobs, errors, state, team);
         if choice_reps.saturating_add(spare_reps) < compositor_min
             && !Self::choice_is_nullable(particles)
         {
@@ -3341,7 +3528,7 @@ impl XsdValidator {
 
     /// Resolution records the defining type, so inherited members require
     /// at most one lookup, regardless of restriction depth.
-    fn union_members<'a>(&'a self, st: &'a SimpleTypeDef) -> Option<&'a [TypeRef]> {
+    fn union_members<'a>(&'a self, st: &'a SimpleTypeDef) -> Option<&'a Arc<Vec<TypeRef>>> {
         match st.union_members.as_deref()? {
             UnionMembers::Local(members) => Some(members),
             UnionMembers::Named(key) => {
@@ -3360,40 +3547,101 @@ impl XsdValidator {
     /// form a DAG, so use a worklist and visit each definition at most
     /// once per token. A list member may itself have a union item type,
     /// but list items cannot transitively contain lists (§3.16.6.2).
-    fn validate_union(
-        &self,
+    pub(super) fn validate_union<'a>(
+        &'a self,
         text: &str,
-        members: &[TypeRef],
+        members: &'a [TypeRef],
         doc: &Document,
         context: ValueContext<'_>,
         errors: &mut Vec<ValidationError>,
-    ) {
-        let mut pending: Vec<_> = members.iter().rev().collect();
-        let mut seen = HashSet::new();
+    ) -> Option<&'a TypeRef> {
+        // A restriction has to select a member for both the candidate and
+        // each enumeration literal. Resolve those dependencies on the same
+        // stack, memoizing by member list and literal (including its QName
+        // bindings). Recursing through typed_value here would revisit the
+        // same subgraph exponentially on chains of restricted unions.
+        let mut pending = vec![(members, None::<&ValueConstraint>, 0usize)];
+        let mut selected = HashMap::new();
         let mut trial = Vec::new();
-        while let Some(member) = pending.pop() {
+        let literal_context = |v| ValueContext {
+            node: context.node,
+            fixed: Some(v),
+            item: 0,
+        };
+        let key = |ty: &TypeRef, value: &str, ctx| {
+            let kind = self.simple_value_kind(ty, self.resolve_type(ty))?;
+            self.typed_value(doc, ctx, value, &kind)
+        };
+        while let Some((group, literal, index)) = pending.pop() {
+            let group_key = (std::ptr::from_ref(group), literal);
+            let Some(member) = group.get(index) else {
+                selected.insert(group_key, None);
+                continue;
+            };
+            let next = (group, literal, index + 1);
+            let (value, ctx) = match literal {
+                Some(v) => (v.text.as_str(), literal_context(v)),
+                None => (text, context),
+            };
             trial.clear();
+            let mut matched = member;
             if let TypeRef::BuiltIn(bt) = member {
-                validate_builtin_value(text, bt, doc, context, &mut trial, self.lenient);
+                validate_builtin_value(value, bt, doc, ctx, &mut trial, self.lenient);
             } else if let Some(TypeDef::Simple(st)) = self.resolve_type(member) {
-                if !seen.insert(std::ptr::from_ref(st)) {
-                    continue;
-                }
                 if let Some(nested) = self.union_members(st).filter(|_| !st.is_list) {
-                    // A restriction of a union must pass its own facets
-                    // before any of the inherited members can match.
+                    let id = std::ptr::from_ref(nested.as_slice());
+                    let Some(&result) = selected.get(&(id, literal)) else {
+                        pending.push((group, literal, index));
+                        pending.push((nested, literal, 0));
+                        continue;
+                    };
+                    let Some(leaf) = result else {
+                        pending.push(next);
+                        continue;
+                    };
+                    matched = leaf;
+                    // The selected member is fixed before evaluating the
+                    // restriction. If it fails, try the next outer member.
                     let mut current = st;
+                    let mut allowed = true;
+                    // Suspend the parent while untried literals are resolved.
+                    let depth = pending.len();
                     loop {
                         for facet in &current.facets {
-                            validate_facet(
-                                text,
-                                facet,
-                                &current.base,
-                                doc,
-                                context,
-                                &mut trial,
-                                self.enforce_qname_length_facets,
-                            );
+                            if let Facet::Enumeration(values) = facet {
+                                let actual = key(leaf, value, ctx);
+                                let mut found = false;
+                                for v in values {
+                                    match selected.get(&(id, Some(v))) {
+                                        None => {
+                                            if pending.len() == depth {
+                                                pending.push((group, literal, index));
+                                            }
+                                            pending.push((nested, Some(v), 0));
+                                        }
+                                        Some(Some(ty))
+                                            if actual.is_some()
+                                                && key(ty, &v.text, literal_context(v))
+                                                    == actual =>
+                                        {
+                                            found = true;
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                allowed &= found;
+                            } else {
+                                validate_facet(
+                                    value,
+                                    facet,
+                                    &current.base,
+                                    doc,
+                                    ctx,
+                                    &mut trial,
+                                    self.enforce_qname_length_facets,
+                                );
+                            }
                         }
                         let Some(TypeDef::Simple(base)) = current
                             .base_type_ref
@@ -3404,17 +3652,27 @@ impl XsdValidator {
                         };
                         current = base;
                     }
-                    if trial.is_empty() {
-                        pending.extend(nested.iter().rev());
+                    if pending.len() != depth {
+                        continue;
                     }
-                    continue;
+                    if !allowed {
+                        pending.push(next);
+                        continue;
+                    }
+                } else {
+                    self.validate_simple_type_value(value, st, doc, ctx, &mut trial);
                 }
-                self.validate_simple_type_value(text, st, doc, context, &mut trial);
             } else {
+                pending.push(next);
                 continue;
             }
             if trial.is_empty() {
-                return;
+                if pending.is_empty() {
+                    return Some(matched);
+                }
+                selected.insert(group_key, Some(matched));
+            } else {
+                pending.push(next);
             }
         }
         errors.push(ValidationError {
@@ -3422,6 +3680,53 @@ impl XsdValidator {
             line: Some(doc.node_line(context.node)),
             column: Some(doc.node_column(context.node)),
         });
+        None
+    }
+
+    /// §3.16.4 compares enumeration members in the selected value
+    /// spaces. The order of member types matters for ambiguous literals.
+    fn union_enumeration(
+        &self,
+        text: &str,
+        facet: &Facet,
+        st: &SimpleTypeDef,
+        doc: &Document,
+        context: ValueContext<'_>,
+        errors: &mut Vec<ValidationError>,
+    ) -> bool {
+        let Facet::Enumeration(values) = facet else {
+            return false;
+        };
+        let Some(members) = self.union_members(st) else {
+            return false;
+        };
+        let kind = SimpleValueKind {
+            base: st.base.clone(),
+            ws: WhiteSpaceHandling::Collapse,
+            item: st.item_type.clone(),
+            union: Some(Arc::clone(members)),
+        };
+        let found = self
+            .typed_value(doc, context, text, &kind)
+            .is_some_and(|actual| {
+                values.iter().any(|v| {
+                    let expected = ValueContext {
+                        node: context.node,
+                        fixed: Some(v),
+                        item: 0,
+                    };
+                    self.typed_value(doc, expected, &v.text, &kind)
+                        .is_some_and(|key| key == actual)
+                })
+            });
+        if !found {
+            errors.push(ValidationError {
+                message: format!("'{text}' is not one of the allowed union values"),
+                line: Some(doc.node_line(context.node)),
+                column: Some(doc.node_column(context.node)),
+            });
+        }
+        true
     }
 
     /// Validate a value string against a simple type definition, walking
@@ -3521,10 +3826,15 @@ impl XsdValidator {
                 // than re-walking for every list item.
                 let mut item_ref_chain: Vec<&SimpleTypeDef> = Vec::new();
                 for layer in chain.iter().rev() {
-                    if let Some(ref item_key) = layer.item_type_ref {
-                        let Some(TypeDef::Simple(item_st)) = self.types.get(item_key) else {
-                            continue;
-                        };
+                    let named =
+                        layer
+                            .item_type_ref
+                            .as_ref()
+                            .and_then(|key| match self.types.get(key) {
+                                Some(TypeDef::Simple(item)) => Some(item),
+                                _ => None,
+                            });
+                    if let Some(item_st) = layer.inline_item.as_deref().or(named) {
                         let mut item_cur = item_st;
                         let mut item_chain: Vec<&SimpleTypeDef> = Vec::new();
                         let mut item_steps = 0usize;
@@ -3559,20 +3869,10 @@ impl XsdValidator {
                     // Validate facets inherited from named itemType chains
                     for item_layer in &item_ref_chain {
                         for facet in &item_layer.facets {
-                            validate_facet(
-                                item,
-                                facet,
-                                item_bt,
-                                doc,
-                                context,
-                                errors,
-                                self.enforce_qname_length_facets,
-                            );
-                        }
-                    }
-                    // Validate inline item facets declared directly on `<xs:list><xs:simpleType>`
-                    for layer in chain.iter().rev() {
-                        for facet in &layer.item_facets {
+                            if self.union_enumeration(item, facet, item_layer, doc, context, errors)
+                            {
+                                continue;
+                            }
                             validate_facet(
                                 item,
                                 facet,
@@ -3590,6 +3890,9 @@ impl XsdValidator {
             // Validate list-level facets (length counts items, not chars)
             for layer in chain.iter().rev() {
                 for facet in &layer.facets {
+                    if self.union_enumeration(text, facet, st, doc, context, errors) {
+                        continue;
+                    }
                     validate_list_facet(&items, facet, text, doc, context.node, errors);
                 }
             }
@@ -3603,6 +3906,9 @@ impl XsdValidator {
             // Validate facets in base-to-derived order
             for layer in chain.iter().rev() {
                 for facet in &layer.facets {
+                    if self.union_enumeration(text, facet, st, doc, context, errors) {
+                        continue;
+                    }
                     validate_facet(
                         text,
                         facet,
@@ -3622,8 +3928,8 @@ impl XsdValidator {
         let base = match def {
             Some(TypeDef::Simple(st)) => st.item_type.as_ref().unwrap_or(&st.base),
             Some(TypeDef::Complex(ct)) if matches!(ct.content, ContentModel::SimpleContent(_)) => {
-                let (base, _, item) = self.simple_value_kind(ty, def)?;
-                let base = item.unwrap_or(base);
+                let kind = self.simple_value_kind(ty, def)?;
+                let base = kind.item.unwrap_or(kind.base);
                 return matches!(
                     base,
                     BuiltInType::ID | BuiltInType::IDREF | BuiltInType::IDREFS
@@ -3702,9 +4008,13 @@ impl XsdValidator {
             .filter(|v| v.is_fixed)
         {
             let kind = self.simple_value_kind(ty, self.resolve_type(ty));
-            if !Self::fixed_value_matches(
+            if !self.fixed_value_matches(
                 doc,
-                node,
+                ValueContext {
+                    node,
+                    fixed: None,
+                    item: 0,
+                },
                 value,
                 kind.as_ref(),
                 constraint,

@@ -240,3 +240,69 @@ fn direct_choice_prefers_element_to_earlier_wildcard() {
         root("<xs:choice><xs:element ref='h'/><xs:element ref='m'/></xs:choice>")
     ));
 }
+
+#[test]
+fn disabled_particles_leave_no_explicit_extension_content() {
+    let schema = "<xs:complexType name='A'><xs:all><xs:element name='a'/></xs:all></xs:complexType>
+        <xs:complexType name='B'><xs:complexContent><xs:extension base='A'><xs:sequence>
+        <xs:element name='x' minOccurs='0' maxOccurs='0'/></xs:sequence></xs:extension></xs:complexContent></xs:complexType>
+        <xs:element name='r' type='B'/>";
+    check(schema, &[("<a/>", true), ("", false), ("<a/><x/>", false)]);
+    check(
+        &root("<xs:choice><xs:element name='x' minOccurs='0' maxOccurs='0'/></xs:choice>"),
+        &[("", false)],
+    );
+}
+
+#[test]
+fn nested_first_terms_compete_through_nullable_prefixes_only() {
+    for prefix in [
+        "",
+        "<xs:element name='opt' minOccurs='0'/>",
+        "<xs:choice minOccurs='0'><xs:element name='opt'/></xs:choice>",
+    ] {
+        reject(&root(&format!(
+            "<xs:choice>
+          <xs:sequence>{prefix}<xs:element name='x'/><xs:element name='a'/></xs:sequence>
+          <xs:sequence><xs:element name='x'/><xs:element name='b'/></xs:sequence>
+        </xs:choice>"
+        )));
+    }
+    reject(&root(
+        "<xs:choice><xs:sequence><xs:any/></xs:sequence><xs:any namespace='##local'/></xs:choice>",
+    ));
+    check(
+        &root(
+            "<xs:choice><xs:sequence><xs:element name='a'/><xs:element name='x'/></xs:sequence>
+        <xs:sequence><xs:element name='b'/><xs:element name='x'/></xs:sequence></xs:choice>",
+        ),
+        &[("<a/><x/>", true), ("<b/><x/>", true)],
+    );
+}
+
+/// §3.9.4.3 gives an element priority even when a group intervenes.
+/// A skip wildcard would otherwise hide the invalid integer.
+#[test]
+fn nested_element_takes_precedence_over_a_skip_wildcard() {
+    check(
+        &root(
+            "<xs:choice><xs:any processContents='skip'/>
+            <xs:sequence><xs:element name='x' type='xs:int'/></xs:sequence>
+        </xs:choice>",
+        ),
+        &[("<x>bad</x>", false), ("<x>5</x>", true), ("<y/>", true)],
+    );
+}
+
+#[test]
+fn wildcard_precedence_applies_only_at_reachable_choice_boundaries() {
+    check(&root("<xs:choice maxOccurs='unbounded'>
+        <xs:any processContents='skip' minOccurs='2' maxOccurs='3'/>
+        <xs:sequence><xs:element name='opt' minOccurs='0'/><xs:element name='x' type='xs:int'/></xs:sequence>
+    </xs:choice>"), &[
+        ("<x>bad</x>", false), ("<x>5</x>", true),
+        ("<y/><x/>", true), ("<y/><z/><x/>", false), ("<y/><z/><x>5</x>", true),
+    ]);
+    check(&root("<xs:choice><xs:any processContents='skip' maxOccurs='2'/><xs:element name='x' type='xs:int'/></xs:choice>"),
+        &[("<y/><x/>", true), ("<x/>", false)]);
+}

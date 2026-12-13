@@ -1959,28 +1959,24 @@ impl<'a> CompactTree<'a> {
         let src_root = src.nodes[src_id];
         let dst_base = self.nodes.len();
 
-        // Remap `src.namespaces` -> `self.namespaces` once (zero-alloc on hit!).
-        let mut ns_map_arr = [0u16; 32];
-        let mut ns_map_vec: Vec<u16> = Vec::new();
-        let ns_count = src.namespaces.len();
-        let ns_map: &[u16] = if ns_count <= ns_map_arr.len() {
-            for (i, uri) in src.namespaces.iter().enumerate() {
-                ns_map_arr[i] = self.intern_namespace_str_cached(uri.as_ref(), &mut ns_cache)?;
-            }
-            &ns_map_arr[..ns_count]
-        } else {
-            ns_map_vec.reserve(ns_count);
-            for uri in &src.namespaces {
-                ns_map_vec.push(self.intern_namespace_str_cached(uri.as_ref(), &mut ns_cache)?);
-            }
-            &ns_map_vec
-        };
-        let remap_ns = |id: u16| -> u16 {
+        // A small subtree can use just one URI out of thousands in the
+        // source. Cache only IDs encountered during the copy, keeping the
+        // common low IDs on the stack. NS_NONE is never an interned ID.
+        let mut low = [NS_NONE; 32];
+        let mut high = crate::fasthash::FastHashMap::default();
+        let mut remap_ns = |dst: &mut Self, id: u16, cache: &mut Option<&mut NsInternCache>| {
             if id == NS_NONE {
-                NS_NONE
-            } else {
-                ns_map[id as usize]
+                return Some(NS_NONE);
             }
+            let slot = if let Some(slot) = low.get_mut(id as usize) {
+                slot
+            } else {
+                high.entry(id).or_insert(NS_NONE)
+            };
+            if *slot == NS_NONE {
+                *slot = dst.intern_namespace_str_cached(&src.namespaces[id as usize], cache)?;
+            }
+            Some(*slot)
         };
 
         // Determine if we can bulk-copy a single contiguous string slice.
@@ -2150,7 +2146,8 @@ impl<'a> CompactTree<'a> {
                             let meta = if ns == NS_NONE {
                                 sa.meta
                             } else {
-                                (sa.meta & 0x000F_FFFF) | ((ns_map[ns as usize] as u32) << 20)
+                                (sa.meta & 0x000F_FFFF)
+                                    | ((remap_ns(self, ns, &mut ns_cache)? as u32) << 20)
                             };
                             self.attrs.push(CompactAttr {
                                 name_start: a_name_start,
@@ -2189,10 +2186,11 @@ impl<'a> CompactTree<'a> {
                                                 d.prefix_in(src_input, &src.owned_strings),
                                             )? | NS_PREFIX_OWNED_BIT
                                         };
+                                        let mapped_ns = remap_ns(self, d.ns_id, &mut ns_cache)?;
                                         self.ns_decls.push(CompactNsDecl {
                                             prefix_start: pstart,
                                             prefix_len: d.prefix_len,
-                                            ns_id: remap_ns(d.ns_id),
+                                            ns_id: mapped_ns,
                                             _pad: 0,
                                         });
                                     }
@@ -2232,10 +2230,11 @@ impl<'a> CompactTree<'a> {
                                 });
                             }
                         }
+                        let mapped_ns = remap_ns(self, sn.ns_id, &mut ns_cache)?;
                         self.nodes.push(CompactNode {
                             kind: KIND_ELEMENT,
                             flags,
-                            ns_id: remap_ns(sn.ns_id),
+                            ns_id: mapped_ns,
                             parent,
                             first_child,
                             last_child,
@@ -2355,7 +2354,8 @@ impl<'a> CompactTree<'a> {
                             let meta = if ns == NS_NONE {
                                 sa.meta
                             } else {
-                                (sa.meta & 0x000F_FFFF) | ((ns_map[ns as usize] as u32) << 20)
+                                (sa.meta & 0x000F_FFFF)
+                                    | ((remap_ns(self, ns, &mut ns_cache)? as u32) << 20)
                             };
                             self.attrs.push(CompactAttr {
                                 name_start: a_name_start,
@@ -2397,10 +2397,11 @@ impl<'a> CompactTree<'a> {
                                                 d.prefix_in(src_input, &src.owned_strings),
                                             )? | NS_PREFIX_OWNED_BIT
                                         };
+                                        let mapped_ns = remap_ns(self, d.ns_id, &mut ns_cache)?;
                                         self.ns_decls.push(CompactNsDecl {
                                             prefix_start: pstart,
                                             prefix_len: d.prefix_len,
-                                            ns_id: remap_ns(d.ns_id),
+                                            ns_id: mapped_ns,
                                             _pad: 0,
                                         });
                                     }
@@ -2440,10 +2441,11 @@ impl<'a> CompactTree<'a> {
                                 });
                             }
                         }
+                        let mapped_ns = remap_ns(self, sn.ns_id, &mut ns_cache)?;
                         self.nodes.push(CompactNode {
                             kind: KIND_ELEMENT,
                             flags,
-                            ns_id: remap_ns(sn.ns_id),
+                            ns_id: mapped_ns,
                             parent,
                             first_child,
                             last_child,
@@ -2567,13 +2569,14 @@ impl<'a> CompactTree<'a> {
                             )?;
                             let v = sa.value_str(src_input, &src.owned_strings, src.edit_str());
                             let a_val_off = push_owned(&mut self.owned_strings, v)?;
+                            let mapped_ns = remap_ns(self, sa.ns_id(), &mut ns_cache)?;
                             self.attrs.push(CompactAttr::new(
                                 a_name_off | ATTR_NAME_OWNED_BIT,
                                 sa.name_len(),
                                 sa.colon_off(),
                                 a_val_off,
                                 (v.len() as u32) | VAL_OWNED_BIT,
-                                remap_ns(sa.ns_id()),
+                                mapped_ns,
                             ));
                         }
                         let mut flags = FLAG_NAME_OWNED | (sn.flags & FLAG_HAS_CONTENT_CHILD);
@@ -2602,10 +2605,11 @@ impl<'a> CompactTree<'a> {
                                                 d.prefix_in(src_input, &src.owned_strings),
                                             )? | NS_PREFIX_OWNED_BIT
                                         };
+                                        let mapped_ns = remap_ns(self, d.ns_id, &mut ns_cache)?;
                                         self.ns_decls.push(CompactNsDecl {
                                             prefix_start: pstart,
                                             prefix_len: d.prefix_len,
-                                            ns_id: remap_ns(d.ns_id),
+                                            ns_id: mapped_ns,
                                             _pad: 0,
                                         });
                                     }
@@ -2645,10 +2649,11 @@ impl<'a> CompactTree<'a> {
                                 });
                             }
                         }
+                        let mapped_ns = remap_ns(self, sn.ns_id, &mut ns_cache)?;
                         self.nodes.push(CompactNode {
                             kind: KIND_ELEMENT,
                             flags,
-                            ns_id: remap_ns(sn.ns_id),
+                            ns_id: mapped_ns,
                             parent,
                             first_child,
                             last_child,

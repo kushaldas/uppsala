@@ -8929,6 +8929,37 @@ mod dom_tests {
     }
 
     #[test]
+    fn small_compact_import_interns_only_namespaces_used_by_the_subtree() {
+        let mut xml = String::from("<r>");
+        for i in 0..128 {
+            xml.push_str(&format!(r#"<p:x xmlns:p="urn:{i}"/>"#));
+        }
+        xml.push_str(
+            r#"<p:leaf xmlns:p="urn:127" xmlns:q="urn:attr" q:a="v" xmlns:u="urn:decl"/></r>"#,
+        );
+        let src = Parser::new().parse(&xml).unwrap();
+        let leaf = src
+            .children_iter(src.document_element().unwrap())
+            .last()
+            .unwrap();
+        let mut dst = Document::create_compact_root_element("agg", None, None, &[]);
+        let root = dst.document_element().unwrap();
+        let before = compact_tree(&dst).namespaces.len();
+        let mut cache = CompactImportCache::default();
+        for _ in 0..2 {
+            let copy = dst
+                .import_subtree_with_ns_cached(&src, leaf, true, Some(root), &mut cache)
+                .unwrap();
+            assert_eq!(dst.element_qname_parts(copy).unwrap().0, Some("urn:127"));
+            assert_eq!(
+                dst.get_attribute_exact(copy, Some("urn:attr"), "a"),
+                Some("v")
+            );
+            assert_eq!(compact_tree(&dst).namespaces.len(), before + 3);
+        }
+    }
+
+    #[test]
     fn compact_attribute_edit_region_never_reclaims_imported_strings() {
         // Strings appended by an import after attribute edits are not part of
         // the edit region: later edits must not truncate or overwrite them.

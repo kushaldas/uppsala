@@ -1212,40 +1212,36 @@ fn xsd_schema_root_must_be_xs_schema() {
 }
 
 #[test]
-fn xsd_ignores_non_xs_children_with_xs_or_xsd_prefix() {
-    // `xs:` / `xsd:` prefixes bound to a foreign namespace must not be treated
-    // as XSD schema elements, facets, or built-in type references.
+fn xsd_rejects_foreign_children_even_with_xs_or_xsd_prefix() {
+    // The schema grammar uses expanded names, including for facets.
+    for child in [
+        r#"<xs:element name="fake" type="s:string"/>"#,
+        r#"<xsd:element name="fake2" type="s:string"/>"#,
+        r#"<s:simpleType name="T"><s:restriction base="s:string">
+             <xs:maxLength value="1"/>
+           </s:restriction></s:simpleType>"#,
+    ] {
+        let xml = format!(
+            r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema"
+                     xmlns:xs="http://example.com" xmlns:xsd="http://example.com">
+                     {child}</s:schema>"#
+        );
+        assert!(
+            uppsala::XsdValidator::from_schema(&parse(&xml).unwrap()).is_err(),
+            "{child}"
+        );
+    }
+}
+
+#[test]
+fn xsd_resolves_type_references_by_namespace() {
     let schema = parse(
-        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema"
-                     xmlns:xs="http://example.com"
-                     xmlns:xsd="http://example.com">
-             <xs:element name="fake" type="s:string"/>
-             <xsd:element name="fake2" type="s:string"/>
-             <s:element name="item">
-               <s:simpleType>
-                 <s:restriction base="s:string">
-                   <xs:maxLength value="1"/>
-                 </s:restriction>
-               </s:simpleType>
-             </s:element>
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema" xmlns:xs="http://example.com">
              <s:element name="foreignTyped" type="xs:string"/>
            </s:schema>"#,
     )
     .unwrap();
     let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
-
-    // Foreign `<xs:element>` / `<xsd:element>` were ignored, not registered.
-    assert!(!validator
-        .validate(&parse("<fake>a</fake>").unwrap())
-        .is_empty());
-    assert!(!validator
-        .validate(&parse("<fake2>a</fake2>").unwrap())
-        .is_empty());
-
-    // Foreign `<xs:maxLength value="1"/>` was ignored, so longer strings pass.
-    assert!(validator
-        .validate(&parse("<item>longer</item>").unwrap())
-        .is_empty());
 
     // `type="xs:string"` resolves to `{http://example.com}string`, not built-in string.
     let errors = validator.validate(&parse("<foreignTyped>hello</foreignTyped>").unwrap());

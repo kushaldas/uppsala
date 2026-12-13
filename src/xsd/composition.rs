@@ -20,7 +20,7 @@
 //! 5. **`reresolve_types_after_redefine`** updates complex types whose
 //!    group or attributeGroup references may have changed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -62,10 +62,12 @@ const REDEFINE_BASE_NAMESPACE: &str = "\0uppsala:redefine-base";
 /// State carried through recursive schema composition to detect cycles
 /// and enforce depth limits.
 pub(super) struct CompositionState {
-    /// Canonicalized absolute paths that have already been loaded during
-    /// this `from_schema_with_base_path` call. Reloads short-circuit so
-    /// `a.xsd` including `b.xsd` including `a.xsd` terminates cleanly.
-    pub(super) visited: HashSet<PathBuf>,
+    /// Record the declared target before descending into dependencies.
+    /// A repeated directive still has to agree with the original document
+    /// even when its components have already been merged (§§4.2.3, 4.2.6).
+    targets: HashMap<PathBuf, Option<String>>,
+    /// Effective namespace passed down through nested chameleon includes.
+    inherited_target: Option<String>,
     /// Current recursion depth. Incremented on each external schema
     /// build; errors out when it reaches [`MAX_INCLUDE_DEPTH`].
     pub(super) depth: u8,
@@ -103,17 +105,10 @@ fn file_identity(_metadata: &fs::Metadata) -> Option<FileIdentity> {
 }
 
 impl CompositionState {
-    /// Fresh state, seeded with the top-level schema's canonical path so
-    /// the very first include won't try to re-load the outer document.
-    pub(super) fn new(base_path: Option<&Path>) -> Self {
-        let mut visited = HashSet::new();
-        if let Some(p) = base_path {
-            if let Ok(c) = p.canonicalize() {
-                visited.insert(c);
-            }
-        }
+    pub(super) fn new() -> Self {
         CompositionState {
-            visited,
+            targets: HashMap::new(),
+            inherited_target: None,
             depth: 0,
             next_redefine_id: 0,
         }
@@ -121,7 +116,7 @@ impl CompositionState {
 }
 
 /// Resolve a `schemaLocation` attribute to a filesystem path, applying
-/// F-10 containment, F-11 cycle detection, and the first half of the
+/// F-10 containment and the first half of the
 /// F-12 TOCTOU defense.
 ///
 /// Returns:
@@ -129,9 +124,8 @@ impl CompositionState {
 ///   not directly. The path has been canonicalized and paired with the file
 ///   identity observed during resolution so the read side can detect a later
 ///   symlink swap before trusting bytes from the opened handle.
-/// * `Ok(None)` — silent-skip: either the target doesn't exist (matches
-///   pre-fix behaviour for relative `schemaLocation` typos) or the file
-///   was already loaded earlier in this build (cycle short-circuit).
+/// * `Ok(None)` skips an unavailable location. Repeated paths still go
+///   through the caller's target namespace check before being skipped.
 /// * `Err(...)` — reject: the target escapes the schema's base directory,
 ///   or the attribute value is an absolute URI with a scheme we don't
 ///   support (`http://`, `ftp://`, ...).
@@ -139,7 +133,6 @@ fn resolve_include_path(
     schema_location: &str,
     base_dir: Option<&Path>,
     canonical_base: Option<&Path>,
-    state: &mut CompositionState,
     kind: &str,
 ) -> XmlResult<Option<ResolvedSchemaPath>> {
     let resolved_path = match base_dir {
@@ -170,13 +163,6 @@ fn resolve_include_path(
             return Ok(None);
         }
         _ => {}
-    }
-
-    // F-11 cycle detection keyed on the canonical path.
-    if let Some(ref c) = canonical {
-        if !state.visited.insert(c.clone()) {
-            return Ok(None);
-        }
     }
 
     let path = canonical.unwrap_or(resolved_path);
@@ -214,6 +200,37 @@ fn read_resolved_schema(
     }
 }
 
+/// Bind ##targetNamespace on the private included document before
+/// compiling any XPath (assertions, alternatives, selectors and fields).
+/// Other defaults, especially ##local, retain their original meaning.
+fn bind_chameleon_xpath(doc: &mut Document, target: &str) {
+    for node in doc.descendants(doc.root()) {
+        if doc.element(node).is_some_and(|e| {
+            is_xs_element(e)
+                && e.schema_attribute("xpathDefaultNamespace") == Some("##targetNamespace")
+        }) {
+            doc.element_mut(node).unwrap().set_attribute(
+                crate::dom::QName::local("xpathDefaultNamespace"),
+                target.to_owned().into(),
+            );
+        }
+    }
+}
+
+fn check_target(
+    kind: &str,
+    location: &str,
+    declared: Option<&str>,
+    expected: Option<&str>,
+) -> XmlResult<()> {
+    if declared != expected && (kind == "import" || declared.is_some()) {
+        return Err(XmlError::validation(format!(
+            "{kind} schema '{location}' has a different targetNamespace (expected {expected:?}, found {declared:?})"
+        )));
+    }
+    Ok(())
+}
+
 /// Process `xs:include`, `xs:redefine`, and `xs:import` elements in a schema
 /// document, loading external schemas and merging their declarations into the
 /// validator.
@@ -236,6 +253,19 @@ pub(super) fn process_schema_composition(
             MAX_INCLUDE_DEPTH
         )));
     }
+
+    if let Some(path) = base_path
+        .filter(|p| p.is_file())
+        .and_then(|p| p.canonicalize().ok())
+    {
+        state
+            .targets
+            .insert(path, validator.target_namespace.clone());
+    }
+    let effective_target = validator
+        .target_namespace
+        .clone()
+        .or_else(|| state.inherited_target.clone());
 
     // `base_path` is either the schema *directory* or the schema *file*:
     //   * the public entry (`from_file`, and the etree `XMLSchema(file=...)`
@@ -316,13 +346,21 @@ pub(super) fn process_schema_composition(
                         schema_location,
                         base_dir.as_deref(),
                         canonical_base.as_deref(),
-                        state,
                         kind,
                     )? {
                         Some(p) => p,
                         None => continue,
                     };
 
+                    if let Some(target) = state.targets.get(&resolved_schema.path) {
+                        check_target(
+                            kind,
+                            schema_location,
+                            target.as_deref(),
+                            effective_target.as_deref(),
+                        )?;
+                        continue;
+                    }
                     // Load through the resolved descriptor. Canonicalization
                     // proves the path was contained at check time; on Unix the
                     // stored file identity also proves the opened handle is the
@@ -336,34 +374,33 @@ pub(super) fn process_schema_composition(
                         };
                     // An unavailable location and a resolved, malformed schema
                     // have different outcomes under src-include clause 1.
-                    let ext_doc = crate::parse(&ext_str).map_err(|e| {
+                    let mut ext_doc = crate::parse(&ext_str).map_err(|e| {
                         XmlError::validation(format!(
                             "{kind} schema '{schema_location}' is not well-formed: {e}"
                         ))
                     })?;
 
-                    // Build a sub-validator from the external schema,
-                    // propagating the visited set and incrementing depth.
-                    // Decrement on every exit path (Ok or Err) so a
-                    // failure deep in the include tree cannot leave
-                    // `state.depth` desynced for any later sibling
-                    // includes.
+                    let declared = ext_doc
+                        .document_element()
+                        .and_then(|id| ext_doc.element(id))
+                        .and_then(|e| e.schema_attribute("targetNamespace"));
+                    check_target(kind, schema_location, declared, effective_target.as_deref())?;
+                    if declared.is_none() {
+                        if let Some(target) = &effective_target {
+                            bind_chameleon_xpath(&mut ext_doc, target);
+                        }
+                    }
+                    let previous =
+                        std::mem::replace(&mut state.inherited_target, effective_target.clone());
                     state.depth += 1;
-                    let ext_validator_res = XsdValidator::from_schema_with_composition_state(
+                    let result = XsdValidator::from_schema_with_composition_state(
                         &ext_doc,
                         Some(&resolved_schema.path),
                         state,
                     );
                     state.depth -= 1;
-                    let ext_validator = ext_validator_res?;
-
-                    if ext_validator.target_namespace.is_some()
-                        && ext_validator.target_namespace != validator.target_namespace
-                    {
-                        return Err(XmlError::validation(format!(
-                            "{kind} schema '{schema_location}' has a different targetNamespace"
-                        )));
-                    }
+                    state.inherited_target = previous;
+                    let ext_validator = result?;
 
                     // Determine the effective namespace for included declarations.
                     // "Chameleon include": if the external schema has no targetNamespace
@@ -411,13 +448,21 @@ pub(super) fn process_schema_composition(
                         schema_location,
                         base_dir.as_deref(),
                         canonical_base.as_deref(),
-                        state,
                         "import",
                     ) {
                         Ok(Some(p)) => p,
                         Ok(None) | Err(_) => continue,
                     };
 
+                    if let Some(target) = state.targets.get(&resolved_schema.path) {
+                        check_target(
+                            "import",
+                            schema_location,
+                            target.as_deref(),
+                            elem.schema_attribute("namespace"),
+                        )?;
+                        continue;
+                    }
                     // Load the external schema, verifying after open that the
                     // handle still matches the resolved file identity where the
                     // platform exposes one through std. A post-resolution open or
@@ -442,27 +487,23 @@ pub(super) fn process_schema_composition(
                         ))
                     })?;
 
-                    // Build a sub-validator from the external schema.
-                    // Same balanced-decrement pattern as the include /
-                    // redefine branch above: decrement runs on Ok and
-                    // Err alike, so a failure inside the import chain
-                    // cannot desync `state.depth` for sibling imports.
+                    // Imports never inherit the including target namespace.
+                    let previous = state.inherited_target.take();
                     state.depth += 1;
-                    let ext_validator_res = XsdValidator::from_schema_with_composition_state(
+                    let result = XsdValidator::from_schema_with_composition_state(
                         &ext_doc,
                         Some(&resolved_schema.path),
                         state,
                     );
                     state.depth -= 1;
-                    let ext_validator = ext_validator_res?;
-
-                    if ext_validator.target_namespace.as_deref()
-                        != elem.schema_attribute("namespace")
-                    {
-                        return Err(XmlError::validation(format!(
-                            "imported schema '{schema_location}' targetNamespace does not match import namespace"
-                        )));
-                    }
+                    state.inherited_target = previous;
+                    let ext_validator = result?;
+                    check_target(
+                        "import",
+                        schema_location,
+                        ext_validator.target_namespace.as_deref(),
+                        elem.schema_attribute("namespace"),
+                    )?;
 
                     // Import never uses chameleon fixup — the imported schema
                     // has its own targetNamespace which is preserved as-is.
@@ -640,24 +681,27 @@ fn chameleon_fixup_type_def(td: &mut TypeDef, target_ns: &Option<String>) {
             chameleon_fixup_attribute_decls(&mut ct.attributes, target_ns);
             chameleon_fixup_content_model(&mut ct.content, target_ns);
         }
-        TypeDef::Simple(ref mut st) => {
-            if let Some(super::types::UnionMembers::Local(members)) =
-                st.union_members.as_deref_mut()
-            {
-                for member in members {
-                    chameleon_fixup_type_ref(member, target_ns);
-                }
-            }
-            if let Some((ref mut ns, _)) = st.base_type_ref {
-                if ns.is_none() {
-                    *ns = target_ns.clone();
-                }
-            }
-            if let Some((ref mut ns, _)) = st.item_type_ref {
-                if ns.is_none() {
-                    *ns = target_ns.clone();
-                }
-            }
+        TypeDef::Simple(st) => chameleon_fixup_simple(st, target_ns),
+    }
+}
+
+fn chameleon_fixup_simple(st: &mut super::types::SimpleTypeDef, target_ns: &Option<String>) {
+    if let Some(item) = &mut st.inline_item {
+        chameleon_fixup_simple(item, target_ns);
+    }
+    if let Some(super::types::UnionMembers::Local(members)) = st.union_members.as_deref_mut() {
+        for member in std::sync::Arc::make_mut(members) {
+            chameleon_fixup_type_ref(member, target_ns);
+        }
+    }
+    if let Some((ref mut ns, _)) = st.base_type_ref {
+        if ns.is_none() {
+            *ns = target_ns.clone();
+        }
+    }
+    if let Some((ref mut ns, _)) = st.item_type_ref {
+        if ns.is_none() {
+            *ns = target_ns.clone();
         }
     }
 }

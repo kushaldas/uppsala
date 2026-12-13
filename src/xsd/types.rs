@@ -99,6 +99,8 @@ pub(super) struct TypeAlternative {
 /// constraints belong to the containing [`Particle`].
 #[derive(Debug, Clone)]
 pub(crate) struct ElementDecl {
+    /// Cloning a group preserves the component's identity (§3.17.6.1).
+    pub(super) origin: Arc<()>,
     pub(super) name: String,
     pub(super) namespace: Option<String>,
     pub(super) type_ref: TypeRef,
@@ -125,7 +127,7 @@ pub(crate) struct ElementDecl {
 }
 
 /// Schema-supplied value of an element, attribute declaration, or attribute use.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ValueConstraint {
     pub(super) is_fixed: bool,
     /// The attribute value as written.
@@ -151,6 +153,8 @@ pub(super) enum IdentityUse {
 /// values that make up the constraint key.
 #[derive(Debug, Clone)]
 pub(crate) struct IdentityConstraint {
+    /// Cloning a group preserves the component's identity (§3.17.6.1).
+    pub(super) origin: Arc<()>,
     /// Expanded name of the constraint, independent of the element's form.
     pub(super) name: QNameKey,
     /// Kind: Key, Unique, or KeyRef.
@@ -949,6 +953,8 @@ pub(crate) enum MaxOccurs {
 /// Used in complex type definitions and attribute group definitions.
 #[derive(Debug, Clone)]
 pub(crate) struct AttributeDecl {
+    /// Cloning a group preserves the component's identity (§3.17.6.1).
+    pub(super) origin: Arc<()>,
     pub(super) name: String,
     pub(super) namespace: Option<String>,
     pub(super) type_ref: TypeRef,
@@ -973,7 +979,7 @@ pub(crate) struct AttributeDecl {
 /// of owning pointers through inline members.
 #[derive(Debug, Clone)]
 pub(super) enum UnionMembers {
-    Local(Vec<TypeRef>),
+    Local(Arc<Vec<TypeRef>>),
     Named(QNameKey),
 }
 
@@ -999,9 +1005,9 @@ pub(crate) struct SimpleTypeDef {
     pub(super) is_list: bool,
     /// For list types, the built-in type of each item.
     pub(super) item_type: Option<BuiltInType>,
-    /// For list types with an inline `<xs:list><xs:simpleType>` item type,
-    /// facets declared directly on that inline item simple type.
-    pub(super) item_facets: Vec<Facet>,
+    /// Keep the anonymous item distinct from its restriction base. The
+    /// two derivation steps have different final constraints (§3.16.6.2).
+    pub(super) inline_item: Option<Box<SimpleTypeDef>>,
     /// Non-builtin base type expanded QName `(namespace, local_name)`.
     /// Validated acyclic and resolvable during schema build, then retained so
     /// validation walks inherited facets via base links without duplicating
@@ -1080,7 +1086,7 @@ pub(crate) enum Facet {
     MaxLength(usize),
     Length(usize),
     Pattern(String),
-    Enumeration(Vec<String>),
+    Enumeration(Vec<ValueConstraint>),
     MinInclusive(String),
     MaxInclusive(String),
     MinExclusive(String),

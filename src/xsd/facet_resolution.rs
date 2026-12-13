@@ -78,6 +78,7 @@ pub(super) fn resolve_named_simple_types(
                     stack.push(VisitStep::Finish(key));
                     let mut pending = vec![st];
                     while let Some(st) = pending.pop() {
+                        pending.extend(st.inline_item.as_deref());
                         for reference in
                             [&st.base_type_ref, &st.item_type_ref].into_iter().flatten()
                         {
@@ -147,7 +148,7 @@ fn resolve_inline_simple_type(
     named_simple_meta: &HashMap<TypeKey, SimpleTypeMeta>,
 ) -> XmlResult<()> {
     if let Some(UnionMembers::Local(members)) = st.union_members.as_deref_mut() {
-        for member in members {
+        for member in std::sync::Arc::make_mut(members) {
             let has_list = match member {
                 TypeRef::BuiltIn(BuiltInType::AnyType | BuiltInType::AnySimpleType) => {
                     return Err(XmlError::validation("Invalid special union member type"))
@@ -209,6 +210,15 @@ fn resolve_inline_simple_type(
                 st.item_type = base_meta.item_type.clone();
             }
         }
+    }
+
+    if let Some(item) = &mut st.inline_item {
+        resolve_inline_simple_type(item, named_simple_meta)?;
+        if item.contains_list || item.final_list {
+            return Err(XmlError::validation("Invalid inline list item type"));
+        }
+        st.item_type = Some(item.base.clone());
+        st.union_members = item.union_members.clone();
     }
 
     if let Some(ref item_key) = st.item_type_ref {

@@ -1200,11 +1200,12 @@ pub(crate) fn validate_list_facet(
         Facet::Enumeration(values) => {
             // For list enumerations, the entire space-collapsed value must match
             let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !values.contains(&collapsed) {
+            if !values.iter().any(|v| v.text == collapsed) {
                 errors.push(ValidationError {
                     message: format!(
                         "'{}' is not one of the allowed values: {:?}",
-                        collapsed, values
+                        collapsed,
+                        values.iter().map(|v| &v.text).collect::<Vec<_>>()
                     ),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
@@ -1326,6 +1327,7 @@ pub(super) fn validate_facet(
                 text.trim().to_string()
             };
             let match_found = values.iter().any(|v| {
+                let v = &v.text;
                 let v_normalized = if is_temporal_type(base_type) {
                     normalize_datetime_tz(v.trim())
                 } else {
@@ -1335,7 +1337,11 @@ pub(super) fn validate_facet(
             });
             if !match_found {
                 errors.push(ValidationError {
-                    message: format!("'{}' is not one of the allowed values: {:?}", text, values),
+                    message: format!(
+                        "'{}' is not one of the allowed values: {:?}",
+                        text,
+                        values.iter().map(|v| &v.text).collect::<Vec<_>>()
+                    ),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });

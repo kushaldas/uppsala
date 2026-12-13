@@ -429,3 +429,35 @@ fn unsupported_constraints_are_reported_instead_of_ignored() {
         assert!(error.to_string().contains("unsupported"), "{decl} {error}");
     }
 }
+
+#[test]
+fn foreign_schema_children_are_only_allowed_in_annotation_payloads() {
+    assert!(build(
+        "<xs:complexType name='T'><xs:sequence><p:element/></xs:sequence></xs:complexType>"
+    )
+    .is_err());
+    assert!(build("<xs:annotation><xs:appinfo><p:element/></xs:appinfo><xs:documentation><p:doc/></xs:documentation></xs:annotation>").is_ok());
+}
+
+#[test]
+fn unused_group_still_checks_the_inline_mixed_type_default() {
+    let group = "<xs:group name='G'><xs:sequence><xs:element name='x' default='hello'>
+        <xs:complexType mixed='true'/></xs:element></xs:sequence></xs:group>";
+    build(group).unwrap();
+    assert!(build(&group.replace("mixed='true'", "mixed='false'")).is_err());
+}
+
+#[test]
+fn model_group_copies_retain_declaration_identity() {
+    let group = "<xs:group name='G'><xs:sequence><xs:element name='x' default='hello'>
+        <xs:complexType mixed='true'/><xs:unique name='u'><xs:selector xpath='.'/><xs:field xpath='@id'/></xs:unique>
+        </xs:element></xs:sequence></xs:group>";
+    check(
+        &format!(
+            "{group}<xs:element name='r'><xs:complexType><xs:sequence>
+        <xs:group ref='G'/><xs:group ref='G'/></xs:sequence></xs:complexType></xs:element>"
+        ),
+        &[("<r><x/><x/></r>", true), ("<r><x/></r>", false)],
+    );
+    assert!(build("<xs:complexType name='T'><xs:sequence><xs:element name='x'><xs:complexType/></xs:element><xs:element name='x'><xs:complexType/></xs:element></xs:sequence></xs:complexType>").is_err());
+}
