@@ -1557,7 +1557,7 @@ fn base64_padding_requires_zero_unused_bits() {
         .chars()
         .enumerate()
     {
-        for ws in [" ", "\u{a0}"] {
+        for (ws, allowed) in [(" ", true), ("\u{a0}", false)] {
             for (value, valid) in [
                 (format!("A{ch}{ws}=="), i % 16 == 0),
                 (format!("AA{ch}{ws}="), i % 4 == 0),
@@ -1566,7 +1566,7 @@ fn base64_padding_requires_zero_unused_bits() {
                 let xml = format!("<v>{value}</v>");
                 assert_eq!(
                     validator.validate(&parse(&xml).unwrap()).is_empty(),
-                    valid,
+                    valid && allowed,
                     "{xml}"
                 );
             }
@@ -1785,6 +1785,219 @@ fn nilled_and_simple_elements_check_attributes() {
         let xml = format!(
             "<{instance} xmlns:i='http://www.w3.org/2001/XMLSchema-instance' xmlns:p='urn:p'/>"
         );
+        let errors = validator.validate(&parse(&xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
+    }
+}
+
+#[test]
+fn binary_values_use_xml_whitespace_and_decoded_lengths() {
+    let schema = parse(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="hex" type="xs:hexBinary"/>
+      <xs:element name="h"><xs:simpleType><xs:restriction base="xs:hexBinary">
+        <xs:length value="3"/>
+      </xs:restriction></xs:simpleType></xs:element>
+      <xs:element name="b"><xs:simpleType><xs:restriction base="xs:base64Binary">
+        <xs:length value="1"/>
+      </xs:restriction></xs:simpleType></xs:element>
+      <xs:element name="list"><xs:simpleType><xs:list itemType="xs:hexBinary"/></xs:simpleType></xs:element>
+    </xs:schema>"#).unwrap();
+    let mut validator = XsdValidator::from_schema(&schema).unwrap();
+    for (xml, valid) in [
+        ("<hex> \t\n</hex>", true),
+        ("<hex>AB CD EF</hex>", false),
+        ("<h>AB CD EF</h>", false),
+        ("<hex>AB&#xD;CD</hex>", false),
+        ("<hex>AB\u{a0}</hex>", false),
+        ("<hex>ABC</hex>", false),
+        ("<h> \tAbcdEF&#xD;\n</h>", true),
+        ("<h>ABCD</h>", false),
+        ("<b> A\tA\n=&#xD;= </b>", true),
+        ("<b>AA\u{2003}==</b>", false),
+        ("<b>AAA=</b>", false),
+        ("<list>AB CD</list>", true),
+        ("<list>AB\u{a0}CD</list>", false),
+    ] {
+        let errors = validator.validate(&parse(xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml:?} {errors:?}");
+    }
+    validator.set_lenient(true);
+    assert!(!validator
+        .validate(&parse("<hex>ab cd</hex>").unwrap())
+        .is_empty());
+}
+
+#[test]
+fn fixed_values_apply_to_nilled_elements_and_type_overrides() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="empty" type="xs:string" nillable="true" fixed=""/>
+      <xs:simpleType name="S"><xs:restriction base="xs:string"/></xs:simpleType>
+      <xs:element name="v" type="S" nillable="true" fixed="yes"/>
+      <xs:element name="free" type="xs:string" nillable="1"/>
+      <xs:element name="abstract" type="xs:string" abstract="1" nillable="1"/>
+    </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = XsdValidator::from_schema(&schema).unwrap();
+    for (instance, valid) in [
+        ("empty i:nil='true'/>", false),
+        ("empty i:nil='1' i:type='xs:string'/>", false),
+        ("empty i:nil='false'/>", true),
+        ("v i:nil='1'/>", false),
+        ("v i:nil='true' i:type='S'/>", false),
+        ("v i:type='S'>no</v>", false),
+        ("v i:type='S'>yes</v>", true),
+        ("free i:nil='1'/>", true),
+        ("abstract i:nil='1'/>", false),
+    ] {
+        let (name, rest) = instance.split_once(' ').unwrap();
+        let xml = format!("<{name} xmlns:i='http://www.w3.org/2001/XMLSchema-instance' xmlns:xs='http://www.w3.org/2001/XMLSchema' {rest}");
+        let errors = validator.validate(&parse(&xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
+    }
+}
+
+#[test]
+fn repeated_base_sequences_leave_the_extension_tail_unconsumed() {
+    for group in [
+        "<xs:choice><xs:element name='a' type='xs:int'/><xs:element name='b'/></xs:choice>",
+        "<xs:sequence><xs:element name='a' type='xs:int'/></xs:sequence>",
+    ] {
+        let schema = format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:complexType name="Base"><xs:sequence maxOccurs="2">{group}</xs:sequence></xs:complexType>
+          <xs:element name="r"><xs:complexType><xs:complexContent><xs:extension base="Base">
+            <xs:sequence><xs:element name="tail"/></xs:sequence>
+          </xs:extension></xs:complexContent></xs:complexType></xs:element>
+        </xs:schema>"#
+        );
+        let validator = XsdValidator::from_schema(&parse(&schema).unwrap()).unwrap();
+        for (xml, valid) in [
+            ("<r><a>1</a><tail/></r>", true),
+            ("<r><a>1</a><a>2</a><tail/></r>", true),
+            ("<r><a>1</a><a>bad</a><tail/></r>", false),
+            ("<r><tail/></r>", false),
+            ("<r><a>1</a></r>", false),
+            ("<r><a>1</a><a>2</a><a>3</a><tail/></r>", false),
+        ] {
+            let errors = validator.validate(&parse(xml).unwrap());
+            assert_eq!(errors.is_empty(), valid, "{group} {xml} {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn nullable_sequences_can_repeat_without_consuming_children() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="Base"><xs:sequence minOccurs="2" maxOccurs="2">
+        <xs:element name="a" minOccurs="0"/>
+      </xs:sequence></xs:complexType>
+      <xs:element name="base" type="Base"/>
+      <xs:element name="r"><xs:complexType><xs:complexContent><xs:extension base="Base">
+        <xs:sequence><xs:element name="b"/></xs:sequence>
+      </xs:extension></xs:complexContent></xs:complexType></xs:element>
+    </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = XsdValidator::from_schema(&schema).unwrap();
+    for (xml, valid) in [
+        ("<base/>", true),
+        ("<base><a/></base>", true),
+        ("<r><b/></r>", true),
+        ("<r><a/><b/></r>", true),
+        ("<r><a/><a/><b/></r>", true),
+        ("<r><a/><a/><a/><b/></r>", false),
+        ("<r/>", false),
+    ] {
+        let errors = validator.validate(&parse(xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
+    }
+}
+
+#[test]
+fn choice_wildcard_requires_its_minimum_once_selected() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="r"><xs:complexType><xs:choice>
+        <xs:any namespace="urn:w" processContents="skip" minOccurs="2" maxOccurs="2"/>
+        <xs:element name="a"/>
+      </xs:choice></xs:complexType></xs:element>
+    </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = XsdValidator::from_schema(&schema).unwrap();
+    for (body, valid) in [("<a/>", true), ("<w:x/>", false), ("<w:x/><w:y/>", true)] {
+        let xml = format!("<r xmlns:w='urn:w'>{body}</r>");
+        let errors = validator.validate(&parse(&xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
+    }
+}
+
+#[test]
+fn attribute_only_extensions_preserve_the_base_content_model() {
+    for group in ["sequence", "choice", "all"] {
+        let xsd = format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:complexType name="Base"><xs:{group}>
+            <xs:element name="v" type="xs:int"/>
+          </xs:{group}></xs:complexType>
+          <xs:complexType name="Mid"><xs:complexContent><xs:extension base="Base">
+            <xs:attribute name="id" type="xs:int" use="required"/>
+          </xs:extension></xs:complexContent></xs:complexType>
+          <xs:element name="r"><xs:complexType><xs:complexContent>
+            <xs:extension base="Mid"/>
+          </xs:complexContent></xs:complexType></xs:element>
+        </xs:schema>"#
+        );
+        let validator = XsdValidator::from_schema(&parse(&xsd).unwrap()).unwrap();
+        for (xml, valid) in [
+            ("<r id='1'><v>2</v></r>", true),
+            ("<r id='1'/>", false),
+            ("<r id='1'><v>bad</v></r>", false),
+            ("<r id='1'>text<v>2</v></r>", false),
+            ("<r id='1'><x/></r>", false),
+            ("<r><v>2</v></r>", false),
+        ] {
+            let errors = validator.validate(&parse(xml).unwrap());
+            assert_eq!(errors.is_empty(), valid, "{group} {xml} {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn xsi_type_checks_the_declared_type_and_only_intervening_derivations() {
+    let schema = parse(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="Base"><xs:sequence><xs:element name="v"/></xs:sequence></xs:complexType>
+      <xs:complexType name="Mid"><xs:complexContent><xs:extension base="Base"/></xs:complexContent></xs:complexType>
+      <xs:complexType name="Leaf"><xs:complexContent><xs:extension base="Mid"/></xs:complexContent></xs:complexType>
+      <xs:simpleType name="Small"><xs:restriction base="xs:int"><xs:maxInclusive value="5"/></xs:restriction></xs:simpleType>
+      <xs:simpleType name="Tiny"><xs:restriction base="Small"><xs:maxInclusive value="2"/></xs:restriction></xs:simpleType>
+      <xs:element name="r" type="Mid" block="extension"/>
+      <xs:element name="n" type="xs:integer"/>
+      <xs:element name="s" type="Small"/>
+      <xs:element name="a"><xs:complexType/></xs:element>
+      <xs:element name="blocked" type="xs:integer" block="restriction"/>
+    </xs:schema>"#).unwrap();
+    let validator = XsdValidator::from_schema(&schema).unwrap();
+    for (name, ty, body, valid) in [
+        ("r", "xs:anyType", "", false),
+        ("r", "xs:string", "", false),
+        ("r", "Mid", "<v/>", true),
+        ("r", "Leaf", "<v/>", false),
+        ("n", "xs:string", "abc", false),
+        ("n", "xs:int", "1", true),
+        ("n", "Small", "2", true),
+        ("n", "Small", "6", false),
+        ("s", "xs:int", "6", false),
+        ("s", "Tiny", "1", true),
+        ("s", "Tiny", "3", false),
+        ("a", "Base", "<v/>", false),
+        ("blocked", "xs:int", "1", false),
+        ("blocked", "xs:integer", "1", true),
+    ] {
+        let xml = format!("<{name} xmlns:i='http://www.w3.org/2001/XMLSchema-instance' xmlns:xs='http://www.w3.org/2001/XMLSchema' i:type='{ty}'>{body}</{name}>");
         let errors = validator.validate(&parse(&xml).unwrap());
         assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
     }

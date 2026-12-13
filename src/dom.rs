@@ -40,12 +40,16 @@ const PARALLEL_SERIALIZE_MIN_CHILDREN: usize = 64;
 /// Minimum subtree size before parallelizing compact byte serialization.
 const PARALLEL_SERIALIZE_MIN_NODES: usize = 2048;
 
+enum CompactOutput<'w> {
+    Bytes(&'w mut Vec<u8>),
+    Stream(&'w mut dyn std::io::Write),
+}
+
 /// Target buffered bytes per worker per parallel streaming wave.
 const PARALLEL_WORKER_TARGET_BYTES: usize = 2 * 1024 * 1024;
 /// Target bytes per worker per wave when serializing into a `Vec<u8>`. Each
 /// side buffer is hard-capped at twice this, so the buffers held next to the
-/// destination stay bounded by `3 * 2 * PARALLEL_BYTES_WAVE_TARGET` while
-/// waves stay long enough that starting their worker threads is noise.
+/// destination stay bounded by `3 * 2 * PARALLEL_BYTES_WAVE_TARGET`.
 const PARALLEL_BYTES_WAVE_TARGET: usize = 8 * 1024 * 1024;
 /// Hard per-worker byte cap during parallel streaming waves. Any child that
 /// would push a worker buffer past this limit is rolled back and streamed
@@ -4443,6 +4447,150 @@ impl<'a> Document<'a> {
         out.push(b'>');
     }
 
+    /// Start one team per output operation. A worker owns one capped buffer
+    /// and receives just the first sibling and count for its part of a wave.
+    /// The caller drains replies in sibling order and replays any suffix
+    /// that didn't fit. Only the caller ever touches the destination.
+    #[allow(clippy::too_many_arguments)]
+    fn write_compact_child_waves(
+        &self,
+        t: &CompactTree<'a>,
+        idx: u32,
+        opts: &XmlWriteOptions,
+        ascii_charrefs: bool,
+        worker_threads: usize,
+        target: usize,
+        mut output: CompactOutput<'_>,
+    ) -> std::io::Result<()> {
+        use std::sync::mpsc::sync_channel;
+
+        let bytes = matches!(output, CompactOutput::Bytes(_));
+        let cap = if bytes {
+            target.saturating_mul(2)
+        } else {
+            PARALLEL_WORKER_HARD_CAP
+        };
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            // The first byte-output slice goes straight into the destination
+            // Vec on the caller thread. Streaming can buffer all slices.
+            for _ in usize::from(bytes)..worker_threads {
+                let (send, jobs) = sync_channel::<(u32, usize, Vec<u8>)>(1);
+                let (reply, results) = sync_channel(1);
+                let spawned = spawn_scoped_worker(scope, move || {
+                    while let Ok((mut cid, count, mut buf)) = jobs.recv() {
+                        buf.clear();
+                        let mut done = 0;
+                        while done < count {
+                            let saved_len = buf.len();
+                            if !self.write_compact_subtree_bytes_capped(
+                                t,
+                                cid,
+                                &mut buf,
+                                opts,
+                                ascii_charrefs,
+                                cap,
+                            ) {
+                                buf.truncate(saved_len);
+                                break;
+                            }
+                            done += 1;
+                            cid = t.nodes[cid as usize].next_sibling;
+                        }
+                        // A sink error may have ended the call mid-wave.
+                        if reply.send((buf, done)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                if spawned.is_err() {
+                    // Use the workers already started, or run entirely on
+                    // the caller if the OS couldn't start any of them.
+                    break;
+                }
+                workers.push((send, results, Vec::new()));
+            }
+
+            let caller = usize::from(bytes || workers.is_empty());
+            let lanes = workers.len() + caller;
+            let mut batch = PARALLEL_SERIALIZE_MIN_CHILDREN;
+            let mut cursor = t.nodes[idx as usize].first_child;
+            let mut wave = Vec::new();
+            while cursor != IDX_NONE {
+                wave.clear();
+                let limit = (lanes * batch).min(PARALLEL_MAX_WAVE_CHILDREN);
+                while cursor != IDX_NONE && wave.len() < limit {
+                    wave.push(cursor);
+                    cursor = t.nodes[cursor as usize].next_sibling;
+                }
+                #[cfg(test)]
+                TEST_SERIALIZE_PEAK_WAVE_LEN.with(|c| c.set(c.get().max(wave.len())));
+                let chunk_size = wave.len().div_ceil(lanes);
+                for (chunk, (send, _, buf)) in
+                    wave.chunks(chunk_size).skip(caller).zip(&mut workers)
+                {
+                    send.send((chunk[0], chunk.len(), std::mem::take(buf)))
+                        .expect("compact serializer worker stopped");
+                }
+
+                let mut buffered = 0;
+                let mut completed = 0;
+                for (i, chunk) in wave.chunks(chunk_size).enumerate() {
+                    let mut remaining = chunk;
+                    if i >= caller {
+                        let (_, results, reusable) = &mut workers[i - caller];
+                        let (buf, done) =
+                            results.recv().expect("compact serializer worker stopped");
+                        debug_assert!(buf.capacity() <= cap);
+                        match &mut output {
+                            CompactOutput::Bytes(out) => out.extend_from_slice(&buf),
+                            CompactOutput::Stream(writer) => writer.write_all(&buf)?,
+                        }
+                        buffered += buf.len();
+                        completed += done;
+                        *reusable = buf;
+                        remaining = &chunk[done..];
+                    }
+                    match &mut output {
+                        CompactOutput::Bytes(out) => {
+                            let before = out.len();
+                            for &cid in remaining {
+                                self.write_compact_subtree_bytes_fast(
+                                    t,
+                                    cid,
+                                    out,
+                                    opts,
+                                    &[],
+                                    ascii_charrefs,
+                                );
+                            }
+                            buffered += out.len() - before;
+                            completed += remaining.len();
+                        }
+                        CompactOutput::Stream(writer) => {
+                            for &cid in remaining {
+                                self.write_compact_subtree_streamed_to_writer(
+                                    t,
+                                    cid,
+                                    opts,
+                                    &[],
+                                    ascii_charrefs,
+                                    writer,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                batch = match buffered.checked_div(completed) {
+                    Some(avg) => (target / avg.max(1)).clamp(1, PARALLEL_MAX_WAVE_CHILDREN),
+                    None => (batch / 2).max(1),
+                };
+            }
+            // Dropping the senders ends the workers before scope joins them.
+            Ok(())
+        })
+    }
+
     /// Serialize `idx` in parallel into `out` (byte-identical to serial
     /// `write_compact_subtree_bytes_fast`).
     #[allow(clippy::too_many_arguments)]
@@ -4457,133 +4605,23 @@ impl<'a> Document<'a> {
         wave_target_bytes: usize,
         worker_threads: usize,
     ) {
-        let num_threads = worker_threads.max(1);
         self.write_compact_root_open_tag(t, idx, extra_root_ns, ascii_charrefs, out);
-
-        // Serialize in waves of roughly `wave_target_bytes` per worker instead
-        // of holding every worker's full output next to `out`. Only the child
-        // IDs for the current wave are collected (bounded by
-        // `PARALLEL_MAX_WAVE_CHILDREN`), keeping extra memory bounded even on
-        // very flat documents.
-        //
-        // The first slice of each wave is written straight into `out` by this
-        // thread; only the other workers buffer, and their buffers are reused.
-        // Each side buffer is hard-capped at twice the target: a child that
-        // would push a buffer past the cap (or any slice whose worker thread
-        // could not be spawned) is rolled back / left empty and written
-        // straight into `out` in document order.
-        let side_cap = wave_target_bytes.saturating_mul(2);
-        let mut side_bufs: Vec<Vec<u8>> = (1..num_threads).map(|_| Vec::new()).collect();
-        let mut side_done: Vec<usize> = vec![0; num_threads - 1];
-        let mut wave: Vec<u32> = Vec::new();
-        let mut batch_per_worker = PARALLEL_SERIALIZE_MIN_CHILDREN;
-        let mut cursor = t.nodes[idx as usize].first_child;
-        while cursor != IDX_NONE {
-            wave.clear();
-            let wave_limit = num_threads
-                .saturating_mul(batch_per_worker)
-                .clamp(1, PARALLEL_MAX_WAVE_CHILDREN);
-            while cursor != IDX_NONE && wave.len() < wave_limit {
-                wave.push(cursor);
-                cursor = t.nodes[cursor as usize].next_sibling;
-            }
-            #[cfg(test)]
-            TEST_SERIALIZE_PEAK_WAVE_LEN.with(|c| c.set(c.get().max(wave.len())));
-            let wave_len = wave.len();
-            let sub_size = wave_len.div_ceil(num_threads);
-            let mut slices = wave.chunks(sub_size);
-            let first = slices.next().unwrap_or(&[]);
-            let out_before = out.len();
-            let mut spawn_failed = false;
-            let mut spawned_any = false;
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(num_threads - 1);
-                for ((chunk, buf), done_slot) in
-                    slices.zip(side_bufs.iter_mut()).zip(side_done.iter_mut())
-                {
-                    buf.clear();
-                    *done_slot = 0;
-                    if spawn_failed {
-                        continue;
-                    }
-                    match spawn_scoped_worker(s, move || {
-                        let mut done = 0usize;
-                        for &cid in chunk {
-                            let saved_len = buf.len();
-                            if self.write_compact_subtree_bytes_capped(
-                                t,
-                                cid,
-                                buf,
-                                opts,
-                                ascii_charrefs,
-                                side_cap,
-                            ) {
-                                done += 1;
-                            } else {
-                                buf.truncate(saved_len);
-                                break;
-                            }
-                        }
-                        *done_slot = done;
-                    }) {
-                        Ok(handle) => {
-                            spawned_any = true;
-                            handles.push(handle);
-                        }
-                        Err(_) => {
-                            spawn_failed = true;
-                        }
-                    }
-                }
-                for &cid in first {
-                    self.write_compact_subtree_bytes_fast(t, cid, out, opts, &[], ascii_charrefs);
-                }
-                for h in handles {
-                    h.join().expect("compact serializer worker panicked");
-                }
-            });
-            for ((chunk, buf), &done) in wave
-                .chunks(sub_size)
-                .skip(1)
-                .zip(side_bufs.iter_mut())
-                .zip(side_done.iter())
-            {
-                debug_assert!(buf.len() <= side_cap);
-                out.extend_from_slice(buf);
-                // Children the worker gave up on (or whose worker failed to
-                // spawn) go directly into `out` in exact document order.
-                for &cid in &chunk[done..] {
-                    self.write_compact_subtree_bytes_fast(t, cid, out, opts, &[], ascii_charrefs);
-                }
-                debug_assert!(buf.capacity() <= side_cap);
-            }
-            if spawn_failed && !spawned_any {
-                // OS could not spawn any worker: finish remaining siblings
-                // serially rather than retrying failed spawns on every wave.
-                while cursor != IDX_NONE {
-                    self.write_compact_subtree_bytes_fast(
-                        t,
-                        cursor,
-                        out,
-                        opts,
-                        &[],
-                        ascii_charrefs,
-                    );
-                    cursor = t.nodes[cursor as usize].next_sibling;
-                }
-                break;
-            }
-            let wave_bytes = out.len() - out_before;
-            batch_per_worker = (wave_target_bytes / (wave_bytes / wave_len).max(1))
-                .clamp(1, PARALLEL_MAX_WAVE_CHILDREN);
-        }
+        self.write_compact_child_waves(
+            t,
+            idx,
+            opts,
+            ascii_charrefs,
+            worker_threads,
+            wave_target_bytes,
+            CompactOutput::Bytes(out),
+        )
+        .expect("writing to a Vec is infallible");
         self.write_compact_root_close_tag(t, idx, out);
     }
 
     /// Stream `idx` in byte-bounded parallel waves directly into `writer`.
     /// Each worker buffer is hard-capped at `PARALLEL_WORKER_HARD_CAP`; any
-    /// oversized child, tail of an overflowing worker slice, or slice whose
-    /// worker thread could not be spawned is streamed directly in bounded
+    /// oversized child or tail of an overflowing slice is streamed in bounded
     /// chunks in exact document order.
     #[allow(clippy::too_many_arguments)]
     fn write_compact_subtree_parallel_to_writer<W: std::io::Write>(
@@ -4596,8 +4634,6 @@ impl<'a> Document<'a> {
         writer: &mut W,
         worker_threads: usize,
     ) -> std::io::Result<()> {
-        let num_threads = worker_threads.max(1);
-
         // Stream the root start tag through the bounded chunk buffer: nothing
         // caps the size of the root's attribute or namespace values.
         let mut tag_buf = Vec::with_capacity(256);
@@ -4608,126 +4644,15 @@ impl<'a> Document<'a> {
             tag_buf = Vec::new();
         }
 
-        let mut bufs: Vec<Vec<u8>> = (0..num_threads).map(|_| Vec::new()).collect();
-        let mut done_counts: Vec<usize> = vec![0; num_threads];
-        let mut wave: Vec<u32> = Vec::new();
-        let mut batch_per_worker: usize = 128;
-        let mut cursor = t.nodes[idx as usize].first_child;
-
-        while cursor != IDX_NONE {
-            wave.clear();
-            let wave_limit = num_threads
-                .saturating_mul(batch_per_worker)
-                .clamp(1, PARALLEL_MAX_WAVE_CHILDREN);
-            while cursor != IDX_NONE && wave.len() < wave_limit {
-                wave.push(cursor);
-                cursor = t.nodes[cursor as usize].next_sibling;
-            }
-            #[cfg(test)]
-            TEST_SERIALIZE_PEAK_WAVE_LEN.with(|c| c.set(c.get().max(wave.len())));
-            let sub_size = wave.len().div_ceil(num_threads);
-            let active = wave.len().div_ceil(sub_size);
-
-            let mut spawn_failed = false;
-            let mut spawned_any = false;
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(active);
-                for ((chunk, buf), done_slot) in wave
-                    .chunks(sub_size)
-                    .zip(bufs.iter_mut())
-                    .zip(done_counts.iter_mut())
-                {
-                    buf.clear();
-                    *done_slot = 0;
-                    if spawn_failed {
-                        continue;
-                    }
-                    match spawn_scoped_worker(s, move || {
-                        let mut done = 0usize;
-                        for &cid in chunk {
-                            let saved_len = buf.len();
-                            if self.write_compact_subtree_bytes_capped(
-                                t,
-                                cid,
-                                buf,
-                                opts,
-                                ascii_charrefs,
-                                PARALLEL_WORKER_HARD_CAP,
-                            ) {
-                                done += 1;
-                            } else {
-                                buf.truncate(saved_len);
-                                break;
-                            }
-                        }
-                        *done_slot = done;
-                    }) {
-                        Ok(handle) => {
-                            spawned_any = true;
-                            handles.push(handle);
-                        }
-                        Err(_) => {
-                            spawn_failed = true;
-                        }
-                    }
-                }
-                for h in handles {
-                    h.join()
-                        .expect("compact streaming serializer worker panicked");
-                }
-            });
-
-            let mut wave_bytes = 0usize;
-            let mut wave_done = 0usize;
-            for ((chunk, buf), &done) in wave
-                .chunks(sub_size)
-                .zip(bufs.iter_mut())
-                .zip(done_counts[..active].iter())
-            {
-                if !buf.is_empty() {
-                    writer.write_all(buf)?;
-                    wave_bytes = wave_bytes.saturating_add(buf.len());
-                }
-                wave_done += done;
-                debug_assert!(buf.capacity() <= PARALLEL_WORKER_HARD_CAP);
-                if done < chunk.len() {
-                    for &cid in &chunk[done..] {
-                        self.write_compact_subtree_streamed_to_writer(
-                            t,
-                            cid,
-                            opts,
-                            &[],
-                            ascii_charrefs,
-                            writer,
-                        )?;
-                    }
-                }
-            }
-
-            if spawn_failed && !spawned_any {
-                // OS could not spawn any worker: stream remaining siblings
-                // serially rather than shrinking waves and retrying failed spawns.
-                while cursor != IDX_NONE {
-                    self.write_compact_subtree_streamed_to_writer(
-                        t,
-                        cursor,
-                        opts,
-                        &[],
-                        ascii_charrefs,
-                        writer,
-                    )?;
-                    cursor = t.nodes[cursor as usize].next_sibling;
-                }
-                break;
-            }
-
-            if wave_done > 0 && wave_bytes > 0 {
-                let avg = (wave_bytes / wave_done).max(1);
-                batch_per_worker = (PARALLEL_WORKER_TARGET_BYTES / avg).clamp(1, 256);
-            } else {
-                batch_per_worker = (batch_per_worker / 2).max(1);
-            }
-        }
+        self.write_compact_child_waves(
+            t,
+            idx,
+            opts,
+            ascii_charrefs,
+            worker_threads,
+            PARALLEL_WORKER_TARGET_BYTES,
+            CompactOutput::Stream(writer),
+        )?;
 
         tag_buf.clear();
         tag_buf.extend_from_slice(b"</");
@@ -5712,10 +5637,25 @@ impl<'a> Document<'a> {
                 KIND_TEXT => {
                     is_root = false;
                     let s = t.text_str(n, input);
-                    if CAPPED && fb.len.saturating_add(s.len().saturating_mul(8)) > max_bytes {
-                        return false;
+                    if CAPPED && s.len() > (max_bytes - fb.len) / 8 {
+                        // The worst case exceeds the budget. A verbatim run
+                        // only needs its actual byte count, even in ASCII mode.
+                        if s.len() > max_bytes - fb.len
+                            || !s.chars().all(|ch| {
+                                if ch.is_ascii() {
+                                    TEXT_SAFE_LUT[ch as usize] != 0
+                                } else {
+                                    !ASCII && crate::parser::is_xml_char(ch)
+                                }
+                            })
+                        {
+                            return false;
+                        }
+                        fb.ensure(s.len());
+                        fb.put_bytes(s.as_bytes());
+                    } else {
+                        fb.write_escaped_dispatch::<false, ASCII, USE_AVX2>(s);
                     }
-                    fb.write_escaped_dispatch::<false, ASCII, USE_AVX2>(s);
                 }
                 KIND_CDATA => {
                     is_root = false;
@@ -8586,7 +8526,7 @@ mod dom_tests {
             rec.max_single_write
         );
 
-        // 2. Parallel-eligible root containing one oversized (>4 MiB) child must
+        // 2. A root containing one oversized (>4 MiB) child must
         //    stream that child in bounded chunks in exact document order.
         let mut mixed_xml = String::from("<root>");
         for i in 0..100 {
@@ -9257,6 +9197,165 @@ mod dom_tests {
         doc.write_node_standalone_to_writer(root, &XmlWriteOptions::compact(), true, &mut out)
             .unwrap();
         assert_eq!(TEST_IO_BRIDGES.with(|n| n.get()), before + 1);
+    }
+
+    #[test]
+    fn import_hint_covers_borrowed_and_owned_content_after_append() {
+        let large = "x".repeat(64 * 1024);
+        let xml = format!("<r a='{large}'>{large}<?p {large}?></r>");
+        let mut source = Parser::new().parse(&xml).unwrap();
+        let root = source.document_element().unwrap();
+        let child = Parser::new().parse("<child/>").unwrap();
+        source
+            .import_subtree_with_ns(&child, child.document_element().unwrap(), false, Some(root))
+            .unwrap();
+        source
+            .set_attribute_compact(root, "extra", None, None, "edited")
+            .unwrap();
+        let mut dst = Document::create_compact_root_element("dest", None, None, &[]);
+        let (n, a, nd, nr, bytes) = source.compact_import_size_hint(root).unwrap();
+        assert!(bytes >= xml.len() + "extraedited".len());
+        dst.reserve_for_compact_imports(n, a, nd, nr, bytes);
+        let capacity = compact_tree(&dst).owned_strings.capacity();
+        let copied = dst
+            .import_subtree_with_ns(&source, root, false, dst.document_element())
+            .unwrap();
+        assert_eq!(compact_tree(&dst).owned_strings.capacity(), capacity);
+        assert!(dst.node_to_xml(copied) == source.node_to_xml(root));
+    }
+
+    #[test]
+    fn processing_instructions_reuse_bulk_imported_strings() {
+        let xml = format!("<r><?plain?><?p {}?><?q x\ry?></r>", "x".repeat(8192));
+        let parsed = Parser::new().parse(&xml).unwrap();
+        let owned = parsed.clone_as_static();
+        let again = owned.clone_as_static();
+        assert_eq!(parsed.to_xml(), owned.to_xml());
+        assert_eq!(owned.to_xml(), again.to_xml());
+        let bytes = compact_tree(&owned).owned_strings.len();
+        assert_eq!(bytes, xml.len() + compact_tree(&parsed).owned_strings.len());
+        assert_eq!(compact_tree(&again).owned_strings.len(), bytes);
+    }
+
+    #[test]
+    fn capped_text_can_use_the_full_remaining_worker_budget() {
+        let text = "a".repeat(600 * 1024);
+        let xml = format!("<r>{text}</r>");
+        let doc = Parser::new().parse(&xml).unwrap();
+        let t = compact_tree(&doc);
+        let root = doc.document_element().unwrap().0 as u32;
+        for ascii in [false, true] {
+            for cap in [xml.len(), xml.len() + 1, PARALLEL_WORKER_HARD_CAP] {
+                let mut buf = vec![b'!'];
+                let ok = doc.write_compact_subtree_bytes_capped(
+                    t,
+                    root,
+                    &mut buf,
+                    &XmlWriteOptions::compact(),
+                    ascii,
+                    cap,
+                );
+                assert_eq!(ok, cap > xml.len());
+                assert!(buf.capacity() <= cap);
+                if ok {
+                    assert_eq!(&buf[1..], xml.as_bytes());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_writer_propagates_mid_wave_sink_failure() {
+        let xml = format!("<r>{}</r>", "<item/>".repeat(4096));
+        let doc = Parser::new().parse(&xml).unwrap();
+        let root = doc.document_element().unwrap().0 as u32;
+        // A slice sink stops in the second worker's output while other
+        // workers can still have outstanding replies.
+        let mut prefix = [0; 512];
+        let error = doc
+            .write_compact_subtree_parallel_to_writer(
+                compact_tree(&doc),
+                root,
+                &XmlWriteOptions::compact(),
+                &[],
+                false,
+                &mut prefix.as_mut_slice(),
+                4,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(prefix, xml.as_bytes()[..prefix.len()]);
+    }
+
+    #[test]
+    fn capped_text_checks_escaping_before_copying_verbatim() {
+        for (text, ascii, fits) in [
+            ("Å\n\t", false, true),
+            ("Å", true, false),
+            ("&amp;", false, false),
+            ("&#xD;", false, false),
+        ] {
+            let xml = format!("<r>{text}</r>");
+            let doc = Parser::new().parse(&xml).unwrap();
+            let child = doc.first_child(doc.document_element().unwrap()).unwrap();
+            let raw = doc.text_content(child).unwrap();
+            let mut buf = Vec::new();
+            let ok = doc.write_compact_subtree_bytes_capped(
+                compact_tree(&doc),
+                child.0 as u32,
+                &mut buf,
+                &XmlWriteOptions::compact(),
+                ascii,
+                raw.len(),
+            );
+            assert_eq!(ok, fits, "{text}");
+            if fits {
+                assert_eq!(buf, raw.as_bytes());
+            }
+            assert!(buf.capacity() <= raw.len());
+        }
+    }
+
+    #[test]
+    fn parallel_serializers_reuse_workers_across_small_waves() {
+        let xml = format!("<r>{}</r>", "<a/>".repeat(PARALLEL_MAX_WAVE_CHILDREN * 4));
+        let doc = Parser::new().parse(&xml).unwrap();
+        let t = compact_tree(&doc);
+        let root = doc.document_element().unwrap().0 as u32;
+        let opts = XmlWriteOptions::compact();
+        for streaming in [false, true] {
+            let _guard = SerializeSpawnBudgetGuard::new(100);
+            let mut out = Vec::new();
+            if streaming {
+                doc.write_compact_subtree_parallel_to_writer(
+                    t,
+                    root,
+                    &opts,
+                    &[],
+                    false,
+                    &mut out,
+                    4,
+                )
+                .unwrap();
+            } else {
+                doc.write_compact_subtree_bytes_parallel(
+                    t,
+                    root,
+                    &mut out,
+                    &opts,
+                    &[],
+                    false,
+                    PARALLEL_BYTES_WAVE_TARGET,
+                    4,
+                );
+            }
+            assert!(out == xml.as_bytes());
+            let attempts = 100 - TEST_SERIALIZE_SPAWN_BUDGET.with(|c| c.get().unwrap());
+            assert!(
+                (1..=4).contains(&attempts),
+                "streaming={streaming}, spawns={attempts}"
+            );
+        }
     }
 
     #[test]
@@ -10422,7 +10521,7 @@ mod dom_tests {
     fn parallel_bytes_serializer_falls_back_serially_when_worker_spawn_fails() {
         // PR #83 review (#4901016373): if the OS refuses to create a worker
         // thread, `write_compact_subtree_bytes_parallel` must not panic and
-        // must replay unstarted chunks serially in exact document order.
+        // must use the available workers or the caller, preserving document order.
         let mut xml = String::from("<r xmlns:n=\"urn:n\">");
         for i in 0..320 {
             if i == 77 {
@@ -10465,7 +10564,7 @@ mod dom_tests {
     fn parallel_writer_serializer_falls_back_serially_when_worker_spawn_fails() {
         // PR #83 review (#4901016382): if the OS refuses to create a worker
         // thread, `write_compact_subtree_parallel_to_writer` must not panic
-        // and must stream unstarted chunks directly in exact document order.
+        // and must preserve document order even with fewer or zero workers.
         struct MaxWrite {
             out: Vec<u8>,
             max: usize,

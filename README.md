@@ -38,6 +38,11 @@ Uppsala is tested against the W3C conformance suites:
 | W3C XSD -- Sun Combined | 100% | 199/199 |
 | W3C XSD -- MS DataTypes | 100% | 1,212/1,212 |
 
+The MS DataTypes count includes the [W3C issue 4052 correction for hexBinary](docs/adr/0023-hex-binary-whitespace-and-w3c-4052.md)
+and excludes [one offline schema skip](docs/adr/0003-ms-datatypes-anyuri-test-skip.md).
+The [QName length facet decision](docs/adr/0001-configurable-qname-length-facet-enforcement.md)
+explains the different NIST and MS settings.
+
 In addition there are 274 hand-crafted tests covering XML parsing, namespaces,
 XPath evaluation, XSD validation, serialization round-trips, and source ranges.
 

@@ -39,7 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Lookup tables index expanded names and share the original definitions.
   Each validation can start up to four workers for its first large run of
   siblings. Errors retain their serial order.
-- Include live attribute edits in whole-root compact import estimates.
+- Include the original XML span and live attribute edits in whole-root
+  compact import estimates, even after appending a subtree. Reuse processing
+  instruction data already copied during bulk imports.
   Repacking attribute slots leaves the string arena in place when only
   slots need reclaiming.
 - Borrow imported and edited strings during namespace repair. Byte output
@@ -56,8 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Serialize large compact non-indented elements in
   `Document::write_node_standalone_bytes` on up to 4 threads, in bounded waves
   that produce byte-identical output without holding a second full copy of the
-  document: worker buffers are capped, and a child too large for one is
-  written straight into the output.
+  document. Both standalone serializers reuse workers across waves, fit
+  unescaped text by its byte count and replay oversized children in order.
 - Check the sibling count before considering parallel serialization and query
   OS parallelism once per process, so serializing many small subtrees of a
   large document pays no per-call overhead.
@@ -69,7 +71,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Limit ASCII character references to text and attribute values. XML names,
   comments, CDATA and processing instructions retain their UTF-8 content.
-- Reject nonzero padding bits in `xs:base64Binary` values.
+- Reject nonzero padding bits and non-XML whitespace in `xs:base64Binary`.
+  Reject embedded whitespace in `xs:hexBinary` and apply the W3C issue 4052
+  correction to the bundled test expectation (ADR 0023).
+- Reject `xsi:nil="true"` on elements with fixed values. Check type
+  derivation and keep declaration constraints when applying `xsi:type`.
+- Preserve inherited children in attribute-only extensions. Allow empty
+  repetitions of nullable sequences and leave extension elements for
+  the next particle when an optional repetition has no match.
+- Enforce the minimum count for a selected wildcard in a choice.
 - Resolve `xsi:type` by expanded name, including across long derivation
   chains. Preserve choices and sequence occurrence limits in extensions.
 - Enforce required choice counts even when the input ends early or a

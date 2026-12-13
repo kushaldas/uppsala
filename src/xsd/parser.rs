@@ -33,6 +33,13 @@ use super::types::{
 };
 use super::{is_xs_element, XS_NAMESPACE};
 
+fn is_true(value: &str) -> bool {
+    matches!(
+        value.trim_matches(crate::parser::is_xml_whitespace),
+        "true" | "1"
+    )
+}
+
 /// Parse a top-level or local `<xs:element>` declaration into an `ElementDecl`.
 ///
 /// Handles:
@@ -79,7 +86,7 @@ pub(super) fn parse_element_decl(
         None => MaxOccurs::Bounded(1),
     };
 
-    let nillable = elem.get_attribute("nillable") == Some("true");
+    let nillable = elem.get_attribute("nillable").is_some_and(is_true);
     let fixed = elem.get_attribute("fixed").map(|s| s.to_string());
 
     // Parse block attribute (or use blockDefault)
@@ -144,7 +151,7 @@ pub(super) fn parse_element_decl(
         block_restriction: block_rst,
         is_ref: false,
         substitution_group: parse_substitution_group(elem, schema_target_ns),
-        is_abstract: elem.get_attribute("abstract") == Some("true"),
+        is_abstract: elem.get_attribute("abstract").is_some_and(is_true),
         fixed,
         identity_constraints: parse_identity_constraints(doc, node),
     })
@@ -416,12 +423,6 @@ pub(super) fn parse_complex_type(
         .ok_or_else(|| XmlError::validation("Expected element node for complexType"))?;
 
     let name = elem.get_attribute("name").map(|s| s.to_string());
-    let is_true = |value: &str| {
-        matches!(
-            value.trim_matches(crate::parser::is_xml_whitespace),
-            "true" | "1"
-        )
-    };
     let mut mixed = elem.get_attribute("mixed").is_some_and(is_true);
 
     // Parse block attribute on complexType (or use blockDefault)

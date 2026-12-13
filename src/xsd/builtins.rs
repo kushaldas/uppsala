@@ -428,88 +428,23 @@ pub(crate) fn whitespace_for_type(bt: &BuiltInType) -> WhiteSpaceHandling {
     }
 }
 
-/// Lookup table for single-pass zero-allocation `xs:base64Binary` validation:
-/// 0 = invalid, 1 = base64 data char (`A-Z`, `a-z`, `0-9`, `+`, `/`),
-/// 2 = ASCII whitespace (` `, `\t`, `\n`, `\r`, `\x0B`, `\x0C`),
-/// 3 = padding (`=`), 4 = non-ASCII (defer to `char` fallback).
-const BASE64_LUT: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        t[i] = if i >= 0x80 {
-            4
-        } else {
-            match i as u8 {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => 1,
-                b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C => 2,
-                b'=' => 3,
-                _ => 0,
-            }
-        };
-        i += 1;
-    }
-    t
-};
-
-/// Zero-allocation single-pass `xs:base64Binary` validator.
+/// Validate and count decoded octets in one pass. Only XML whitespace
+/// may separate base64 characters, including the padding characters.
 #[inline]
-fn is_valid_base64_binary(text: &str) -> bool {
+fn base64_binary_length(text: &str) -> Option<usize> {
     let mut non_ws = 0usize;
-    let mut pad_count = 0u8;
+    let mut padding = 0u8;
     let mut last = 0;
-    for &b in text.as_bytes() {
-        match BASE64_LUT[b as usize] {
-            1 => {
-                if pad_count > 0 {
-                    return false;
-                }
-                last = b;
-                non_ws += 1;
-            }
-            2 => {}
-            3 => {
-                pad_count = pad_count.saturating_add(1);
-                if pad_count > 2 {
-                    return false;
-                }
-                non_ws += 1;
-            }
-            4 => {
-                // Rare non-ASCII path: mirror `c.is_whitespace()` filtering.
-                return is_valid_base64_binary_unicode(text);
-            }
-            _ => return false,
+    for b in text.bytes() {
+        match b {
+            b' ' | b'\t' | b'\n' | b'\r' => continue,
+            b'=' if padding < 2 => padding += 1,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' if padding == 0 => last = b,
+            _ => return None,
         }
+        non_ws += 1;
     }
-    valid_base64_tail(non_ws, pad_count, last)
-}
-
-#[cold]
-fn is_valid_base64_binary_unicode(text: &str) -> bool {
-    let mut non_ws = 0usize;
-    let mut pad_count = 0u8;
-    let mut last = 0;
-    for c in text.chars() {
-        if c.is_whitespace() {
-            continue;
-        }
-        if c == '=' {
-            pad_count = pad_count.saturating_add(1);
-            if pad_count > 2 {
-                return false;
-            }
-            non_ws += 1;
-        } else if c.is_ascii_alphanumeric() || c == '+' || c == '/' {
-            if pad_count > 0 {
-                return false;
-            }
-            last = c as u8;
-            non_ws += 1;
-        } else {
-            return false;
-        }
-    }
-    valid_base64_tail(non_ws, pad_count, last)
+    valid_base64_tail(non_ws, padding, last).then(|| non_ws / 4 * 3 - usize::from(padding))
 }
 
 /// The final sextet must have zeroes in all unused bits. The two
@@ -524,32 +459,13 @@ fn valid_base64_tail(len: usize, padding: u8, last: u8) -> bool {
         }
 }
 
-/// Zero-allocation single-pass `xs:hexBinary` validator.
+/// Whitespace collapse can remove surrounding whitespace, but any
+/// separator left between hex digits makes the lexical form invalid.
 #[inline]
-fn is_valid_hex_binary(text: &str) -> bool {
-    let mut non_ws = 0usize;
-    for &b in text.as_bytes() {
-        if b.is_ascii_hexdigit() {
-            non_ws += 1;
-        } else if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
-            continue;
-        } else if b >= 0x80 {
-            let mut count = 0usize;
-            for c in text.chars() {
-                if c.is_whitespace() {
-                    continue;
-                }
-                if !c.is_ascii_hexdigit() {
-                    return false;
-                }
-                count += 1;
-            }
-            return count.is_multiple_of(2);
-        } else {
-            return false;
-        }
-    }
-    non_ws.is_multiple_of(2)
+fn hex_binary_length(text: &str) -> Option<usize> {
+    let digits = text.trim_matches(crate::parser::is_xml_whitespace);
+    (digits.len().is_multiple_of(2) && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(digits.len() / 2)
 }
 
 /// Apply XSD whiteSpace normalization to a string value.
@@ -647,7 +563,7 @@ pub(crate) fn validate_builtin_value(
         | BuiltInType::Token => return,
         BuiltInType::AnyURI if lenient => return,
         BuiltInType::Base64Binary => {
-            if !is_valid_base64_binary(text) {
+            if base64_binary_length(text).is_none() {
                 let normalized =
                     apply_whitespace_normalization(text, &WhiteSpaceHandling::Collapse);
                 errors.push(ValidationError {
@@ -659,7 +575,7 @@ pub(crate) fn validate_builtin_value(
             return;
         }
         BuiltInType::HexBinary => {
-            if !is_valid_hex_binary(text) {
+            if hex_binary_length(text).is_none() {
                 let normalized =
                     apply_whitespace_normalization(text, &WhiteSpaceHandling::Collapse);
                 errors.push(ValidationError {
@@ -1266,35 +1182,11 @@ pub(crate) fn type_aware_length(
     base_type: &BuiltInType,
     doc: &Document,
     node: NodeId,
-) -> usize {
-    match base_type {
-        BuiltInType::HexBinary => {
-            // Each pair of hex characters = 1 octet
-            let trimmed = text.trim();
-            trimmed.len() / 2
-        }
-        BuiltInType::Base64Binary => {
-            // Count decoded octets from base64 without allocating.
-            let mut non_ws = 0usize;
-            let mut trailing_pad = 0usize;
-            for c in text.chars() {
-                if c.is_whitespace() {
-                    continue;
-                }
-                non_ws += 1;
-                if c == '=' {
-                    trailing_pad += 1;
-                } else {
-                    trailing_pad = 0;
-                }
-            }
-            if non_ws == 0 {
-                return 0;
-            }
-            let non_padding = non_ws - trailing_pad;
-            // Each 4 base64 chars = 3 bytes, minus padding bytes
-            (non_padding * 3) / 4
-        }
+) -> Option<usize> {
+    // Invalid binary values already have a lexical error and no decoded length.
+    Some(match base_type {
+        BuiltInType::HexBinary => return hex_binary_length(text),
+        BuiltInType::Base64Binary => return base64_binary_length(text),
         BuiltInType::QName => {
             // XSD spec: QName length = len(namespace URI) + len(local name).
             // We resolve the QName prefix against the instance document's namespace context.
@@ -1320,7 +1212,7 @@ pub(crate) fn type_aware_length(
             }
         }
         _ => text.len(),
-    }
+    })
 }
 
 pub(crate) fn validate_facet(
@@ -1340,7 +1232,9 @@ pub(crate) fn validate_facet(
     match facet {
         Facet::MinLength(min) => {
             if !skip_length {
-                let len = type_aware_length(text, base_type, doc, node);
+                let Some(len) = type_aware_length(text, base_type, doc, node) else {
+                    return;
+                };
                 if len < *min {
                     errors.push(ValidationError {
                         message: format!("Value length {} is less than minLength {}", len, min),
@@ -1352,7 +1246,9 @@ pub(crate) fn validate_facet(
         }
         Facet::MaxLength(max) => {
             if !skip_length {
-                let len = type_aware_length(text, base_type, doc, node);
+                let Some(len) = type_aware_length(text, base_type, doc, node) else {
+                    return;
+                };
                 if len > *max {
                     errors.push(ValidationError {
                         message: format!("Value length {} exceeds maxLength {}", len, max),
@@ -1364,7 +1260,9 @@ pub(crate) fn validate_facet(
         }
         Facet::Length(expected) => {
             if !skip_length {
-                let len = type_aware_length(text, base_type, doc, node);
+                let Some(len) = type_aware_length(text, base_type, doc, node) else {
+                    return;
+                };
                 if len != *expected {
                     errors.push(ValidationError {
                         message: format!("Value length {} does not match length {}", len, expected),

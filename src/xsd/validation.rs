@@ -766,6 +766,12 @@ impl XsdValidator {
                 .get_or_init(|| as_particles(&base_ct.content).map(SegList::root))
                 .clone()?,
         };
+        // With no local compositor the parser retains the base reference.
+        // A base that contributed particles has complex content, so an
+        // attribute-only extension inherits that exact particle list.
+        if matches!(ct.content, ContentModel::SimpleContent(_)) {
+            return Some(base_particles);
+        }
         let own_particles = as_particles(&ct.content)?;
         Some(SegList::extend(&base_particles, own_particles))
     }
@@ -987,113 +993,104 @@ impl XsdValidator {
         )
     }
 
-    /// Check if xsi:type substitution is blocked by element or type block constraints.
-    ///
-    /// Per XSD §3.4.4.2 "Type Derivation OK (Complex)", blocking is checked against:
-    /// 1. The element declaration's block (`decl_block_ext`/`decl_block_rst`) — blocks any
-    ///    derivation step in the entire chain that uses the blocked method.
-    /// 2. The declared type's block (`decl_type_block_ext`/`decl_type_block_rst`) — same rule,
-    ///    applied to the type that the element declaration refers to.
-    ///
-    /// Intermediate types' block constraints do NOT affect xsi:type substitution checking.
-    ///
-    /// Returns `Some(error_message)` if blocked, `None` if allowed.
-    fn check_type_substitution_blocked(
+    /// Walk only the steps between the override and the declared type.
+    /// Ancestors above the declaration do not participate in its block check.
+    fn check_xsi_type(
         &self,
-        xsi_type: &TypeDef,
-        decl_block_ext: bool,
-        decl_block_rst: bool,
-        decl_type_block_ext: bool,
-        decl_type_block_rst: bool,
-    ) -> Option<String> {
-        // Walk up the derivation chain of the xsi:type type.
-        // Track which derivation methods appear in the chain.
-        let mut has_extension_in_chain = false;
-        let mut has_restriction_in_chain = false;
-        let mut current = xsi_type;
-        let mut seen = HashSet::new();
-
-        while let TypeDef::Complex(ct) = current {
-            let is_extension = match ct.derived_by_extension {
-                Some(true) => true,
-                Some(false) => false,
-                None => break, // Not derived, we're at a root type
-            };
-
-            if is_extension {
-                has_extension_in_chain = true;
-            } else {
-                has_restriction_in_chain = true;
-            }
-
-            // Check element-level block against accumulated chain
-            if has_extension_in_chain && decl_block_ext {
-                return Some(
-                    "Type substitution blocked: derivation chain includes extension, which is blocked by element declaration".to_string(),
-                );
-            }
-            if has_restriction_in_chain && decl_block_rst {
-                return Some(
-                    "Type substitution blocked: derivation chain includes restriction, which is blocked by element declaration".to_string(),
-                );
-            }
-
-            // Check the declared type's block against accumulated chain
-            if has_extension_in_chain && decl_type_block_ext {
-                return Some(
-                    "Type substitution blocked: derivation chain includes extension, which is blocked by the declared type".to_string(),
-                );
-            }
-            if has_restriction_in_chain && decl_type_block_rst {
-                return Some(
-                    "Type substitution blocked: derivation chain includes restriction, which is blocked by the declared type".to_string(),
-                );
-            }
-
-            // Move up to base type
-            if let Some(ref base_key) = ct.base_type {
-                if !seen.insert(base_key.clone()) {
-                    return Some(format!(
-                        "Type derivation cycle detected involving '{}'",
-                        base_key.1
-                    ));
-                }
-                if let Some(base_td) = self.types.get(base_key) {
-                    current = base_td;
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
+        override_type: &XsiTypeResult<'_>,
+        decl: &ElementDecl,
+    ) -> Result<(), String> {
+        let (mut block_ext, mut block_rst) = (decl.block_extension, decl.block_restriction);
+        if let Some(TypeDef::Complex(ct)) = self.resolve_type(&decl.type_ref) {
+            block_ext |= ct.block_extension;
+            block_rst |= ct.block_restriction;
         }
-        None
-    }
-
-    /// Check if `xsi_type` is the declared type or derived from it.
-    ///
-    /// The declared element type is given as a `TypeRef`. Returns `true` if the
-    /// xsi:type is valid for substitution (ignoring block constraints).
-    fn is_type_derived_from_decl(&self, key: &QNameKey, decl_type_ref: &TypeRef) -> bool {
-        let (ns, name) = match decl_type_ref {
-            TypeRef::Named(ns, name) => (ns, name),
-            TypeRef::BuiltIn(bt) => return *bt == BuiltInType::AnyType,
-            TypeRef::Inline(_) => return true,
+        let (name, mut current, mut builtin) = match override_type {
+            XsiTypeResult::BuiltIn(BuiltInType::NOTATION) => {
+                return Err("xs:NOTATION cannot be used as the type of an element".to_string());
+            }
+            XsiTypeResult::BuiltIn(bt) => (self.builtin_type_name(bt), None, bt),
+            XsiTypeResult::Named(key, td) => {
+                (key.1.as_str(), Some((*key, *td)), &BuiltInType::AnyType)
+            }
+            XsiTypeResult::NotFound(name) => return Err(format!("xsi:type '{name}' not found")),
         };
-        let mut current = key;
-        // A valid derivation cannot visit more named types than the schema
-        // contains. This also terminates on cycles without cloning any keys.
+        let invalid = || format!("xsi:type '{name}' is not derived from the declared element type");
+        // At most one visit per named type in an acyclic chain.
         for _ in 0..self.types.len() {
-            if &current.0 == ns && &current.1 == name {
-                return true;
+            let Some((key, td)) = current else { break };
+            if matches!(&decl.type_ref, TypeRef::Named(ns, local) if (&key.0, &key.1) == (ns, local))
+            {
+                return Ok(());
             }
-            let Some(TypeDef::Complex(ct)) = self.types.get(current) else {
-                break;
+            let extension =
+                matches!(td, TypeDef::Complex(ct) if ct.derived_by_extension == Some(true));
+            if (extension && block_ext) || (!extension && block_rst) {
+                let method = if extension {
+                    "extension"
+                } else {
+                    "restriction"
+                };
+                return Err(format!("Type substitution blocked by {method}"));
+            }
+            let base = match td {
+                TypeDef::Complex(ct) => {
+                    if let ContentModel::SimpleContent(tr) = &ct.content {
+                        if let TypeRef::BuiltIn(bt) = tr.as_ref() {
+                            builtin = bt;
+                        }
+                    }
+                    ct.base_type.as_ref()
+                }
+                TypeDef::Simple(st) => {
+                    builtin = if st.is_list {
+                        &BuiltInType::AnySimpleType
+                    } else {
+                        &st.base
+                    };
+                    st.base_type_ref.as_ref()
+                }
             };
-            let Some(base) = &ct.base_type else { break };
-            current = base;
+            current = match base {
+                Some(key) => Some((key, self.types.get(key).ok_or_else(invalid)?)),
+                None => None,
+            };
         }
-        false
+        let TypeRef::BuiltIn(declared) = &decl.type_ref else {
+            return Err(invalid());
+        };
+        if current.is_some() {
+            return Err(invalid());
+        }
+        // Built-in simple types derive by restriction. Walk their direct
+        // bases so, for example, xs:int can narrow xs:integer but not vice versa.
+        use BuiltInType::*;
+        while builtin != declared {
+            if block_rst {
+                return Err("Type substitution blocked by restriction".to_string());
+            }
+            builtin = match builtin {
+                Byte => &Short,
+                Short => &Int,
+                Int => &Long,
+                Long | NonNegativeInteger | NonPositiveInteger => &Integer,
+                Integer => &Decimal,
+                NegativeInteger => &NonPositiveInteger,
+                PositiveInteger | UnsignedLong => &NonNegativeInteger,
+                UnsignedByte => &UnsignedShort,
+                UnsignedShort => &UnsignedInt,
+                UnsignedInt => &UnsignedLong,
+                ID | IDREF | ENTITY => &NCName,
+                NCName => &Name,
+                Name | Language | NMTOKEN => &Token,
+                Token => &NormalizedString,
+                NormalizedString => &String,
+                AnyType => return Err(invalid()),
+                AnySimpleType => &AnyType,
+                _ => &AnySimpleType,
+            };
+        }
+        Ok(())
     }
 
     fn exempt_attribute(ns: Option<&str>, prefix: Option<&str>, local: &str) -> bool {
@@ -1168,6 +1165,7 @@ impl XsdValidator {
         }
 
         // Zero-materialization check for xsi:nil="true" / xsi:type (only when attributes exist)
+        let mut xsi_type = None;
         let mut nilled = false;
         if doc.has_attributes(node) {
             if let Some(value) = doc.get_attribute_ns(node, XSI_NAMESPACE, "nil") {
@@ -1190,6 +1188,14 @@ impl XsdValidator {
                     });
                     return;
                 }
+                if decl.fixed.is_some() {
+                    errors.push(ValidationError {
+                        message: "Element with a fixed value cannot have xsi:nil='true'"
+                            .to_string(),
+                        line: Some(doc.node_line(node)),
+                        column: Some(doc.node_column(node)),
+                    });
+                }
                 if doc.children_iter(node).any(|c| {
                     doc.node_kind_tag_of(c) == Some(NodeKindTag::Element)
                         || doc.text_content(c).is_some_and(|s| !s.is_empty())
@@ -1203,129 +1209,33 @@ impl XsdValidator {
                 // A nilled element still has a type and attribute constraints.
             }
 
-            // Check for xsi:type override
-            if let Some(xsi_type_ref) = self.resolve_xsi_type(doc, node) {
-                match xsi_type_ref {
-                    XsiTypeResult::BuiltIn(bt) => {
-                        if bt == BuiltInType::NOTATION {
-                            errors.push(ValidationError {
-                                message: "xs:NOTATION cannot be used as the type of an element"
-                                    .to_string(),
-                                line: Some(doc.node_line(node)),
-                                column: Some(doc.node_column(node)),
-                            });
-                            return;
-                        }
-                        if bt == BuiltInType::AnyType {
-                            self.validate_children_against_global_decls(doc, node, errors);
-                        } else {
-                            Self::validate_simple_attributes(doc, node, errors);
-                            if nilled {
-                                return;
-                            }
-                            if self.element_has_child_elements(doc, node) {
-                                errors.push(ValidationError {
-                                    message: format!(
-                                        "Element with xsi:type '{}' must not have child elements",
-                                        self.builtin_type_name(&bt)
-                                    ),
-                                    line: Some(doc.node_line(node)),
-                                    column: Some(doc.node_column(node)),
-                                });
-                                return;
-                            }
-                            with_element_text(doc, node, |text| {
-                                validate_builtin_value(text, &bt, doc, node, errors, self.lenient);
-                            });
-                        }
-                        return;
-                    }
-                    XsiTypeResult::Named(key, td) => {
-                        if !self.is_type_derived_from_decl(key, &decl.type_ref) {
-                            let type_name = match td {
-                                TypeDef::Complex(ct) => ct.name.as_deref().unwrap_or("anonymous"),
-                                TypeDef::Simple(st) => st.name.as_deref().unwrap_or("anonymous"),
-                            };
-                            errors.push(ValidationError {
-                                message: format!(
-                                    "xsi:type '{}' is not derived from the declared element type",
-                                    type_name,
-                                ),
-                                line: Some(doc.node_line(node)),
-                                column: Some(doc.node_column(node)),
-                            });
-                            return;
-                        }
-                        let (decl_type_block_ext, decl_type_block_rst) = match &decl.type_ref {
-                            TypeRef::Named(ns, name) => {
-                                if let Some(TypeDef::Complex(ct)) =
-                                    self.lookup_type(ns.as_deref(), name)
-                                {
-                                    (ct.block_extension, ct.block_restriction)
-                                } else {
-                                    (false, false)
-                                }
-                            }
-                            _ => (false, false),
-                        };
-                        if let Some(block_msg) = self.check_type_substitution_blocked(
-                            td,
-                            decl.block_extension,
-                            decl.block_restriction,
-                            decl_type_block_ext,
-                            decl_type_block_rst,
-                        ) {
-                            errors.push(ValidationError {
-                                message: block_msg,
-                                line: Some(doc.node_line(node)),
-                                column: Some(doc.node_column(node)),
-                            });
-                            return;
-                        }
-                        match td {
-                            TypeDef::Complex(ct) => {
-                                self.validate_complex_content(
-                                    doc,
-                                    node,
-                                    ct,
-                                    errors,
-                                    nilled,
-                                    parallel_available,
-                                );
-                            }
-                            TypeDef::Simple(st) => {
-                                Self::validate_simple_attributes(doc, node, errors);
-                                if nilled {
-                                    return;
-                                }
-                                if self.element_has_child_elements(doc, node) {
-                                    errors.push(ValidationError {
-                                        message:
-                                            "Element with simple xsi:type must not have child elements"
-                                                .to_string(),
-                                        line: Some(doc.node_line(node)),
-                                        column: Some(doc.node_column(node)),
-                                    });
-                                    return;
-                                }
-                                self.validate_simple_content(doc, node, st, errors);
-                            }
-                        }
-                        return;
-                    }
-                    XsiTypeResult::NotFound(type_name) => {
-                        errors.push(ValidationError {
-                            message: format!("xsi:type '{}' not found", type_name),
-                            line: Some(doc.node_line(node)),
-                            column: Some(doc.node_column(node)),
-                        });
-                        return;
-                    }
+            xsi_type = self.resolve_xsi_type(doc, node);
+            if let Some(ref override_type) = xsi_type {
+                if let Err(message) = self.check_xsi_type(override_type, decl) {
+                    errors.push(ValidationError {
+                        message,
+                        line: Some(doc.node_line(node)),
+                        column: Some(doc.node_column(node)),
+                    });
+                    return;
                 }
             }
         }
 
-        let type_def = self.resolve_type(&decl.type_ref);
+        // Dispatch once for both the declared and overridden type. Fixed
+        // values and identity constraints always come from the declaration.
+        let builtin_override;
+        let mut type_ref = &decl.type_ref;
+        let type_def = match xsi_type {
+            Some(XsiTypeResult::Named(_, td)) => Some(td),
+            Some(XsiTypeResult::BuiltIn(bt)) => {
+                builtin_override = TypeRef::BuiltIn(bt);
+                type_ref = &builtin_override;
+                None
+            }
+            Some(XsiTypeResult::NotFound(_)) => return, // reported by check_xsi_type
+            None => self.resolve_type(type_ref),
+        };
 
         match type_def {
             Some(TypeDef::Complex(ct)) => {
@@ -1353,7 +1263,7 @@ impl XsdValidator {
                 }
                 self.validate_simple_content(doc, node, st, errors);
             }
-            None => match &decl.type_ref {
+            None => match type_ref {
                 TypeRef::BuiltIn(bt) => match bt {
                     BuiltInType::AnyType => {
                         self.validate_children_against_global_decls(doc, node, errors);
@@ -1398,7 +1308,7 @@ impl XsdValidator {
         }
 
         // Check fixed-value constraint (raw lexical comparison, no whitespace normalization)
-        if let Some(ref fixed_value) = decl.fixed {
+        if let Some(fixed_value) = decl.fixed.as_ref().filter(|_| !nilled) {
             with_element_text(doc, node, |text| {
                 if text != *fixed_value {
                     errors.push(ValidationError {
@@ -1830,7 +1740,7 @@ impl XsdValidator {
             }
             ContentModel::SimpleContent(type_ref) => {
                 let mut current = type_ref.as_ref();
-                let mut seen = Vec::new();
+                let mut seen = HashSet::new();
                 let failure = loop {
                     if let TypeRef::BuiltIn(bt) = current {
                         if matches!(bt, BuiltInType::AnyType) {
@@ -1847,10 +1757,9 @@ impl XsdValidator {
                         break None;
                     }
                     if let TypeRef::Named(ns, name) = current {
-                        if seen.contains(&(ns, name)) {
+                        if !seen.insert((ns, name)) {
                             break Some("Complex type derivation cycle detected".to_string());
                         }
-                        seen.push((ns, name));
                     }
                     match self.resolve_type(current) {
                         Some(TypeDef::Simple(st)) => {
@@ -1864,6 +1773,20 @@ impl XsdValidator {
                         }
                         Some(TypeDef::Complex(base)) => match &base.content {
                             ContentModel::SimpleContent(base_ref) => current = base_ref.as_ref(),
+                            // An inherited all group keeps its unordered semantics.
+                            ContentModel::All(particles) => {
+                                self.validate_all(doc, &child_elements, particles, node, errors);
+                                if !ct.mixed
+                                    && doc.children_iter(node).any(|c| {
+                                        doc.text_content(c).is_some_and(|text| {
+                                            !text.chars().all(crate::parser::is_xml_whitespace)
+                                        })
+                                    })
+                                {
+                                    break Some("Non-whitespace text content is not allowed in element-only content".to_string());
+                                }
+                                break None;
+                            }
                             _ => break None,
                         },
                         None => {
@@ -2107,8 +2030,7 @@ impl XsdValidator {
                             self.validate_matched_batch(doc, &jobs, errors, parallel_available);
                         }
                         if count < particle.min_occurs {
-                            if seq_reps >= compositor_min {
-                                child_idx = start_idx;
+                            if seq_reps >= compositor_min && child_idx == start_idx {
                                 break 'outer;
                             }
                             errors.push(ValidationError {
@@ -2122,38 +2044,33 @@ impl XsdValidator {
                             break 'outer;
                         }
                     }
-                    ParticleKind::Sequence(sub_particles) => {
-                        let sub_min = particle.min_occurs;
-                        let sub_max = &particle.max_occurs;
+                    ParticleKind::Sequence(sub_particles) | ParticleKind::Choice(sub_particles) => {
                         let before = errors.len();
-                        let consumed = self.validate_sequence(
+                        let validate = match particle.kind {
+                            ParticleKind::Sequence(_) => Self::validate_sequence,
+                            _ => Self::validate_choice,
+                        };
+                        let consumed = validate(
+                            self,
                             doc,
                             &children[child_idx..],
                             sub_particles,
-                            sub_min,
-                            sub_max,
+                            particle.min_occurs,
+                            &particle.max_occurs,
                             parent,
                             errors,
                             parallel_available,
                         );
-                        child_idx += consumed;
-                        if errors.len() > before {
+                        // A failed probe for an optional repetition belongs to the
+                        // following particle. Never discard errors after a match.
+                        if consumed == 0
+                            && child_idx == start_idx
+                            && seq_reps >= compositor_min
+                            && errors.len() > before
+                        {
+                            errors.truncate(before);
                             break 'outer;
                         }
-                    }
-                    ParticleKind::Choice(sub_particles) => {
-                        let sub_min = particle.min_occurs;
-                        let sub_max = &particle.max_occurs;
-                        let consumed = self.validate_choice(
-                            doc,
-                            &children[child_idx..],
-                            sub_particles,
-                            sub_min,
-                            sub_max,
-                            parent,
-                            errors,
-                            parallel_available,
-                        );
                         child_idx += consumed;
                     }
                     ParticleKind::Any {
@@ -2200,8 +2117,7 @@ impl XsdValidator {
                             }
                         }
                         if count < particle.min_occurs {
-                            if seq_reps >= compositor_min {
-                                child_idx = start_idx;
+                            if seq_reps >= compositor_min && child_idx == start_idx {
                                 break 'outer;
                             }
                             errors.push(ValidationError {
@@ -2229,7 +2145,9 @@ impl XsdValidator {
             }
         }
 
-        if seq_reps < compositor_min {
+        // Empty repetitions can satisfy the remainder without looping up to
+        // minOccurs, even when the last child was just consumed.
+        if seq_reps < compositor_min && !particles.clone().all(Self::particle_is_nullable) {
             errors.push(ValidationError {
                 message: format!(
                     "Sequence must occur at least {} time(s), found {}",
@@ -2449,6 +2367,16 @@ impl XsdValidator {
                                 } else {
                                     break;
                                 }
+                            }
+                            if count < p.min_occurs {
+                                errors.push(ValidationError {
+                                    message: format!(
+                                        "Expected at least {} element(s) matching wildcard in choice, found {}",
+                                        p.min_occurs, count
+                                    ),
+                                    line: Some(doc.node_line(current_child)),
+                                    column: Some(doc.node_column(current_child)),
+                                });
                             }
                             matched_any = count > 0;
                             if matched_any {
@@ -2724,7 +2652,10 @@ impl XsdValidator {
 
         if st.is_list {
             // List type: value is whitespace-separated items
-            let items: Vec<&str> = text.split_whitespace().collect();
+            let items: Vec<&str> = text
+                .split(crate::parser::is_xml_whitespace)
+                .filter(|s| !s.is_empty())
+                .collect();
 
             // Validate each item against the item type
             if let Some(ref item_bt) = st.item_type {

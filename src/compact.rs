@@ -660,8 +660,10 @@ impl<'a> CompactTree<'a> {
         let src_root = self.nodes[src_id];
         if src_id == 1 && end == self.nodes.len() && self.tree_node_len as usize == self.nodes.len()
         {
-            let owned_bytes = if self.has_source_ranges
-                && src_root.kind == KIND_ELEMENT
+            // Appends invalidate tree-wide source ranges but leave the parsed
+            // root's original span intact. WholeOwned also copies those
+            // input-backed names and values alongside the imported strings.
+            let owned_bytes = if src_root.kind == KIND_ELEMENT
                 && (src_root.flags & FLAG_NAME_OWNED) == 0
                 && (src_root.byte_end_pos as usize) >= (src_root.byte_pos as usize)
                 && (src_root.byte_end_pos as usize) <= src_input.len()
@@ -2015,6 +2017,47 @@ impl<'a> CompactTree<'a> {
             Some(start as u32)
         };
 
+        // A processing instruction can mix a borrowed target with normalized
+        // owned data. Rebase each part already included in the bulk copy, so
+        // the import hint also covers large PIs and repeated owned clones.
+        let copy_pi_part =
+            |dst: &mut String, text: &str, owned: bool, offset: usize| match bulk_mode {
+                BulkMode::WholeOwned { dst_str_base } if owned => {
+                    Some((dst_str_base + offset) as u32)
+                }
+                BulkMode::SourceRange {
+                    src_byte_base,
+                    src_byte_end,
+                    dst_str_base,
+                } if !owned && offset >= src_byte_base && offset + text.len() <= src_byte_end => {
+                    Some((dst_str_base + (offset - src_byte_base)) as u32)
+                }
+                _ => push_owned(dst, text),
+            };
+        let copy_pi = |dst: &mut Self, sn: CompactNode| -> Option<(u32, u8, u32)> {
+            let owned = sn.flags & FLAG_NAME_OWNED != 0;
+            let target_start = sn.byte_pos as usize + if owned { 0 } else { 2 };
+            let target = copy_pi_part(
+                &mut dst.owned_strings,
+                src.pi_target_str(sn, src_input),
+                owned,
+                target_start,
+            )?;
+            let Some(data) = src.pi_data_str(sn, src_input) else {
+                return Some((target, FLAG_NAME_OWNED, 0));
+            };
+            let (start, len) = src.pi_data[sn.aux1 as usize];
+            let offset = copy_pi_part(
+                &mut dst.owned_strings,
+                data,
+                start & PI_DATA_OWNED_BIT != 0,
+                (start & !PI_DATA_OWNED_BIT) as usize,
+            )?;
+            let idx = dst.pi_data.len() as u32;
+            dst.pi_data.push((offset | PI_DATA_OWNED_BIT, len));
+            Some((target, FLAG_NAME_OWNED | FLAG_PI_HAS_DATA, idx))
+        };
+
         // Fast specialized path 1: `BulkMode::WholeOwned` (e.g. `agg.append(deepcopy(e))`),
         // offsets into the bulk-copied arena can be rebased directly. Strings
         // from the input or edit arena are copied individually.
@@ -2191,19 +2234,7 @@ impl<'a> CompactTree<'a> {
                         });
                     }
                     KIND_PI => {
-                        let target = src.pi_target_str(sn, src_input);
-                        let toff = push_owned(&mut self.owned_strings, target)?;
-                        let mut flags = FLAG_NAME_OWNED;
-                        let aux1 = if let Some(data) = src.pi_data_str(sn, src_input) {
-                            let doff = push_owned(&mut self.owned_strings, data)?;
-                            let idx = self.pi_data.len() as u32;
-                            self.pi_data
-                                .push((doff | PI_DATA_OWNED_BIT, data.len() as u32));
-                            flags |= FLAG_PI_HAS_DATA;
-                            idx
-                        } else {
-                            0
-                        };
+                        let (toff, flags, aux1) = copy_pi(self, sn)?;
                         self.nodes.push(CompactNode {
                             kind: KIND_PI,
                             flags,
@@ -2216,7 +2247,7 @@ impl<'a> CompactTree<'a> {
                             byte_pos: toff,
                             byte_end_pos: 0,
                             aux1,
-                            aux2: target.len() as u32,
+                            aux2: sn.aux2,
                         });
                     }
                     _ => return None,
@@ -2452,19 +2483,7 @@ impl<'a> CompactTree<'a> {
                         });
                     }
                     KIND_PI => {
-                        let target = src.pi_target_str(sn, src_input);
-                        let toff = push_owned(&mut self.owned_strings, target)?;
-                        let mut flags = FLAG_NAME_OWNED;
-                        let aux1 = if let Some(data) = src.pi_data_str(sn, src_input) {
-                            let doff = push_owned(&mut self.owned_strings, data)?;
-                            let idx = self.pi_data.len() as u32;
-                            self.pi_data
-                                .push((doff | PI_DATA_OWNED_BIT, data.len() as u32));
-                            flags |= FLAG_PI_HAS_DATA;
-                            idx
-                        } else {
-                            0
-                        };
+                        let (toff, flags, aux1) = copy_pi(self, sn)?;
                         self.nodes.push(CompactNode {
                             kind: KIND_PI,
                             flags,
@@ -2477,7 +2496,7 @@ impl<'a> CompactTree<'a> {
                             byte_pos: toff,
                             byte_end_pos: 0,
                             aux1,
-                            aux2: target.len() as u32,
+                            aux2: sn.aux2,
                         });
                     }
                     _ => return None,
@@ -2624,19 +2643,7 @@ impl<'a> CompactTree<'a> {
                         });
                     }
                     KIND_PI => {
-                        let target = src.pi_target_str(sn, src_input);
-                        let toff = push_owned(&mut self.owned_strings, target)?;
-                        let mut flags = FLAG_NAME_OWNED;
-                        let aux1 = if let Some(data) = src.pi_data_str(sn, src_input) {
-                            let doff = push_owned(&mut self.owned_strings, data)?;
-                            let idx = self.pi_data.len() as u32;
-                            self.pi_data
-                                .push((doff | PI_DATA_OWNED_BIT, data.len() as u32));
-                            flags |= FLAG_PI_HAS_DATA;
-                            idx
-                        } else {
-                            0
-                        };
+                        let (toff, flags, aux1) = copy_pi(self, sn)?;
                         self.nodes.push(CompactNode {
                             kind: KIND_PI,
                             flags,
@@ -2649,7 +2656,7 @@ impl<'a> CompactTree<'a> {
                             byte_pos: toff,
                             byte_end_pos: 0,
                             aux1,
-                            aux2: target.len() as u32,
+                            aux2: sn.aux2,
                         });
                     }
                     _ => return None,
