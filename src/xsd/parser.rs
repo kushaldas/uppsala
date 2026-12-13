@@ -87,7 +87,18 @@ pub(super) fn parse_element_decl(
     };
 
     let nillable = elem.get_attribute("nillable").is_some_and(is_true);
-    let fixed = elem.get_attribute("fixed").map(|s| s.to_string());
+    // The declared type may turn out to be a QName, whose value depends on
+    // the bindings in scope here. Resolve each token while they are at hand.
+    let fixed = elem.get_attribute("fixed").map(|value| {
+        Box::new(super::types::FixedValue {
+            text: value.to_string(),
+            qnames: value
+                .split(crate::parser::is_xml_whitespace)
+                .filter(|token| !token.is_empty())
+                .map(|token| resolve_qname(doc, node, token, "fixed").ok())
+                .collect(),
+        })
+    });
 
     // Parse block attribute (or use blockDefault)
     let (block_ext, block_rst) = if let Some(block) = elem.get_attribute("block") {
@@ -680,6 +691,38 @@ pub(super) fn parse_complex_type(
                                                         min_occ,
                                                         max_occ,
                                                     );
+                                                }
+                                                "all" => {
+                                                    content = ContentModel::All(parse_particles(
+                                                        doc,
+                                                        gc_child,
+                                                        local_elem_ns,
+                                                        schema_target_ns,
+                                                        attribute_groups,
+                                                        model_groups,
+                                                        block_default_ext,
+                                                        block_default_rst,
+                                                    )?);
+                                                }
+                                                "group" => {
+                                                    if let Some(ref_name) =
+                                                        gc_child_elem.get_attribute("ref")
+                                                    {
+                                                        let key = (
+                                                            resolve_ref_namespace(
+                                                                doc,
+                                                                gc_child,
+                                                                ref_name,
+                                                                schema_target_ns,
+                                                            ),
+                                                            strip_prefix(ref_name).to_string(),
+                                                        );
+                                                        // Kept for re-resolution after redefine.
+                                                        group_ref = Some(key.clone());
+                                                        if let Some(mg) = model_groups.get(&key) {
+                                                            content = mg.content.clone();
+                                                        }
+                                                    }
                                                 }
                                                 "attributeGroup" => {
                                                     if let Some(ref_name) =

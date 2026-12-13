@@ -2333,3 +2333,226 @@ fn serial_parents_pass_the_worker_budget_to_their_children() {
         }
     }
 }
+
+#[test]
+fn derivations_use_their_own_all_and_group_models() {
+    assert_instances(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:group name="OnlyA"><xs:sequence><xs:element name="a" minOccurs="0"/></xs:sequence></xs:group>
+      <xs:group name="Tail"><xs:sequence><xs:element name="c"/></xs:sequence></xs:group>
+      <xs:complexType name="AllBase"><xs:all>
+        <xs:element name="a" minOccurs="0"/><xs:element name="b" minOccurs="0"/>
+      </xs:all></xs:complexType>
+      <xs:complexType name="SeqBase"><xs:sequence>
+        <xs:element name="a" minOccurs="0"/><xs:element name="b" minOccurs="0"/>
+      </xs:sequence></xs:complexType>
+      <xs:element name="all"><xs:complexType><xs:complexContent><xs:restriction base="AllBase">
+        <xs:all><xs:element name="a" minOccurs="0"/></xs:all>
+      </xs:restriction></xs:complexContent></xs:complexType></xs:element>
+      <xs:element name="grp"><xs:complexType><xs:complexContent><xs:restriction base="SeqBase">
+        <xs:group ref="OnlyA"/>
+      </xs:restriction></xs:complexContent></xs:complexType></xs:element>
+      <xs:element name="ext"><xs:complexType><xs:complexContent><xs:extension base="SeqBase">
+        <xs:group ref="Tail"/>
+      </xs:extension></xs:complexContent></xs:complexType></xs:element>
+    </xs:schema>"#,
+        &[
+            ("all", "", "", true),
+            ("all", "", "<a/>", true),
+            ("all", "", "<b/>", false),
+            ("all", "", "<a/><b/>", false),
+            ("grp", "", "<a/>", true),
+            ("grp", "", "<b/>", false),
+            ("ext", "", "<a/><b/><c/>", true),
+            ("ext", "", "<c/>", true),
+            ("ext", "", "<a/><b/>", false),
+        ],
+    );
+}
+
+#[test]
+fn empty_elements_take_the_fixed_value() {
+    assert_instances(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:simpleType name="Small"><xs:restriction base="xs:int"><xs:maxInclusive value="5"/></xs:restriction></xs:simpleType>
+      <xs:complexType name="Attr"><xs:simpleContent><xs:extension base="xs:integer">
+        <xs:attribute name="a"/>
+      </xs:extension></xs:simpleContent></xs:complexType>
+      <xs:element name="s" type="xs:string" fixed="yes"/>
+      <xs:element name="n" type="xs:integer" fixed="300"/>
+      <xs:element name="r" type="Small" fixed="3"/>
+      <xs:element name="c" type="Attr" fixed="1"/>
+    </xs:schema>"#,
+        &[
+            ("s", "", "", true),
+            ("s", "i:type='xs:string'", "", true),
+            ("s", "", "<!--c--><?p d?>", true),
+            ("s", "", " ", false),
+            ("s", "", "<![CDATA[no]]>", false),
+            ("n", "", "", true),
+            ("n", "i:type='xs:int'", "", true),
+            // The supplied value is validated against the overriding type.
+            ("n", "i:type='xs:byte'", "", false),
+            ("r", "", "", true),
+            ("c", "a='x'", "", true),
+        ],
+    );
+}
+
+#[test]
+fn fixed_values_normalize_whitespace_and_resolve_qnames() {
+    assert_instances(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:p="urn:a">
+      <xs:simpleType name="Names"><xs:list itemType="xs:QName"/></xs:simpleType>
+      <xs:element name="s" type="xs:string" fixed=" a "/>
+      <xs:element name="b" type="xs:base64Binary" fixed="AAEC"/>
+      <xs:element name="q" type="xs:QName" fixed="p:item"/>
+      <xs:element name="u" type="xs:QName" fixed="item"/>
+      <xs:element name="l" type="Names" fixed="p:a p:b"/>
+    </xs:schema>"#,
+        &[
+            ("s", "", " a ", true),
+            // Identical text, but xs:token collapses the content to "a".
+            ("s", "i:type='xs:token'", " a ", false),
+            ("s", "i:type='xs:token'", "a", false),
+            ("b", "", "AA EC", true),
+            ("b", "", "AAED", false),
+            ("q", "xmlns:p='urn:a'", "p:item", true),
+            ("q", "xmlns:q='urn:a'", "q:item", true),
+            ("q", "xmlns:p='urn:b'", "p:item", false),
+            ("q", "xmlns:p='urn:a'", "p:other", false),
+            ("u", "", "item", true),
+            ("u", "xmlns:p='urn:a'", "p:item", false),
+            ("q", "", "item", false),
+            ("l", "xmlns:z='urn:a'", "z:a   z:b", true),
+            ("l", "xmlns:z='urn:b'", "z:a z:b", false),
+            ("l", "xmlns:z='urn:a'", "z:a", false),
+            ("l", "xmlns:z='urn:a'", "z:a z:b z:b", false),
+        ],
+    );
+}
+
+#[test]
+fn empty_content_rejects_whitespace_text() {
+    assert_instances(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="Base"><xs:sequence><xs:element name="v" minOccurs="0"/></xs:sequence></xs:complexType>
+      <xs:element name="e"><xs:complexType><xs:attribute name="a"/></xs:complexType></xs:element>
+      <xs:element name="m"><xs:complexType mixed="true"/></xs:element>
+      <xs:element name="r"><xs:complexType><xs:complexContent>
+        <xs:restriction base="Base"/>
+      </xs:complexContent></xs:complexType></xs:element>
+      <xs:element name="b" type="Base"/>
+    </xs:schema>"#,
+        &[
+            ("e", "", "", true),
+            ("e", "a='1'", "<!--c--><?p d?>", true),
+            ("e", "", " ", false),
+            ("e", "", "\n", false),
+            ("e", "", "<![CDATA[ ]]>", false),
+            ("r", "", "", true),
+            ("r", "", " ", false),
+            ("m", "", " text ", true),
+            // Element-only content still allows whitespace between children.
+            ("b", "", " <v/> ", true),
+            ("b", "", " ", true),
+        ],
+    );
+}
+
+#[test]
+fn repeated_choices_split_a_run_over_feasible_repetitions() {
+    let choice = |name: &str, occurs: &str, body: &str| {
+        format!(
+            r#"<xs:element name="{name}"><xs:complexType>
+              <xs:choice {occurs}>{body}</xs:choice>
+            </xs:complexType></xs:element>"#
+        )
+    };
+    let schema = format!(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">{}{}{}{}</xs:schema>"#,
+        choice(
+            "two",
+            "minOccurs='2' maxOccurs='2'",
+            "<xs:element name='a' minOccurs='2' maxOccurs='3'/>"
+        ),
+        choice(
+            "wild",
+            "minOccurs='2' maxOccurs='2'",
+            "<xs:any processContents='skip' minOccurs='2' maxOccurs='3'/>"
+        ),
+        choice(
+            "many",
+            "maxOccurs='unbounded'",
+            "<xs:element name='a' minOccurs='2' maxOccurs='3'/><xs:element name='b'/>"
+        ),
+        choice(
+            "exact",
+            "minOccurs='3' maxOccurs='3'",
+            "<xs:element name='a' minOccurs='2' maxOccurs='2'/><xs:element name='b'/>"
+        ),
+    );
+    let a = |n: usize| "<a/>".repeat(n);
+    let cases: Vec<(&str, String, bool)> = vec![
+        ("two", a(2), false),
+        ("two", a(3), false),
+        ("two", a(4), true),
+        ("two", a(5), true),
+        ("two", a(6), true),
+        ("two", a(7), false),
+        ("wild", a(3), false),
+        ("wild", a(4), true),
+        ("wild", a(6), true),
+        ("wild", a(7), false),
+        ("many", a(1), false),
+        ("many", a(4), true),
+        ("many", format!("{}<b/>{}", a(4), a(7)), true),
+        ("many", format!("{}<b/>{}", a(4), a(1)), false),
+        ("exact", a(6), true),
+        ("exact", format!("{}<b/>", a(4)), true),
+        ("exact", a(5), false),
+        ("exact", a(4), false),
+        ("exact", a(8), false),
+    ];
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(name, body, valid)| (*name, "", body.as_str(), *valid))
+        .collect();
+    assert_instances(&schema, &cases);
+}
+
+#[test]
+fn long_sequence_runs_are_dispatched_in_bounded_batches() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="r"><xs:complexType><xs:sequence>
+        <xs:element name="item" type="xs:int" maxOccurs="unbounded"/>
+        <xs:element name="tail" type="xs:int" minOccurs="0" maxOccurs="unbounded"/>
+      </xs:sequence></xs:complexType></xs:element>
+    </xs:schema>"#,
+    )
+    .unwrap();
+    let mut validator = XsdValidator::from_schema(&schema).unwrap();
+    let mut xml = String::from("<r>");
+    for i in 0..40_000 {
+        xml.push_str(if i % 4_001 == 0 {
+            "<item>bad</item>"
+        } else {
+            "<item>1</item>"
+        });
+    }
+    xml.push_str(&"<tail>bad</tail>".repeat(100));
+    xml.push_str("</r>");
+    let doc = parse(&xml).unwrap();
+    validator.validation_threads = 1;
+    let expected = validator.validate(&doc);
+    assert_eq!(expected.len(), 110);
+    validator.validation_threads = 4;
+    let before = super::validation::PARALLEL_BATCHES.with(|c| c.get());
+    assert_eq!(validator.validate(&doc), expected);
+    // 40 000 items in batches of 16 384; the later run starts no team.
+    assert_eq!(
+        super::validation::PARALLEL_BATCHES.with(|c| c.get()),
+        before + 3
+    );
+}

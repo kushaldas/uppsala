@@ -441,10 +441,10 @@ pub(crate) fn builtin_values_equal(a: &str, b: &str, bt: &BuiltInType) -> bool {
         Float => matches!((float::<f32>(a), float::<f32>(b)), (Some(x), Some(y)) if x == y),
         Double => matches!((float::<f64>(a), float::<f64>(b)), (Some(x), Some(y)) if x == y),
         HexBinary => a.eq_ignore_ascii_case(b),
-        Base64Binary => {
-            let significant = |s: &'_ str| s.bytes().filter(|c| *c != b' ').collect::<Vec<_>>();
-            significant(a) == significant(b)
-        }
+        Base64Binary => a
+            .bytes()
+            .filter(|c| *c != b' ')
+            .eq(b.bytes().filter(|c| *c != b' ')),
         _ if is_temporal_type(bt) => compare_facet_values(a, b, bt) == Some(Ordering::Equal),
         _ => false,
     }

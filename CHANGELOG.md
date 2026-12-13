@@ -109,6 +109,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `xs:all` groups, and wildcards that are validated serially.
 - Write small children in chunks when streaming serialization cannot start
   any worker, rather than issuing one write per child.
+- Use the `xs:all` or `xs:group` model declared inside a `complexContent`
+  restriction or extension rather than the base type's model.
+- Give an element with no content its declared `fixed` value and validate
+  that value against the effective type, including an `xsi:type` override.
+- Compare `fixed` values only after each side's whitespace normalization,
+  and compare `xs:QName` values, including list items, by expanded name
+  using the schema's and the instance's own namespace bindings.
+- Reject whitespace-only text in non-mixed empty complex content. Comments
+  and processing instructions remain allowed.
+- Split a run of matching children over any feasible number of choice
+  repetitions, so four children satisfy a twice-required choice whose
+  alternative occurs two or three times.
+- Check compact imports against the highest attribute range start they
+  need, not the total slot count, and never fall back to mutable storage
+  for a subtree without attributes.
+- Reuse one job buffer across the runs of a repeated sequence and hand long
+  runs to the validation workers in bounded batches.
 
 ## [0.12.2] - 2026-12-05
 

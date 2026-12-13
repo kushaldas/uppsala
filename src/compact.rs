@@ -148,6 +148,14 @@ impl CompactNode {
         (start as u32) | ((len as u32) << 22)
     }
 
+    /// Pack the attribute range of an imported element. An empty range has
+    /// no start to record, and the arena length it would otherwise carry may
+    /// already be past the packed start limit.
+    #[inline(always)]
+    fn pack_import_attrs(start: usize, len: usize) -> u32 {
+        Self::pack_elem_attrs(if len == 0 { 0 } else { start }, len)
+    }
+
     #[inline(always)]
     pub(crate) fn elem_attr_start(self) -> usize {
         (self.aux1 & 0x003F_FFFF) as usize
@@ -1832,6 +1840,7 @@ impl<'a> CompactTree<'a> {
 
         // Count attributes and accumulate misc-kind bitmask from copied nodes only.
         // O(1) when importing an entire standalone compact document root (`1..nodes.len()`).
+        let mut last_attr_len = 0usize;
         let (total_attrs, copied_misc_kinds) = if src_id == 1
             && end == src.nodes.len()
             && src.tree_node_len as usize == src.nodes.len()
@@ -1846,7 +1855,11 @@ impl<'a> CompactTree<'a> {
             for sn in &src.nodes[src_id..end] {
                 match sn.kind {
                     KIND_ELEMENT => {
-                        ta += sn.elem_attr_len();
+                        let len = sn.elem_attr_len();
+                        ta += len;
+                        if len != 0 {
+                            last_attr_len = len;
+                        }
                     }
                     KIND_COMMENT => cm |= 1,
                     KIND_CDATA => cm |= 2,
@@ -1856,7 +1869,17 @@ impl<'a> CompactTree<'a> {
             }
             (ta, cm)
         };
-        self.ensure_import_attr_capacity(total_attrs, ELEM_ATTR_START_MAX)?;
+        if total_attrs != 0 && last_attr_len == 0 {
+            // Whole-document path: the last non-empty range is usually near the end.
+            last_attr_len = src.nodes[src_id..end]
+                .iter()
+                .rev()
+                .filter(|sn| sn.kind == KIND_ELEMENT)
+                .map(|sn| sn.elem_attr_len())
+                .find(|&len| len != 0)
+                .unwrap_or(1);
+        }
+        self.ensure_import_attr_capacity(total_attrs, last_attr_len, ELEM_ATTR_START_MAX)?;
         self.nodes.reserve(count);
         self.attrs.reserve(total_attrs);
         let saved_nodes = self.nodes.len();
@@ -1895,8 +1918,21 @@ impl<'a> CompactTree<'a> {
 
     /// Repack scattered attribute ranges only when their abandoned slots
     /// would prevent an otherwise representable import.
-    fn ensure_import_attr_capacity(&mut self, incoming: usize, limit: usize) -> Option<()> {
-        let available_start = limit.checked_sub(incoming)?;
+    ///
+    /// `limit` bounds where a range may *start*. The import appends
+    /// `incoming` slots and its last non-empty range holds `last_len` of
+    /// them, so the highest start it packs is `incoming - last_len` past the
+    /// current end. An import without attributes packs no start at all.
+    fn ensure_import_attr_capacity(
+        &mut self,
+        incoming: usize,
+        last_len: usize,
+        limit: usize,
+    ) -> Option<()> {
+        if incoming == 0 {
+            return Some(());
+        }
+        let available_start = limit.checked_sub(incoming - last_len.min(incoming))?;
         if self.attrs.len() <= available_start {
             return Some(());
         }
@@ -2207,7 +2243,7 @@ impl<'a> CompactTree<'a> {
                             prev_sibling: prev_sib,
                             byte_pos: name_off,
                             byte_end_pos: 0,
-                            aux1: CompactNode::pack_elem_attrs(dst_attr_start, src_attrs.len()),
+                            aux1: CompactNode::pack_import_attrs(dst_attr_start, src_attrs.len()),
                             aux2: sn.aux2,
                         });
                     }
@@ -2415,7 +2451,7 @@ impl<'a> CompactTree<'a> {
                             prev_sibling: prev_sib,
                             byte_pos: name_off,
                             byte_end_pos: 0,
-                            aux1: CompactNode::pack_elem_attrs(dst_attr_start, src_attrs.len()),
+                            aux1: CompactNode::pack_import_attrs(dst_attr_start, src_attrs.len()),
                             aux2: sn.aux2,
                         });
                     }
@@ -2620,7 +2656,7 @@ impl<'a> CompactTree<'a> {
                             prev_sibling: prev_sib,
                             byte_pos: name_off,
                             byte_end_pos: 0,
-                            aux1: CompactNode::pack_elem_attrs(dst_attr_start, src_attrs.len()),
+                            aux1: CompactNode::pack_import_attrs(dst_attr_start, src_attrs.len()),
                             aux2: sn.aux2,
                         });
                     }
@@ -6666,14 +6702,49 @@ mod attribute_storage_tests {
         set(&mut tree, 1, "c", "3");
         assert_eq!(tree.attrs.len(), 4);
         assert_eq!(tree.dead_attr_slots, 1);
-        assert_eq!(tree.ensure_import_attr_capacity(usize::MAX, 4), None);
-        assert_eq!(tree.ensure_import_attr_capacity(2, 4), None);
+        assert_eq!(tree.ensure_import_attr_capacity(usize::MAX, 1, 4), None);
+        assert_eq!(tree.ensure_import_attr_capacity(3, 1, 4), None);
         assert_eq!(tree.attrs.len(), 4);
-        tree.ensure_import_attr_capacity(1, 4).unwrap();
+        tree.ensure_import_attr_capacity(2, 1, 4).unwrap();
         assert_eq!(tree.attrs.len(), 3);
         tree.import_subtree_from(&source, "", 1, &[], Some(1), "")
             .unwrap();
         assert_eq!(tree.attrs.len(), 4);
         assert_eq!(tree.elem_attrs(tree.nodes[1]).len(), 2);
+    }
+    #[test]
+    fn compact_import_capacity_checks_range_starts_not_slot_counts() {
+        let mut tree = root_tree();
+        set(&mut tree, 1, "a", "1");
+        set(&mut tree, 1, "b", "2");
+        set(&mut tree, 1, "c", "3");
+        let live = tree.attrs.len() - tree.dead_attr_slots as usize;
+        assert_eq!(live, 3);
+        let len = tree.attrs.len();
+
+        // No attributes: nothing is packed, however full the arena is.
+        tree.ensure_import_attr_capacity(0, 0, 0).unwrap();
+        // One range may start exactly at the limit and extend past it.
+        tree.ensure_import_attr_capacity(5, 5, len).unwrap();
+        // Two ranges: the second starts past the limit.
+        assert_eq!(tree.ensure_import_attr_capacity(5, 2, live), None);
+        tree.ensure_import_attr_capacity(5, 2, live + 3).unwrap();
+        assert_eq!(tree.attrs.len(), live);
+
+        // An imported element without attributes records start 0.
+        let mut source = root_tree();
+        let child = tree
+            .import_subtree_from(&source, "", 1, &[], Some(1), "")
+            .unwrap();
+        assert_eq!(tree.nodes[child].elem_attr_start(), 0);
+        assert_eq!(tree.nodes[child].elem_attr_len(), 0);
+        assert!(tree.elem_attrs(tree.nodes[child]).is_empty());
+        // One with attributes still records the arena position.
+        set(&mut source, 1, "d", "4");
+        let child = tree
+            .import_subtree_from(&source, "", 1, &[], Some(1), "")
+            .unwrap();
+        assert_eq!(tree.nodes[child].elem_attr_start(), live);
+        assert_eq!(tree.elem_attrs(tree.nodes[child]).len(), 1);
     }
 }

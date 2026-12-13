@@ -55,6 +55,10 @@ fn with_element_text<R>(doc: &Document, node: NodeId, f: impl FnOnce(&str) -> R)
 /// Minimum number of matched sibling elements before spawning parallel workers.
 const PARALLEL_VALIDATE_THRESHOLD: usize = 64;
 
+/// Most matched siblings buffered before they are handed to the workers, so
+/// a long run costs a bounded job buffer rather than one entry per child.
+const PARALLEL_VALIDATE_MAX_BATCH: usize = 16 * 1024;
+
 /// Worker threads used for parallel sibling validation (1..=4), queried from
 /// the OS once per process rather than once per validated batch.
 fn validation_worker_threads() -> usize {
@@ -113,6 +117,16 @@ where
 
 type ExpandedNameKey<'t> = (Option<&'t str>, &'t str);
 type AttrUndoEntry<'t> = (ExpandedNameKey<'t>, Option<bool>);
+
+/// How a run of children matching one choice alternative is consumed.
+struct ChoiceRun {
+    /// Children to consume.
+    take: u64,
+    /// Fewest repetitions of the choice that hold them (at least 1).
+    reps: u64,
+    /// Further repetitions the same children could be split into.
+    spare: u64,
+}
 
 /// Built-in base type, whiteSpace mode, and list item type of a simple value.
 type SimpleValueKind = (BuiltInType, WhiteSpaceHandling, Option<BuiltInType>);
@@ -1258,6 +1272,21 @@ impl XsdValidator {
             }
         }
 
+        // An element with no character or element children takes the
+        // declaration's fixed value, which the effective type then validates.
+        let supplied = decl.fixed.as_ref().map(|f| f.text.as_str()).filter(|_| {
+            !nilled
+                && !doc
+                    .children_iter(node)
+                    .any(|c| match doc.node_kind_tag_of(c) {
+                        Some(NodeKindTag::Element) => true,
+                        Some(NodeKindTag::Text | NodeKindTag::CData) => {
+                            doc.text_content(c).is_some_and(|s| !s.is_empty())
+                        }
+                        _ => false,
+                    })
+        });
+
         // Dispatch once for both the declared and overridden type. Fixed
         // values and identity constraints always come from the declaration.
         let builtin_override;
@@ -1276,7 +1305,15 @@ impl XsdValidator {
 
         match type_def {
             Some(TypeDef::Complex(ct)) => {
-                self.validate_complex_content(doc, node, ct, errors, nilled, parallel_available);
+                self.validate_complex_content(
+                    doc,
+                    node,
+                    ct,
+                    errors,
+                    nilled,
+                    supplied,
+                    parallel_available,
+                );
             }
             Some(TypeDef::Simple(st)) => {
                 Self::validate_simple_attributes(doc, node, errors);
@@ -1298,7 +1335,10 @@ impl XsdValidator {
                         column: Some(doc.node_column(node)),
                     });
                 }
-                self.validate_simple_content(doc, node, st, errors);
+                match supplied {
+                    Some(value) => self.validate_simple_type_value(value, st, doc, node, errors),
+                    None => self.validate_simple_content(doc, node, st, errors),
+                }
             }
             None => match type_ref {
                 TypeRef::BuiltIn(bt) => match bt {
@@ -1329,9 +1369,14 @@ impl XsdValidator {
                                     column: Some(doc.node_column(node)),
                                 });
                         }
-                        with_element_text(doc, node, |text| {
-                            validate_builtin_value(text, bt, doc, node, errors, self.lenient);
-                        });
+                        match supplied {
+                            Some(value) => {
+                                validate_builtin_value(value, bt, doc, node, errors, self.lenient)
+                            }
+                            None => with_element_text(doc, node, |text| {
+                                validate_builtin_value(text, bt, doc, node, errors, self.lenient);
+                            }),
+                        }
                     }
                 },
                 TypeRef::Named(ns, name) => {
@@ -1352,7 +1397,11 @@ impl XsdValidator {
         // Check the fixed-value constraint. A simple value is compared in the
         // value space of the declared type, after each side's own whitespace
         // normalization: an xsi:type override may narrow that normalization.
-        if let Some(fixed_value) = decl.fixed.as_ref().filter(|_| !nilled) {
+        if let Some(fixed_value) = decl
+            .fixed
+            .as_ref()
+            .filter(|_| !nilled && supplied.is_none())
+        {
             let declared =
                 self.simple_value_kind(&decl.type_ref, self.resolve_type(&decl.type_ref));
             let actual = if overridden {
@@ -1361,12 +1410,18 @@ impl XsdValidator {
                 declared.clone()
             };
             with_element_text(doc, node, |text| {
-                if !Self::fixed_value_matches(text, actual.as_ref(), fixed_value, declared.as_ref())
-                {
+                if !Self::fixed_value_matches(
+                    doc,
+                    node,
+                    text,
+                    actual.as_ref(),
+                    fixed_value,
+                    declared.as_ref(),
+                ) {
                     errors.push(ValidationError {
                         message: format!(
                             "Element '{}' has fixed value '{}' but content is '{}'",
-                            decl.name, fixed_value, text
+                            decl.name, fixed_value.text, text
                         ),
                         line: Some(doc.node_line(node)),
                         column: Some(doc.node_column(node)),
@@ -1451,24 +1506,56 @@ impl XsdValidator {
     /// describes the type the content was validated against and `declared`
     /// the type the fixed value was written for.
     fn fixed_value_matches(
+        doc: &Document,
+        node: NodeId,
         text: &str,
         actual: Option<&SimpleValueKind>,
-        fixed: &str,
+        fixed: &FixedValue,
         declared: Option<&SimpleValueKind>,
     ) -> bool {
-        if text == fixed {
-            return true;
-        }
         // Without a simple value on both sides only the text can be compared.
+        // With one, equal text is not enough: the two sides may normalize
+        // whitespace differently, or bind a prefix to different namespaces.
         let (Some((_, text_ws, _)), Some((base, fixed_ws, item))) = (actual, declared) else {
-            return false;
+            return text == fixed.text;
         };
         let text = apply_whitespace_normalization(text, text_ws);
-        let fixed = apply_whitespace_normalization(fixed, fixed_ws);
+        let fixed_text = apply_whitespace_normalization(&fixed.text, fixed_ws);
+        fn tokens(s: &str) -> impl Iterator<Item = &str> {
+            s.split(crate::parser::is_xml_whitespace)
+                .filter(|token| !token.is_empty())
+        }
+        if matches!(
+            item.as_ref().unwrap_or(base),
+            BuiltInType::QName | BuiltInType::NOTATION
+        ) {
+            // Compare expanded names: the instance's bindings against the
+            // ones that were in scope at the schema declaration.
+            let resolver = build_resolver_for_node(doc, node);
+            let mut actual = tokens(&text);
+            for expected in &fixed.qnames {
+                let (Some(token), Some((expected_ns, expected_local))) = (actual.next(), expected)
+                else {
+                    return false;
+                };
+                let (ns, local) = match token.split_once(':') {
+                    Some((prefix, local)) => match resolver.resolve(prefix) {
+                        Some(uri) => (Some(uri.as_ref()), local),
+                        None => return false,
+                    },
+                    None => (resolver.resolve_default().map(|uri| uri.as_ref()), token),
+                };
+                if local != expected_local
+                    || ns.filter(|uri| !uri.is_empty()) != expected_ns.as_deref()
+                {
+                    return false;
+                }
+            }
+            return actual.next().is_none();
+        }
         match item {
             Some(item) => {
-                let mut left = text.split(crate::parser::is_xml_whitespace);
-                let mut right = fixed.split(crate::parser::is_xml_whitespace);
+                let (mut left, mut right) = (tokens(&text), tokens(&fixed_text));
                 loop {
                     match (left.next(), right.next()) {
                         (None, None) => return true,
@@ -1477,7 +1564,7 @@ impl XsdValidator {
                     }
                 }
             }
-            None => builtin_values_equal(&text, &fixed, base),
+            None => builtin_values_equal(&text, &fixed_text, base),
         }
     }
 
@@ -1534,6 +1621,7 @@ impl XsdValidator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_complex_content(
         &self,
         doc: &Document,
@@ -1541,6 +1629,7 @@ impl XsdValidator {
         ct: &ComplexTypeDef,
         errors: &mut Vec<ValidationError>,
         nilled: bool,
+        supplied: Option<&str>,
         parallel_available: &mut bool,
     ) {
         // Use the precomputed schema cache: on the type itself, or in the
@@ -1841,8 +1930,10 @@ impl XsdValidator {
                     });
                 }
                 if !cache.mixed {
+                    // Empty content allows no character children at all, not
+                    // even whitespace. Comments and PIs are not text.
                     with_element_text(doc, node, |text| {
-                        if !text.trim().is_empty() {
+                        if !text.is_empty() {
                             errors.push(ValidationError {
                                 message: "Element should have empty content but contains text"
                                     .to_string(),
@@ -1918,9 +2009,14 @@ impl XsdValidator {
                                 "Simple content must not contain child elements".to_string(),
                             );
                         }
-                        with_element_text(doc, node, |text| {
-                            validate_builtin_value(text, bt, doc, node, errors, self.lenient);
-                        });
+                        match supplied {
+                            Some(value) => {
+                                validate_builtin_value(value, bt, doc, node, errors, self.lenient)
+                            }
+                            None => with_element_text(doc, node, |text| {
+                                validate_builtin_value(text, bt, doc, node, errors, self.lenient);
+                            }),
+                        }
                         break None;
                     }
                     if let TypeRef::Named(ns, name) = current {
@@ -1935,7 +2031,12 @@ impl XsdValidator {
                                     "Simple content must not contain child elements".to_string(),
                                 );
                             }
-                            self.validate_simple_content(doc, node, st, errors);
+                            match supplied {
+                                Some(value) => {
+                                    self.validate_simple_type_value(value, st, doc, node, errors)
+                                }
+                                None => self.validate_simple_content(doc, node, st, errors),
+                            }
                             break None;
                         }
                         Some(TypeDef::Complex(base)) => match &base.content {
@@ -2157,6 +2258,9 @@ impl XsdValidator {
 
         let mut child_idx = 0;
         let mut seq_reps = 0u64;
+        // One job buffer for every run of this sequence, however often it
+        // repeats: short runs reuse it instead of allocating their own.
+        let mut jobs: Vec<(NodeId, &ElementDecl)> = Vec::new();
 
         'outer: while seq_reps < max_reps {
             let start_idx = child_idx;
@@ -2178,7 +2282,10 @@ impl XsdValidator {
                         if batch {
                             BATCH_COLLECTED.with(|c| c.set(c.get() + 1));
                         }
-                        let mut jobs = Vec::new();
+                        // Whether this run started the validation's worker
+                        // team. Its later batches may then start one as well.
+                        let mut owns_team = false;
+                        jobs.clear();
                         while child_idx < children.len() && count < max {
                             let child = children[child_idx];
                             let Some((ns, _, local)) = doc.element_qname_parts(child) else {
@@ -2195,6 +2302,17 @@ impl XsdValidator {
                             };
                             if batch {
                                 jobs.push((child, matched));
+                                if jobs.len() == PARALLEL_VALIDATE_MAX_BATCH {
+                                    owns_team |= *parallel_available;
+                                    *parallel_available = owns_team;
+                                    self.validate_matched_batch(
+                                        doc,
+                                        &jobs,
+                                        errors,
+                                        parallel_available,
+                                    );
+                                    jobs.clear();
+                                }
                             } else {
                                 self.validate_element_impl(
                                     doc,
@@ -2208,7 +2326,13 @@ impl XsdValidator {
                             child_idx += 1;
                         }
                         if !jobs.is_empty() {
+                            if owns_team {
+                                *parallel_available = jobs.len() >= PARALLEL_VALIDATE_THRESHOLD;
+                            }
                             self.validate_matched_batch(doc, &jobs, errors, parallel_available);
+                        }
+                        if owns_team {
+                            *parallel_available = false;
                         }
                         if count < particle.min_occurs {
                             if seq_reps >= compositor_min && child_idx == start_idx {
@@ -2385,10 +2509,10 @@ impl XsdValidator {
         let mut jobs = Vec::new();
         let mut child_idx = 0;
         let mut choice_reps = 0u64;
-        // Each alternative consumes its longest run in one repetition. A run
-        // of `count` matches of a particle occurring `min..=max` times is
-        // also valid as up to `count / min` repetitions; count the spare
-        // ones so the choice's own minOccurs can still be met.
+        // A run of children matching one alternative is split over as few
+        // repetitions as possible. `spare_reps` counts how many more the
+        // same runs could be split into, so the choice's own minOccurs can
+        // still be met.
         let mut spare_reps = 0u64;
 
         while choice_reps < max_reps && child_idx < children.len() {
@@ -2417,22 +2541,27 @@ impl XsdValidator {
                                 MaxOccurs::Bounded(n) => n,
                                 MaxOccurs::Unbounded => u64::MAX,
                             };
+                            let match_child = |child: NodeId| {
+                                let (cns, _, clocal) = doc.element_qname_parts(child)?;
+                                if clocal == decl.name && cns == decl.namespace.as_deref() {
+                                    Some(decl)
+                                } else {
+                                    self.element_matches_with_substitution(clocal, cns, decl)
+                                }
+                            };
+                            let run = Self::choice_run(
+                                &children[child_idx..],
+                                p.min_occurs,
+                                max,
+                                max_reps - choice_reps,
+                                |child| match_child(child).is_some(),
+                            );
                             let mut count = 0u64;
-                            while child_idx < children.len() && count < max {
+                            while count < run.take {
                                 let child = children[child_idx];
-                                let Some((cns, _, clocal)) = doc.element_qname_parts(child) else {
+                                let Some(matched) = match_child(child) else {
                                     break;
                                 };
-                                let matched =
-                                    if clocal == decl.name && cns == decl.namespace.as_deref() {
-                                        decl
-                                    } else if let Some(subst) =
-                                        self.element_matches_with_substitution(clocal, cns, decl)
-                                    {
-                                        subst
-                                    } else {
-                                        break;
-                                    };
                                 if batch_elements && *parallel_available {
                                     jobs.push((child, matched));
                                 } else {
@@ -2466,8 +2595,8 @@ impl XsdValidator {
                                     column: Some(doc.node_column(current_child)),
                                 });
                             }
-                            spare_reps = spare_reps
-                                .saturating_add((count / p.min_occurs.max(1)).saturating_sub(1));
+                            spare_reps = spare_reps.saturating_add(run.spare);
+                            choice_reps += run.reps - 1;
                             matched_any = true;
                             break;
                         }
@@ -2525,8 +2654,19 @@ impl XsdValidator {
                                 MaxOccurs::Bounded(n) => n,
                                 MaxOccurs::Unbounded => u64::MAX,
                             };
+                            let run = Self::choice_run(
+                                &children[child_idx..],
+                                p.min_occurs,
+                                max,
+                                max_reps - choice_reps,
+                                |child| {
+                                    doc.element_qname_parts(child).is_some_and(|(cns, _, _)| {
+                                        wildcard_allows_namespace(namespace_constraint, cns)
+                                    })
+                                },
+                            );
                             let mut count = 0u64;
-                            while child_idx < children.len() && count < max {
+                            while count < run.take {
                                 let child = children[child_idx];
                                 let Some((cns, _, clocal)) = doc.element_qname_parts(child) else {
                                     break;
@@ -2588,9 +2728,8 @@ impl XsdValidator {
                             }
                             matched_any = count > 0;
                             if matched_any {
-                                spare_reps = spare_reps.saturating_add(
-                                    (count / p.min_occurs.max(1)).saturating_sub(1),
-                                );
+                                spare_reps = spare_reps.saturating_add(run.spare);
+                                choice_reps += run.reps - 1;
                                 break;
                             }
                         }
@@ -2636,6 +2775,48 @@ impl XsdValidator {
             });
         }
         child_idx
+    }
+
+    /// Decide how much of the run of `children` matching one choice
+    /// alternative (occurring `min..=max` times) to consume when `remaining`
+    /// repetitions of the choice are left.
+    ///
+    /// `k` repetitions hold between `k * min` and `k * max` children, so the
+    /// longest prefix that some `k <= remaining` can hold is taken, as the
+    /// fewest repetitions that hold it. A run shorter than `min` is taken
+    /// whole as one repetition for the caller to report.
+    fn choice_run(
+        children: &[NodeId],
+        min: u64,
+        max: u64,
+        remaining: u64,
+        mut matches: impl FnMut(NodeId) -> bool,
+    ) -> ChoiceRun {
+        let limit = remaining.saturating_mul(max);
+        let mut run = 0u64;
+        for &child in children {
+            if run == limit || !matches(child) {
+                break;
+            }
+            run += 1;
+        }
+        let mut take = run;
+        let mut reps = take.div_ceil(max.max(1)).max(1);
+        if reps.saturating_mul(min) > take && reps > 1 {
+            // `reps` repetitions need more children than the run has, and
+            // one fewer cannot hold them all: fill one fewer completely.
+            reps -= 1;
+            take = reps.saturating_mul(max);
+        }
+        let most = match take.checked_div(min) {
+            Some(most) => most.min(remaining),
+            None => remaining,
+        };
+        ChoiceRun {
+            take,
+            reps,
+            spare: most.saturating_sub(reps),
+        }
     }
 
     fn choice_is_nullable(particles: &[Particle]) -> bool {

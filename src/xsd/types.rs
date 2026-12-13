@@ -110,11 +110,23 @@ pub(crate) struct ElementDecl {
     pub(super) substitution_group: Option<(Option<String>, String)>,
     /// Whether this element is abstract (cannot appear directly in instances).
     pub(super) is_abstract: bool,
-    /// Fixed value constraint: if set, the element's text content must exactly
-    /// match this string (raw lexical comparison, no whitespace normalization).
-    pub(super) fixed: Option<String>,
+    /// Fixed value constraint: if set, the element's value must equal this
+    /// one in the value space of the declared type. An element with no
+    /// content takes this value. Boxed: few declarations have one.
+    pub(super) fixed: Option<Box<FixedValue>>,
     /// Identity constraints declared on this element.
     pub(super) identity_constraints: Vec<IdentityConstraint>,
+}
+
+/// The `fixed` value of an element declaration.
+#[derive(Debug, Clone)]
+pub(crate) struct FixedValue {
+    /// The attribute value as written.
+    pub(super) text: String,
+    /// Each whitespace-separated token of `text` read as a QName in the
+    /// declaration's namespace context (`None` when it is not one). Used
+    /// when the declared type is, or lists, `xs:QName`.
+    pub(super) qnames: Vec<Option<(Option<String>, String)>>,
 }
 
 /// An identity constraint (xs:key, xs:unique, xs:keyref).
