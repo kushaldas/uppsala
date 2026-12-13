@@ -74,6 +74,8 @@ thread_local! {
     /// Number of times sequence/choice matchers collected a child batch for
     /// parallel validation on this thread (test observability).
     pub(super) static BATCH_COLLECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Capacity used by the most recently matched element-only choice.
+    pub(super) static CHOICE_JOB_CAPACITY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// When `Some(n)`, the next `n` XSD validation worker spawns succeed and
     /// subsequent ones fail with an `io::Error` (for deterministic testing of
     /// `Builder::spawn_scoped` caller-thread fallback).
@@ -1793,7 +1795,7 @@ impl XsdValidator {
                     if check_non_ws_text && bad_text_node.is_none() =>
                 {
                     if let Some(text) = doc.text_content(child) {
-                        if !text.trim().is_empty() {
+                        if !text.chars().all(crate::parser::is_xml_whitespace) {
                             bad_text_node = Some(child);
                         }
                     }
@@ -2418,7 +2420,7 @@ impl XsdValidator {
             BATCH_COLLECTED.with(|c| c.set(c.get() + 1));
             let mut child_idx = 0usize;
             let mut choice_reps = 0u64;
-            let mut jobs: Vec<(NodeId, &ElementDecl)> = Vec::with_capacity(children.len());
+            let mut jobs: Vec<(NodeId, &ElementDecl)> = Vec::new();
             // Structural errors, each tagged with the number of jobs matched
             // before it so it is reported exactly where serial validation
             // would report it: after the errors of those children.
@@ -2431,6 +2433,9 @@ impl XsdValidator {
                 };
                 let mut matched_any = false;
                 for p in particles {
+                    if matches!(p.max_occurs, MaxOccurs::Bounded(0)) {
+                        continue;
+                    }
                     let ParticleKind::Element(decl) = &p.kind else {
                         unreachable!()
                     };
@@ -2442,10 +2447,10 @@ impl XsdValidator {
                     };
                     if direct || subst.is_some() {
                         let max = match p.max_occurs {
-                            MaxOccurs::Bounded(n) => n as usize,
-                            MaxOccurs::Unbounded => usize::MAX,
+                            MaxOccurs::Bounded(n) => n,
+                            MaxOccurs::Unbounded => u64::MAX,
                         };
-                        let mut count = 0usize;
+                        let mut count = 0u64;
                         while child_idx < children.len() && count < max {
                             let child = children[child_idx];
                             let Some((cns, _, clocal)) = doc.element_qname_parts(child) else {
@@ -2465,7 +2470,7 @@ impl XsdValidator {
                                 break;
                             }
                         }
-                        if count < p.min_occurs as usize {
+                        if count < p.min_occurs {
                             structural_errors.push((
                                 jobs.len(),
                                 ValidationError {
@@ -2502,6 +2507,9 @@ impl XsdValidator {
                 choice_reps += 1;
             }
 
+            #[cfg(test)]
+            CHOICE_JOB_CAPACITY.with(|c| c.set(jobs.capacity()));
+
             // Validate the matched children in batches split at each
             // structural error (none in a valid document: one batch).
             let mut validated = 0usize;
@@ -2537,6 +2545,9 @@ impl XsdValidator {
             let mut matched_any = false;
 
             for p in particles {
+                if matches!(p.max_occurs, MaxOccurs::Bounded(0)) {
+                    continue;
+                }
                 match &p.kind {
                     ParticleKind::Element(decl) => {
                         let direct =
@@ -2548,10 +2559,10 @@ impl XsdValidator {
                         };
                         if direct || subst_decl.is_some() {
                             let max = match p.max_occurs {
-                                MaxOccurs::Bounded(n) => n as usize,
-                                MaxOccurs::Unbounded => usize::MAX,
+                                MaxOccurs::Bounded(n) => n,
+                                MaxOccurs::Unbounded => u64::MAX,
                             };
-                            let mut count = 0usize;
+                            let mut count = 0u64;
                             while child_idx < children.len() && count < max {
                                 let child = children[child_idx];
                                 let Some((cns, _, clocal)) = doc.element_qname_parts(child) else {
@@ -2571,7 +2582,7 @@ impl XsdValidator {
                                     break;
                                 }
                             }
-                            if count < p.min_occurs as usize {
+                            if count < p.min_occurs {
                                 errors.push(ValidationError {
                                     message: format!(
                                         "Expected at least {} occurrence(s) of element '{}' in choice, found {}",
@@ -2602,10 +2613,6 @@ impl XsdValidator {
                         if consumed > 0 {
                             child_idx += consumed;
                             matched_any = true;
-                            if errors.len() > before_errors {
-                                choice_reps += 1;
-                                break;
-                            }
                             break;
                         } else if errors.len() > before_errors {
                             errors.truncate(before_errors);
@@ -2639,10 +2646,10 @@ impl XsdValidator {
                     } => {
                         if wildcard_allows_namespace(namespace_constraint, elem_ns) {
                             let max = match p.max_occurs {
-                                MaxOccurs::Bounded(n) => n as usize,
-                                MaxOccurs::Unbounded => usize::MAX,
+                                MaxOccurs::Bounded(n) => n,
+                                MaxOccurs::Unbounded => u64::MAX,
                             };
-                            let mut count = 0usize;
+                            let mut count = 0u64;
                             while child_idx < children.len() && count < max {
                                 let child = children[child_idx];
                                 let Some((cns, _, clocal)) = doc.element_qname_parts(child) else {

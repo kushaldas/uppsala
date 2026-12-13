@@ -416,7 +416,13 @@ pub(super) fn parse_complex_type(
         .ok_or_else(|| XmlError::validation("Expected element node for complexType"))?;
 
     let name = elem.get_attribute("name").map(|s| s.to_string());
-    let mixed = elem.get_attribute("mixed") == Some("true");
+    let is_true = |value: &str| {
+        matches!(
+            value.trim_matches(crate::parser::is_xml_whitespace),
+            "true" | "1"
+        )
+    };
+    let mut mixed = elem.get_attribute("mixed").is_some_and(is_true);
 
     // Parse block attribute on complexType (or use blockDefault)
     let (block_ext, block_rst) = if let Some(block) = elem.get_attribute("block") {
@@ -560,6 +566,11 @@ pub(super) fn parse_complex_type(
                     }
                 }
                 "simpleContent" | "complexContent" => {
+                    if child_elem.name.local_name == "complexContent" {
+                        if let Some(value) = child_elem.get_attribute("mixed") {
+                            mixed = is_true(value);
+                        }
+                    }
                     // Handle extension/restriction
                     for grandchild in doc.children(child) {
                         if let Some(NodeKind::Element(gc_elem)) = doc.node_kind(grandchild) {

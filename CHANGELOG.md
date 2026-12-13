@@ -67,6 +67,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `xsi:schemaLocation` against their schema declarations before applying the
   namespace-declaration and `xsi:*` exemptions, so required presence and
   datatype are enforced.
+- Preserve the effective default namespace when standalone serialization
+  needs to repair a fragment's root declarations. Both byte output and
+  streaming output use the same namespace plan.
+- Honor `xs:complexContent/@mixed` when validating inherited particles, and
+  skip choice alternatives with `maxOccurs="0"` when matching children.
 
 ## [0.12.2] - 2026-12-05
 

@@ -1463,3 +1463,82 @@ fn test_many_inline_extensions_over_deep_chain_compile_linearly() {
         1
     );
 }
+
+#[test]
+fn test_complex_content_mixed_overrides_complex_type() {
+    for (outer, inner, allowed) in [
+        ("false", "true", true),
+        ("0", "1", true),
+        ("true", "false", false),
+        ("1", "0", false),
+    ] {
+        let xsd = format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:complexType name="Base" mixed="{inner}"><xs:sequence>
+            <xs:element name="v" type="xs:int"/>
+          </xs:sequence></xs:complexType>
+          <xs:element name="root"><xs:complexType mixed="{outer}">
+            <xs:complexContent mixed="{inner}"><xs:extension base="Base">
+              <xs:sequence/>
+            </xs:extension></xs:complexContent>
+          </xs:complexType></xs:element>
+        </xs:schema>"#
+        );
+        let validator = XsdValidator::from_schema(&parse(&xsd).unwrap()).unwrap();
+        let errors = validator.validate(&parse("<root>before<v>3</v>after</root>").unwrap());
+        assert_eq!(errors.is_empty(), allowed, "{errors:?}");
+        let nbsp = validator.validate(&parse("<root>&#xA0;<v>3</v></root>").unwrap());
+        assert_eq!(nbsp.is_empty(), allowed, "{nbsp:?}");
+        assert!(validator
+            .validate(&parse("<root>\t<v>3</v>\n</root>").unwrap())
+            .is_empty());
+        assert!(!validator.validate(&parse("<root/>").unwrap()).is_empty());
+    }
+}
+
+#[test]
+fn test_nested_choice_allocates_jobs_for_matches_only() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="root"><xs:complexType><xs:sequence>
+        <xs:choice>
+          <xs:element name="head" minOccurs="0" maxOccurs="0" type="xs:int"/>
+          <xs:element name="head" maxOccurs="4294967296" type="xs:int"/>
+        </xs:choice>
+        <xs:element name="tail" maxOccurs="unbounded" type="xs:string"/>
+      </xs:sequence></xs:complexType></xs:element>
+    </xs:schema>"#,
+    )
+    .unwrap();
+    let xml = format!("<root><head>7</head>{}</root>", "<tail/>".repeat(256));
+    let doc = parse(&xml).unwrap();
+    let mut validator = XsdValidator::from_schema(&schema).unwrap();
+    for workers in [1, 2] {
+        validator.validation_threads = workers;
+        let errors = validator.validate(&doc);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    let capacity = super::validation::CHOICE_JOB_CAPACITY.with(|c| c.get());
+    assert!(
+        (1..256).contains(&capacity),
+        "choice capacity was {capacity}"
+    );
+}
+
+#[test]
+fn test_invalid_child_still_counts_as_one_choice_occurrence() {
+    let schema = parse(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="root"><xs:complexType><xs:choice maxOccurs="2">
+        <xs:sequence><xs:element name="a" type="xs:int"/></xs:sequence>
+        <xs:element name="b" type="xs:string"/>
+      </xs:choice></xs:complexType></xs:element>
+    </xs:schema>"#,
+    )
+    .unwrap();
+    let validator = XsdValidator::from_schema(&schema).unwrap();
+    let doc = parse("<root><a>bad</a><b>ok</b></root>").unwrap();
+    let errors = validator.validate(&doc);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message.contains("bad"), "{errors:?}");
+}
