@@ -455,6 +455,81 @@ fn repeat_boundary_wildcards() {
     repeated_pair("<xs:any namespace='urn:a'/><xs:any namespace='urn:a' minOccurs='0'/>");
 }
 
+/// §3.8.6.4. After x the choice may start or the enclosing sequence may
+/// finish, even when the choice has a fixed positive occurrence count.
+#[test]
+fn nullable_choice_competes_across_sequence_boundaries() {
+    let a = "<xs:element name='a'/>";
+    for (inner, outer, declarations, diagnostic) in [
+        (a, a, "", "Competing particles for element 'a'"),
+        (
+            "<xs:element ref='h'/>",
+            "<xs:element ref='a'/>",
+            "<xs:element name='h'/><xs:element name='a' substitutionGroup='h'/>",
+            "Competing particles for element 'a'",
+        ),
+        (
+            "<xs:any/>",
+            "<xs:any namespace='##local'/>",
+            "",
+            "Competing wildcard particles",
+        ),
+    ] {
+        for choice in [
+            format!("<xs:choice>{inner}<xs:sequence/></xs:choice>"),
+            format!("<xs:choice minOccurs='2' maxOccurs='2'><xs:element name='b' minOccurs='0'/>{inner}</xs:choice>"),
+        ] {
+            let group = format!("<xs:sequence><xs:element name='x'/>{choice}</xs:sequence>");
+            for model in [
+                format!("<xs:sequence>{group}{outer}</xs:sequence>"),
+                format!("<xs:sequence maxOccurs='unbounded'>{outer}{group}</xs:sequence>"),
+            ] {
+                let source = schema(&format!("{declarations}{}", root(&model)));
+                let error = XsdValidator::from_schema(&parse(&source).unwrap())
+                    .err().unwrap_or_else(|| panic!("accepted ambiguous model {source}"));
+                assert!(error.to_string().contains(diagnostic), "{source} {error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn nullable_choice_only_exposes_reachable_competitors() {
+    let model = |branch: &str, other: &str, suffix: &str| {
+        root(&format!(
+            "<xs:sequence><xs:sequence><xs:element name='x'/>
+            <xs:choice>{branch}{other}</xs:choice>{suffix}
+            </xs:sequence><xs:element name='a'/></xs:sequence>"
+        ))
+    };
+    let a = "<xs:element name='a'/>";
+    let empty = "<xs:sequence/>";
+    check(
+        &model(a, "<xs:element name='b' minOccurs='0' maxOccurs='0'/>", ""),
+        &[("<x/><a/><a/>", true), ("<x/><a/>", false)],
+    );
+    check(
+        &model(a, empty, "<xs:element name='b'/>"),
+        &[
+            ("<x/><b/><a/>", true),
+            ("<x/><a/><b/><a/>", true),
+            ("<x/><a/>", false),
+        ],
+    );
+    check(
+        &model(
+            "<xs:sequence><xs:element name='b'/><xs:element name='a'/></xs:sequence>",
+            empty,
+            "",
+        ),
+        &[("<x/><a/>", true), ("<x/><b/><a/><a/>", true)],
+    );
+    check(
+        &model("<xs:any processContents='skip'/>", empty, ""),
+        &[("<x/><a/>", true), ("<x/><b/><a/>", true)],
+    );
+}
+
 #[test]
 fn repeated_sequence_can_split_run() {
     for kind in ["choice", "sequence"] {

@@ -70,21 +70,30 @@ pub(super) fn first_terms<'a>(p: &'a Particle, out: &mut Vec<&'a Particle>) {
 }
 
 /// Positions that can still consume a child when the enclosing sequence
-/// can advance. A choice can finish in any branch. A sequence can only
-/// finish before a suffix of nullable particles.
-fn trailing_terms<'a>(p: &'a Particle, out: &mut Vec<&'a Particle>) {
+/// can advance. A sequence can only finish before a nullable suffix.
+fn trailing_terms<'a>(p: &'a Particle, optional_start: bool, out: &mut Vec<&'a Particle>) {
     if matches!(p.max_occurs, MaxOccurs::Bounded(0)) {
         return;
     }
-    if !matches!(p.max_occurs, MaxOccurs::Bounded(max) if max == p.min_occurs) {
+    let optional_start =
+        optional_start || !matches!(p.max_occurs, MaxOccurs::Bounded(max) if max == p.min_occurs);
+    if let ParticleKind::Choice(ps) = &p.kind {
+        // §3.8.4.1.2. An empty alternative makes every branch's start
+        // reachable at the exit, even with fixed occurrence bounds. Pass
+        // this down so nested choices don't collect the same starts again.
+        let optional_start = optional_start || XsdValidator::choice_is_nullable(ps);
+        for child in ps {
+            trailing_terms(child, optional_start, out);
+        }
+        return;
+    }
+    if optional_start {
         first_terms(p, out);
     }
-    if let ParticleKind::Sequence(ps) | ParticleKind::Choice(ps) = &p.kind {
+    if let ParticleKind::Sequence(ps) = &p.kind {
         for child in ps.iter().rev() {
-            trailing_terms(child, out);
-            if matches!(p.kind, ParticleKind::Sequence(_))
-                && !XsdValidator::particle_is_nullable(child)
-            {
+            trailing_terms(child, false, out);
+            if !XsdValidator::particle_is_nullable(child) {
                 break;
             }
         }
@@ -197,7 +206,7 @@ impl XsdValidator {
                     // End positions from different branches need not compete
                     // with one another. Keep their union for the next sibling.
                     starts.clear();
-                    trailing_terms(p, &mut starts);
+                    trailing_terms(p, false, &mut starts);
                     if sequence {
                         add_terms(&mut active, &starts, false)?;
                     }
