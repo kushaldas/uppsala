@@ -84,7 +84,12 @@ pub(super) fn check_document(
                 "type" | "base" | "ref" | "refer" | "itemType" | "defaultAttributes" => {
                     is_valid_xml_qname(value)
                 }
-                "targetNamespace" => !value.is_empty(),
+                "targetNamespace" => {
+                    !value.is_empty() && value != crate::namespace::XMLNS_NAMESPACE
+                }
+                "namespace" if kind == "import" => {
+                    !value.is_empty() && value != crate::namespace::XMLNS_NAMESPACE
+                }
                 "mode" => {
                     matches!(value, "interleave" | "suffix")
                         || (kind == "openContent" && value == "none")
@@ -560,6 +565,8 @@ fn allowed_attribute(kind: &str, global: bool, key: &str) -> bool {
     }
 }
 
+/// Recognize facet elements so the grammar can check their position and
+/// interpret `fixed` as a boolean flag instead of a declaration's value.
 fn facet(kind: &str) -> bool {
     matches!(
         kind,
