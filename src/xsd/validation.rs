@@ -203,7 +203,7 @@ struct ParticleRun {
 
 /// Union members are retained in schema order. An atomic member cannot
 /// be selected from a type alone, and each list item can select its own.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(super) struct SimpleValueKind {
     pub(super) base: BuiltInType,
     pub(super) ws: WhiteSpaceHandling,
@@ -744,12 +744,9 @@ impl XsdValidator {
         attr_undo: &mut Vec<AttrUndoEntry<'t>>,
     ) -> crate::error::XmlResult<ComplexTypeCache> {
         if let Some((parent, cache)) = base {
-            if ct.explicit_simple_content
-                && ct.derived_by_extension == Some(true)
-                && cache.content_kind != ContentKind::Simple
-            {
+            if ct.explicit_simple_content && cache.content_kind != ContentKind::Simple {
                 return Err(XmlError::validation(
-                    "simpleContent extension requires a base with simple content",
+                    "simpleContent requires a base with simple content",
                 ));
             }
             if ct.derived_by_extension == Some(false) {
@@ -770,6 +767,10 @@ impl XsdValidator {
                     }
                 }
             }
+        } else if ct.explicit_simple_content && ct.derived_by_extension == Some(false) {
+            return Err(XmlError::validation(
+                "simpleContent restriction requires a complex base with simple content",
+            ));
         } else if !ct.explicit_simple_content && ct.base_type.is_some() {
             return Err(XmlError::validation(
                 "complexContent requires a complex base type",
@@ -898,7 +899,17 @@ impl XsdValidator {
         };
 
         let has_required_attr = effective_attributes.has_required_attr();
+        let simple_value = self.content_value_kind(ct);
+        if let Some(kind) = &simple_value {
+            super::facet_resolution::check_facets(
+                &ct.simple_facets,
+                &kind.base,
+                kind.item.as_ref(),
+                kind.union.is_some(),
+            )?;
+        }
         Ok(ComplexTypeCache {
+            simple_value,
             has_cycle: false,
             assertions: ct.effective_assertions(base.map(|(_, cache)| cache)),
             content_kind: Self::derive_content_kind(ct, base),
@@ -996,6 +1007,7 @@ impl XsdValidator {
 
         let has_required_attr = effective_attributes.has_required_attr();
         ComplexTypeCache {
+            simple_value: None,
             has_cycle: false,
             assertions: ct.effective_assertions(base.map(|(_, cache)| cache)),
             content_kind: Self::derive_content_kind(ct, base),
@@ -2238,6 +2250,14 @@ impl XsdValidator {
                     return Some(kind);
                 }
                 Some(TypeDef::Complex(ct)) => {
+                    if let Some(cache) = self.cached_type(ct) {
+                        // None is also a completed result. Attribute-only
+                        // extensions can inherit a non-simple content model
+                        // through an arbitrarily long chain of base links.
+                        let mut kind = cache.simple_value.clone()?;
+                        kind.ws = kind.ws.max(content_ws);
+                        return Some(kind);
+                    }
                     let ContentModel::SimpleContent(inner) = &ct.content else {
                         return None;
                     };
@@ -2864,37 +2884,27 @@ impl XsdValidator {
                 );
             }
             ContentModel::SimpleContent(type_ref) => {
+                // Gather only layers with facets. Read and normalize the
+                // element text once, after reaching its terminal value type.
+                let mut layers = Vec::new();
                 if !ct.simple_facets.is_empty() {
-                    with_element_value(doc, node, supplied, |text, context| {
-                        self.check_content_facets(ct, text, doc, context, errors);
-                    });
+                    layers.push(ct);
                 }
                 let mut current = type_ref.as_ref();
                 let mut seen = HashSet::new();
                 let failure = loop {
-                    if let TypeRef::BuiltIn(bt) = current {
-                        if matches!(bt, BuiltInType::AnyType) {
-                            // Attributes were assessed by the effective cache.
-                            // The inherited anyType particle is still lax.
-                            for &child in &child_elements {
-                                self.validate_wildcard_element(
-                                    doc,
-                                    child,
-                                    &ProcessContents::Lax,
-                                    errors,
-                                    state,
-                                );
-                            }
-                            break None;
-                        }
-                        if !child_elements.is_empty() {
-                            break Some(
-                                "Simple content must not contain child elements".to_string(),
+                    if matches!(current, TypeRef::BuiltIn(BuiltInType::AnyType)) {
+                        // Attributes were assessed by the effective cache.
+                        // The inherited anyType particle is still lax.
+                        for &child in &child_elements {
+                            self.validate_wildcard_element(
+                                doc,
+                                child,
+                                &ProcessContents::Lax,
+                                errors,
+                                state,
                             );
                         }
-                        with_element_value(doc, node, supplied, |text, context| {
-                            validate_builtin_value(text, bt, doc, context, errors, self.lenient);
-                        });
                         break None;
                     }
                     if let TypeRef::Named(ns, name) = current {
@@ -2902,24 +2912,43 @@ impl XsdValidator {
                             break Some("Complex type derivation cycle detected".to_string());
                         }
                     }
-                    match self.resolve_type(current) {
-                        Some(TypeDef::Simple(st)) => {
-                            if !child_elements.is_empty() {
-                                break Some(
-                                    "Simple content must not contain child elements".to_string(),
-                                );
-                            }
+                    let terminal = self.resolve_type(current);
+                    match (current, terminal) {
+                        (TypeRef::BuiltIn(_), _) | (_, Some(TypeDef::Simple(_))) => {
+                            let mode = self
+                                .content_value_kind(ct)
+                                .map_or(WhiteSpaceHandling::Preserve, |kind| kind.ws);
                             with_element_value(doc, node, supplied, |text, context| {
-                                self.validate_simple_type_value(text, st, doc, context, errors);
+                                let text = apply_whitespace_normalization(text, &mode);
+                                for layer in layers {
+                                    self.check_content_facets(layer, &text, doc, context, errors);
+                                }
+                                if !child_elements.is_empty() {
+                                    return;
+                                }
+                                if let Some(TypeDef::Simple(st)) = terminal {
+                                    self.validate_simple_type_value(
+                                        &text, st, doc, context, errors,
+                                    );
+                                } else if let TypeRef::BuiltIn(bt) = current {
+                                    validate_builtin_value(
+                                        &text,
+                                        bt,
+                                        doc,
+                                        context,
+                                        errors,
+                                        self.lenient,
+                                    );
+                                }
                             });
-                            break None;
+                            break (!child_elements.is_empty()).then(|| {
+                                "Simple content must not contain child elements".to_string()
+                            });
                         }
-                        Some(TypeDef::Complex(base)) => match &base.content {
+                        (_, Some(TypeDef::Complex(base))) => match &base.content {
                             ContentModel::SimpleContent(base_ref) => {
                                 if !base.simple_facets.is_empty() {
-                                    with_element_value(doc, node, supplied, |text, context| {
-                                        self.check_content_facets(base, text, doc, context, errors);
-                                    });
+                                    layers.push(base);
                                 }
                                 current = base_ref.as_ref();
                             }
@@ -2938,7 +2967,7 @@ impl XsdValidator {
                             }
                             _ => break None,
                         },
-                        None => {
+                        _ => {
                             let message = match current {
                                 TypeRef::Named(ns, name) => {
                                     let display = ns.as_ref().map_or_else(
@@ -4031,6 +4060,22 @@ impl XsdValidator {
         }
     }
 
+    fn content_value_kind(&self, ct: &ComplexTypeDef) -> Option<SimpleValueKind> {
+        if let Some(cache) = self.cached_type(ct) {
+            return cache.simple_value.clone();
+        }
+        let ContentModel::SimpleContent(base) = &ct.content else {
+            return None;
+        };
+        let mut kind = self.simple_value_kind(base, self.resolve_type(base))?;
+        for facet in &ct.simple_facets {
+            if let Facet::WhiteSpace(mode) = facet {
+                kind.ws = kind.ws.max(*mode);
+            }
+        }
+        Some(kind)
+    }
+
     /// Simple content inherits the value type and all restrictions along
     /// its base chain (§3.4.2). Apply the current layer to both instance
     /// content and schema value constraints.
@@ -4042,27 +4087,18 @@ impl XsdValidator {
         context: ValueContext<'_>,
         errors: &mut Vec<ValidationError>,
     ) {
-        let ContentModel::SimpleContent(base) = &ct.content else {
+        let Some(kind) = self.content_value_kind(ct) else {
             return;
         };
-        let Some(mut kind) = self.simple_value_kind(base, self.resolve_type(base)) else {
-            return;
-        };
-        for facet in &ct.simple_facets {
-            if let Facet::WhiteSpace(mode) = facet {
-                kind.ws = kind.ws.max(*mode);
-            }
-        }
-        let text = apply_whitespace_normalization(text, &kind.ws);
         for facet in &ct.simple_facets {
             if let Facet::Enumeration(values) = facet {
-                self.check_enumeration(&text, values, &kind, doc, context, errors);
+                self.check_enumeration(text, values, &kind, doc, context, errors);
             } else if kind.item.is_some() {
                 let items = text.split_ascii_whitespace().collect::<Vec<_>>();
-                validate_list_facet(&items, facet, &text, doc, context.node, errors);
+                validate_list_facet(&items, facet, text, doc, context.node, errors);
             } else {
                 validate_facet(
-                    &text,
+                    text,
                     facet,
                     &kind.base,
                     doc,

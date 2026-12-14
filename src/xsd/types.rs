@@ -829,6 +829,8 @@ pub(crate) struct ComplexTypeCache {
     pub(super) assertions: Option<Arc<SegList<super::assertion::XPathTest>>>,
     pub(super) has_cycle: bool,
     pub(super) content_kind: ContentKind,
+    /// Effective type of the simple value at this particular restriction step.
+    pub(super) simple_value: Option<super::validation::SimpleValueKind>,
     pub(super) effective_attributes: Arc<EffectiveAttrs>,
     pub(super) has_required_attr: bool,
     pub(super) effective_wildcard: Option<Arc<EffectiveWildcard>>,
@@ -847,6 +849,7 @@ impl ComplexTypeCache {
             has_cycle: true,
             assertions: None,
             content_kind: ContentKind::Empty,
+            simple_value: None,
             effective_attributes: EffectiveAttrs::empty(),
             has_required_attr: false,
             effective_wildcard: None,
@@ -997,6 +1000,7 @@ pub(crate) struct SimpleTypeDef {
     pub(super) union_members: Option<Box<UnionMembers>>,
     /// True for lists and unions containing a list, which cannot be list items.
     pub(super) contains_list: bool,
+    pub(super) final_extension: bool,
     pub(super) final_union: bool,
     pub(super) final_list: bool,
     pub(super) final_restriction: bool,
@@ -1085,7 +1089,7 @@ pub(crate) enum Facet {
     MaxLength(usize),
     Length(usize),
     /// Alternatives within one restriction step (Datatypes §4.3.4).
-    Pattern(Vec<String>),
+    Pattern(std::sync::Arc<[(String, crate::xsd_regex::XsdRegex)]>),
     Enumeration(Vec<ValueConstraint>),
     MinInclusive(String),
     MaxInclusive(String),
@@ -1125,6 +1129,7 @@ pub(super) fn xsi_attribute(name: &str) -> Option<&'static AttributeDecl> {
             item_type: Some(AnyURI),
             contains_list: true,
             union_members: None,
+            final_extension: false,
             final_union: false,
             final_list: false,
             final_restriction: false,

@@ -4,7 +4,7 @@
 use crate::dom::{Document, NodeId};
 use crate::error::{XmlError, XmlResult};
 
-use super::builtins::{validate_builtin_value, ValueContext};
+use super::builtins::{apply_whitespace_normalization, validate_builtin_value, ValueContext};
 use super::types::*;
 use super::validation::SubstitutionCheck;
 use super::XsdValidator;
@@ -52,12 +52,14 @@ impl XsdValidator {
                         }
                     }
                 }
-                if let Some(TypeDef::Complex(base)) =
-                    ct.base_type.as_ref().and_then(|k| self.types.get(k))
-                {
-                    if matches!(ct.derived_by_extension, Some(true) if base.final_extension)
-                        || matches!(ct.derived_by_extension, Some(false) if base.final_restriction)
-                    {
+                if let Some(base) = ct.base_type.as_ref().and_then(|k| self.types.get(k)) {
+                    let blocked = match (ct.derived_by_extension, base) {
+                        (Some(true), TypeDef::Simple(st)) => st.final_extension,
+                        (Some(true), TypeDef::Complex(ct)) => ct.final_extension,
+                        (Some(false), TypeDef::Complex(ct)) => ct.final_restriction,
+                        _ => false,
+                    };
+                    if blocked {
                         return Err(XmlError::validation(
                             "Complex type derivation prohibited by final",
                         ));
@@ -240,6 +242,10 @@ impl XsdValidator {
         value: &ValueConstraint,
         attribute: bool,
     ) -> XmlResult<()> {
+        let mode = self
+            .simple_value_kind(ty, self.resolve_type(ty))
+            .map_or(WhiteSpaceHandling::Preserve, |kind| kind.ws);
+        let text = apply_whitespace_normalization(&value.text, &mode);
         let mut ty = ty;
         let mut errors = Vec::new();
         let context = ValueContext {
@@ -250,12 +256,12 @@ impl XsdValidator {
         for _ in 0..=self.types.len() + 1 {
             match self.resolve_type(ty) {
                 Some(TypeDef::Simple(st)) => {
-                    self.validate_simple_type_value(&value.text, st, doc, context, &mut errors)
+                    self.validate_simple_type_value(&text, st, doc, context, &mut errors)
                 }
                 Some(TypeDef::Complex(ct)) if !attribute => {
                     if let ContentModel::SimpleContent(base) = &ct.content {
                         if !ct.simple_facets.is_empty() {
-                            self.check_content_facets(ct, &value.text, doc, context, &mut errors);
+                            self.check_content_facets(ct, &text, doc, context, &mut errors);
                         }
                         ty = base;
                         continue;
@@ -267,14 +273,7 @@ impl XsdValidator {
                 }
                 None => {
                     let TypeRef::BuiltIn(bt) = ty else { break };
-                    validate_builtin_value(
-                        &value.text,
-                        bt,
-                        doc,
-                        context,
-                        &mut errors,
-                        self.lenient,
-                    );
+                    validate_builtin_value(&text, bt, doc, context, &mut errors, self.lenient);
                 }
                 _ => break,
             }

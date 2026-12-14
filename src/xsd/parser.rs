@@ -1517,7 +1517,13 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                                 }
                             }
                             "pattern" => {
-                                patterns.push(value);
+                                let compiled = crate::xsd_regex::XsdRegex::compile(&value)
+                                    .map_err(|e| {
+                                        XmlError::validation(format!(
+                                            "Invalid pattern '{value}': {e}"
+                                        ))
+                                    })?;
+                                patterns.push((value, compiled));
                             }
                             "enumeration" => {
                                 let value = schema_value(doc, facet_child, &value, false);
@@ -1560,7 +1566,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                     }
                 }
                 if !patterns.is_empty() {
-                    own_facets.push(Facet::Pattern(patterns));
+                    own_facets.push(Facet::Pattern(patterns.into()));
                 }
                 facets.extend(own_facets);
             }
@@ -1574,6 +1580,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
         is_list,
         union_members,
         contains_list: is_list,
+        final_extension: blocks("extension"),
         final_union: blocks("union"),
         final_list: blocks("list"),
         final_restriction: blocks("restriction"),

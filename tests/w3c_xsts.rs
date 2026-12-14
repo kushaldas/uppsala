@@ -169,6 +169,7 @@ impl Suite {
 enum Exception {
     RootId,
     FixedId,
+    YearZero,
     OfflineInclude,
 }
 
@@ -209,6 +210,21 @@ fn check_case(
             assert_eq!(
                 actual, expected,
                 "{id}: expected only root ID binding errors"
+            );
+        }
+        (Some(Exception::YearZero), Ok(errors)) => {
+            // XSD 1.1 Datatypes §3.3.7.1 permits 0000 (1 BCE). Keep
+            // both the complex and simple content witnesses in this case.
+            assert!(!expected_valid, "{id}: stale year zero exception");
+            let text = doc.text_content_deep(doc.document_element().unwrap());
+            assert_eq!(
+                text.split_ascii_whitespace().collect::<Vec<_>>(),
+                ["0000-01-01T00:00:00"; 2],
+                "{id}: year zero fixture changed"
+            );
+            assert!(
+                errors.is_empty(),
+                "{id}: expected valid year zero, got {errors:?}"
             );
         }
         (Some(Exception::FixedId), Ok(errors)) => {
@@ -289,6 +305,7 @@ fn xsts_ms_datatypes() {
     run_instances(
         &MS,
         Exceptions::from([
+            ("dateTime011_2008/dateTime011_2008.i", Exception::YearZero),
             ("dtZ107447_a_2245/dtZ107447_a_2245.i", Exception::FixedId),
             (
                 "anyURI_a004_1339/anyURI_a004_1339.i",

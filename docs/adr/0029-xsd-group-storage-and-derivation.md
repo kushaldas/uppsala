@@ -22,6 +22,13 @@ uses once per consuming type with a visited set shared across its explicit
 and default groups. Preserve declaration identity and the namespace context
 of group members when applying chameleon mapping.
 
+A wildcard-free strongly connected component needs one wildcard search.
+Every member reaches the same set of wildcards. When that set is nonempty,
+preserve the search from each entry point because the first wildcard can
+determine processContents. Check the local particle depth of every named
+model group before construction, including unused definitions. Check the
+combined depth again at each reference.
+
 Validate every direct substitution affiliation. During particle discovery,
 record the global heads referenced by named types, anonymous types and
 model groups. Expand membership only for those heads. Keep the same
@@ -33,6 +40,13 @@ effective particle emptiability before accepting a restriction to empty.
 While inherited attribute uses are still visible, check typed fixed values,
 inheritable flags and wildcard coverage and strength. An extension that
 inherits the lax child wildcard from anyType must assess known children.
+
+[Structures sections 3.16.2.1 and 3.4.6.2](../../specs/xmlschema11-1.html)
+permit `final="extension"` on a simple type. Reject an extension of that
+type during schema construction. Within the supported subset, a simple
+content restriction needs a complex base with simple content. The mixed,
+emptiable base case requires an inline simple type, which the schema
+reader already rejects as unsupported.
 
 An inline empty sequence can leave an all group unchanged. A non-disabled
 reference to a named empty sequence still maps to a particle. Combining it

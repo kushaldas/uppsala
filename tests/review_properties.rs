@@ -922,3 +922,362 @@ fn review_explicit_xsi_references_use_builtin_types_at_construction() {
         invalid_schema(&body(invalid), &["constraint"]);
     }
 }
+
+fn review_restriction(base: &str, facets: &str) -> String {
+    format!("<xs:element name='r'><xs:simpleType><xs:restriction base='{base}'>{facets}</xs:restriction></xs:simpleType></xs:element>")
+}
+
+#[test]
+fn review_r16_lengths_and_digits_measure_values() {
+    for base in ["xs:string", "xs:token"] {
+        let v = build(&review_restriction(base, "<xs:length value='1'/>")).unwrap();
+        for ch in ["a", "é", "😀"] {
+            instance(&v, &format!("<r>{ch}</r>"), None);
+        }
+        instance(&v, "<r>e\u{301}</r>", Some("length"));
+    }
+    for base in ["xs:integer", "xs:decimal"] {
+        let v = build(&review_restriction(base, "<xs:totalDigits value='1'/>")).unwrap();
+        for value in ["0001", "+01", "-01", "0"] {
+            instance(&v, &format!("<r>{value}</r>"), None);
+        }
+        instance(&v, "<r>10</r>", Some("totaldigits"));
+        if base == "xs:decimal" {
+            for value in ["1.00", "0.1", "0.00", ".10"] {
+                instance(&v, &format!("<r>{value}</r>"), None);
+            }
+            instance(&v, "<r>0.01</r>", Some("totaldigits"));
+        }
+    }
+}
+
+#[test]
+fn review_r16_date_lexical_space() {
+    for (ty, tail) in [
+        ("gYear", ""),
+        ("gYearMonth", "-01"),
+        ("date", "-01-01"),
+        ("dateTime", "-01-01T00:00:00"),
+    ] {
+        let v = build(&format!("<xs:element name='r' type='xs:{ty}'/>")).unwrap();
+        for (year, valid) in [
+            ("0000", true),
+            ("-0001", true),
+            ("4294967296", true),
+            ("00001", false),
+            ("-00001", false),
+            ("111", false),
+        ] {
+            instance(
+                &v,
+                &format!("<r>{year}{tail}Z</r>"),
+                (!valid).then_some(&ty.to_lowercase()),
+            );
+        }
+    }
+    let v = build("<xs:element name='r' type='xs:dateTime'/>").unwrap();
+    for date in [
+        "2000-01-01Z",
+        "2000-01-01+01:00",
+        "-2000-+1-01",
+        "10000000000000100-02-29",
+    ] {
+        instance(&v, &format!("<r>{date}T00:00:00Z</r>"), Some("datetime"));
+    }
+    instance(&v, "<r>10000000000000400-02-29T00:00:00Z</r>", None);
+}
+
+#[test]
+fn review_r16_temporal_value_consumers() {
+    let huge = "9".repeat(42);
+    for (ty, first, alias, later) in [
+        ("time", "00:00:00Z", "24:00:00.0Z", "00:00:00.1Z"),
+        (
+            "gYear",
+            &format!("{huge}Z"),
+            &format!("{huge}+00:00"),
+            &format!("1{}Z", "0".repeat(42)),
+        ),
+        (
+            "gYearMonth",
+            &format!("-{huge}-02Z"),
+            &format!("-{huge}-02+00:00"),
+            &format!("-{huge}-03Z"),
+        ),
+    ] {
+        for facet in ["enumeration", "maxInclusive", "minExclusive"] {
+            let v = build(&review_restriction(
+                &format!("xs:{ty}"),
+                &format!("<xs:{facet} value='{first}'/>"),
+            ))
+            .unwrap();
+            let message = match facet {
+                "enumeration" => "allowed values",
+                "minExclusive" => "not greater than minexclusive",
+                _ => "exceeds maxinclusive",
+            };
+            instance(
+                &v,
+                &format!("<r>{alias}</r>"),
+                (facet == "minExclusive").then_some(message),
+            );
+            instance(
+                &v,
+                &format!("<r>{later}</r>"),
+                (facet != "minExclusive").then_some(message),
+            );
+        }
+        let v = build(&format!(
+            "<xs:element name='r' type='xs:{ty}' fixed='{first}'/>"
+        ))
+        .unwrap();
+        instance(&v, &format!("<r>{alias}</r>"), None);
+        instance(&v, &format!("<r>{later}</r>"), Some("fixed"));
+        let v = build(&format!(
+            "<xs:element name='r'><xs:complexType><xs:sequence>
+            <xs:element name='v' type='xs:{ty}' maxOccurs='2'/>
+            <xs:element name='ref' type='xs:{ty}' minOccurs='0'/>
+            </xs:sequence></xs:complexType>
+            <xs:unique name='u'><xs:selector xpath='v'/><xs:field xpath='.'/></xs:unique>
+            <xs:keyref name='link' refer='u'><xs:selector xpath='ref'/><xs:field xpath='.'/></xs:keyref>
+            </xs:element>"
+        ))
+        .unwrap();
+        instance(
+            &v,
+            &format!("<r><v>{first}</v><v>{alias}</v></r>"),
+            Some("duplicate"),
+        );
+        instance(&v, &format!("<r><v>{first}</v><v>{later}</v></r>"), None);
+        instance(
+            &v,
+            &format!("<r><v>{first}</v><ref>{alias}</ref></r>"),
+            None,
+        );
+        instance(
+            &v,
+            &format!("<r><v>{first}</v><ref>{later}</ref></r>"),
+            Some("no matching key"),
+        );
+    }
+}
+
+#[test]
+fn review_r16_year_rollovers() {
+    for (a, b) in [
+        ("-0001", "0000"),
+        ("0000", "0001"),
+        ("9999", "10000"),
+        ("-10000", "-9999"),
+        (
+            "999999999999999999999999999999999999999999",
+            "1000000000000000000000000000000000000000000",
+        ),
+    ] {
+        let v = build(&format!(
+            "<xs:element name='r' type='xs:dateTime' fixed='{b}-01-01T00:00:00Z'/>"
+        ))
+        .unwrap();
+        instance(&v, &format!("<r>{a}-12-31T24:00:00Z</r>"), None);
+        instance(&v, &format!("<r>{b}-01-01T01:00:00+01:00</r>"), None);
+        instance(&v, &format!("<r>{a}-12-31T23:00:00-01:00</r>"), None);
+        instance(&v, &format!("<r>{a}-12-31T23:00:00Z</r>"), Some("fixed"));
+    }
+}
+
+#[test]
+fn review_r16_simple_content_whitespace() {
+    let types = "<xs:simpleType name='T'><xs:restriction base='xs:string'><xs:pattern value='a b'/></xs:restriction></xs:simpleType>
+        <xs:complexType name='B'><xs:simpleContent><xs:extension base='T'/></xs:simpleContent></xs:complexType>
+        <xs:complexType name='D'><xs:simpleContent><xs:restriction base='B'><xs:whiteSpace value='collapse'/></xs:restriction></xs:simpleContent></xs:complexType>";
+    for source in ["default", "fixed"] {
+        let v = build(&format!(
+            "{types}<xs:element name='r' type='D' {source}='a  b'/>"
+        ))
+        .unwrap();
+        instance(&v, "<r/>", None);
+        instance(&v, "<r> a   b </r>", None);
+        instance(&v, "<r>ab</r>", Some("pattern"));
+        invalid_schema(
+            &format!("{types}<xs:element name='r' type='D' {source}='ab'/>"),
+            &["pattern"],
+        );
+    }
+    let types = types.replace(
+        "<xs:pattern value='a b'/>",
+        "<xs:enumeration value=' x '/><xs:enumeration value='y'/>",
+    );
+    let v = build(&format!("{types}<xs:element name='r' type='D'/>")).unwrap();
+    instance(&v, "<r> y </r>", None);
+    instance(&v, "<r> x </r>", Some("allowed values"));
+}
+
+#[test]
+fn review_r16_qname_facet_binding() {
+    let list = "<xs:simpleType name='L'><xs:list itemType='xs:QName'/></xs:simpleType>";
+    for value in ["", "x y"] {
+        let facet = format!("<xs:enumeration value='{value}'/>");
+        invalid_schema(&review_restriction("xs:QName", &facet), &["qname"]);
+        let v = build(&format!("{list}{}", review_restriction("L", &facet))).unwrap();
+        instance(&v, &format!("<r>{value}</r>"), None);
+    }
+    invalid_schema(
+        &review_restriction("xs:QName", "<xs:enumeration value='1'/>"),
+        &["qname"],
+    );
+    let unicode = review_restriction("xs:QName", "<xs:length value='6'/>");
+    let v = build(&unicode.replace("name='r'", "name='r' xmlns:p='urn:a' default='p:é'")).unwrap();
+    instance(&v, "<r/>", None);
+    instance(&v, "<r xmlns:q='urn:a'>q:é</r>", None);
+    instance(&v, "<r xmlns:q='urn:a'>q:éx</r>", Some("length"));
+
+    for (decl, ty) in [("", "xs:QName"), (list, "L")] {
+        let body = format!(
+            "{decl}{}",
+            review_restriction(ty, "<xs:enumeration value='p:x'/>")
+        );
+        invalid_schema(&body, &["p:x"]);
+        let v = build(&body.replace("value=", "xmlns:p='urn:a' value=")).unwrap();
+        instance(&v, "<r xmlns:q='urn:a'>q:x</r>", None);
+        instance(&v, "<r xmlns:p='urn:b'>p:x</r>", Some("allowed values"));
+    }
+}
+
+#[test]
+fn review_r16_derivation_base_and_final() {
+    let derive = |method: &str, base: &str| {
+        format!("<xs:complexType name='D'><xs:simpleContent><xs:{method} base='{base}'/></xs:simpleContent></xs:complexType>")
+    };
+    let simple = "<xs:simpleType name='S'><xs:restriction base='xs:int'/></xs:simpleType>";
+    for base in ["xs:int", "S", "E"] {
+        let element_only = "<xs:complexType name='E'><xs:sequence>
+            <xs:element name='x'/></xs:sequence></xs:complexType>";
+        let restriction = derive("restriction", base);
+        invalid_schema(&format!("{simple}{element_only}{restriction}"), &["base"]);
+    }
+    // Structures §3.16.2.1 allows the token. The prohibited operation
+    // is the subsequent extension (§3.4.6.2).
+    for (default, local, blocked) in [
+        ("", "final='extension'", true),
+        ("", "final='#all'", true),
+        ("extension", "", true),
+        ("extension", "final='restriction'", false),
+        ("extension", "final=''", false),
+    ] {
+        let header = format!("<xs:schema finalDefault='{default}'");
+        let base = simple.replace("name='S'", &format!("name='S' {local}"));
+        let construct = |body: &str| {
+            let xml = schema(body).replacen("<xs:schema", &header, 1);
+            XsdValidator::from_schema(&parse(&xml).unwrap())
+        };
+        construct(&base).unwrap();
+        let result = construct(&format!("{base}{}", derive("extension", "S")));
+        if blocked {
+            assert!(
+                matches!(result, Err(XmlError::Validation(ref e)) if e.message.contains("final"))
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn review_r16_schema_facet_applicability() {
+    let types =
+        "<xs:simpleType name='U'><xs:union memberTypes='xs:int xs:boolean'/></xs:simpleType>
+        <xs:simpleType name='L'><xs:list itemType='U'/></xs:simpleType>";
+    for (base, facet) in [
+        ("U", "maxLength"),
+        ("xs:int", "maxLength"),
+        ("L", "minInclusive"),
+    ] {
+        invalid_schema(
+            &format!(
+                "{types}{}",
+                review_restriction(base, &format!("<xs:{facet} value='1'/>"))
+            ),
+            &[&facet.to_lowercase()],
+        );
+    }
+    let complex=format!("{types}
+        <xs:complexType name='B'><xs:simpleContent><xs:extension base='U'/></xs:simpleContent></xs:complexType>
+        <xs:complexType name='D'><xs:simpleContent><xs:restriction base='B'>
+        <xs:maxLength value='1'/></xs:restriction></xs:simpleContent></xs:complexType>
+        <xs:element name='r' type='D'/>");
+    assert!(matches!(build(&complex), Err(XmlError::Validation(ref e))
+        if e.message.contains("maxLength") && e.message.contains("union")));
+    let v = build(&complex.replace("maxLength", "pattern")).unwrap();
+    instance(&v, "<r>1</r>", None);
+    instance(&v, "<r>12</r>", Some("pattern"));
+    let v = build(&format!(
+        "{types}{}",
+        review_restriction("L", "<xs:maxLength value='1'/>")
+    ))
+    .unwrap();
+    instance(&v, "<r>123</r>", None);
+    instance(&v, "<r>1 2</r>", Some("maxlength"));
+}
+
+#[test]
+fn review_r16_compile_unused_patterns() {
+    for facets in [
+        "<xs:pattern value='['/><xs:pattern value='ok'/>",
+        "<xs:pattern value='ok'/><xs:pattern value='['/>",
+    ] {
+        let body = format!(
+            "<xs:simpleType name='T'><xs:restriction base='xs:string'>
+            {facets}</xs:restriction></xs:simpleType>"
+        );
+        invalid_schema(&body, &["pattern"]);
+    }
+}
+
+#[test]
+fn review_r16_group_depth_before_expansion() {
+    for (depth, used) in [(128, false), (129, false), (127, true), (128, true)] {
+        let body = format!(
+            "<xs:group name='G'>{}<xs:element name='x'/>{}</xs:group>{}",
+            "<xs:sequence>".repeat(depth - 1),
+            "</xs:sequence>".repeat(depth - 1),
+            if used {
+                "<xs:complexType name='T'><xs:group ref='G'/></xs:complexType>"
+            } else {
+                ""
+            }
+        );
+        let source = schema(&body);
+        let doc = uppsala::Parser::new()
+            .with_max_depth(256)
+            .parse(&source)
+            .unwrap();
+        let result = XsdValidator::from_schema(&doc);
+        if depth + usize::from(used) > 128 {
+            assert!(
+                matches!(result,Err(XmlError::Validation(ref e)) if e.message.contains("depth"))
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn review_r16_partial_order_at_year_boundary() {
+    let a = "9".repeat(42);
+    let b = format!("1{}", "0".repeat(42));
+    let bound = format!("{b}-01-01T14:00:00Z");
+    let v = build(&review_restriction(
+        "xs:dateTime",
+        &format!("<xs:maxInclusive value='{bound}'/>"),
+    ))
+    .unwrap();
+    instance(&v, &format!("<r>{a}-12-31T23:59:59.999</r>"), None);
+    // At exactly 14 hours the possible UTC interval still touches the bound.
+    instance(
+        &v,
+        &format!("<r>{b}-01-01T00:00:00</r>"),
+        Some("cannot compare"),
+    );
+    instance(&v, &format!("<r>{b}-01-01T00:00:00Z</r>"), None);
+}

@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{XmlError, XmlResult};
 
 use super::types::{
-    AttributeDecl, BuiltInType, ContentModel, Particle, ParticleKind, SimpleTypeDef, TypeDef,
-    TypeRef, UnionMembers,
+    AttributeDecl, BuiltInType, ContentModel, Facet, Particle, ParticleKind, SimpleTypeDef,
+    TypeDef, TypeRef, UnionMembers, WhiteSpaceHandling,
 };
 
 /// Expanded QName key `(namespace_uri, local_name)`.
@@ -242,6 +242,133 @@ fn resolve_inline_simple_type(
         list_builtin(bt) || matches!(bt, BuiltInType::AnyType | BuiltInType::AnySimpleType)
     }) {
         return Err(XmlError::validation("Invalid built-in list item type"));
+    }
+    check_facets(
+        &st.facets,
+        &st.base,
+        st.item_type.as_ref(),
+        st.union_members.is_some(),
+    )
+}
+
+/// Check the resolved variety (Datatypes §§2.4.1.2–3, 3.3–4). A list
+/// whose items form a union still has the facets of a list.
+pub(super) fn check_facets(
+    facets: &[Facet],
+    base: &BuiltInType,
+    item: Option<&BuiltInType>,
+    union: bool,
+) -> XmlResult<()> {
+    use BuiltInType::*;
+    let list = item.is_some();
+    let atomic = !list && !union;
+    let decimal = atomic
+        && matches!(
+            base,
+            Decimal
+                | Integer
+                | Long
+                | Int
+                | Short
+                | Byte
+                | NonNegativeInteger
+                | PositiveInteger
+                | NonPositiveInteger
+                | NegativeInteger
+                | UnsignedLong
+                | UnsignedInt
+                | UnsignedShort
+                | UnsignedByte
+        );
+    let ordered = decimal
+        || atomic
+            && matches!(
+                base,
+                Float
+                    | Double
+                    | Duration
+                    | DateTime
+                    | Date
+                    | Time
+                    | GYear
+                    | GYearMonth
+                    | GMonth
+                    | GMonthDay
+                    | GDay
+            );
+    let length = list
+        || atomic
+            && matches!(
+                base,
+                String
+                    | NormalizedString
+                    | Token
+                    | Language
+                    | Name
+                    | NCName
+                    | NMTOKEN
+                    | ID
+                    | IDREF
+                    | ENTITY
+                    | HexBinary
+                    | Base64Binary
+                    | AnyURI
+                    | QName
+                    | NOTATION
+            );
+    for facet in facets {
+        let (name, allowed) = match facet {
+            Facet::Pattern(_) => continue,
+            Facet::Enumeration(values) => {
+                // A union can select a non-QName member for an unbound token.
+                if !union && matches!(item.unwrap_or(base), QName | NOTATION) {
+                    for value in values {
+                        // A scalar must supply exactly one name. A list can
+                        // be empty, and each token has its own saved binding.
+                        if (!list && value.qnames.len() != 1)
+                            || value.qnames.iter().any(Option::is_none)
+                            || !value
+                                .text
+                                .split_ascii_whitespace()
+                                .all(crate::writer::is_valid_xml_qname)
+                        {
+                            return Err(XmlError::validation(format!(
+                                "Invalid QName or unbound prefix in enumeration '{}'",
+                                value.text
+                            )));
+                        }
+                    }
+                }
+                continue;
+            }
+            Facet::Length(_) => ("length", length),
+            Facet::MinLength(_) => ("minLength", length),
+            Facet::MaxLength(_) => ("maxLength", length),
+            Facet::MinInclusive(_) => ("minInclusive", ordered),
+            Facet::MaxInclusive(_) => ("maxInclusive", ordered),
+            Facet::MinExclusive(_) => ("minExclusive", ordered),
+            Facet::MaxExclusive(_) => ("maxExclusive", ordered),
+            Facet::TotalDigits(n) => ("totalDigits", decimal && *n > 0),
+            Facet::FractionDigits(n) => {
+                ("fractionDigits", decimal && (*n == 0 || *base == Decimal))
+            }
+            Facet::WhiteSpace(mode) => (
+                "whiteSpace",
+                atomic || list && *mode == WhiteSpaceHandling::Collapse,
+            ),
+        };
+        if !allowed {
+            let variety = if list {
+                "list"
+            } else if union {
+                "union"
+            } else {
+                "atomic"
+            };
+            return Err(XmlError::validation(format!(
+                "Invalid {name} facet for {variety} type ({base:?})"
+            )));
+        }
     }
     Ok(())
 }

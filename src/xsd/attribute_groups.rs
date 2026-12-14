@@ -157,10 +157,18 @@ pub(super) fn build_attribute_groups(
 
     // Finish whole components in dependency order. A vertex inside
     // a cycle may have finished earlier than an outgoing dependency.
+    // Members of one component are contiguous and reach the same set of
+    // wildcards. Absence is independent of the entry point. For a nonempty
+    // set the first wildcard (and thus processContents) can still differ.
+    let mut empty_component = None;
     for root in component_order.into_iter().rev() {
         let mut wildcard: Option<AttributeWildcard> = None;
         let mut visited = HashSet::new();
-        let mut pending = vec![root];
+        let id = component[root];
+        let mut pending = Vec::new();
+        if empty_component != Some(id) {
+            pending.push(root);
+        }
         while let Some(key) = pending.pop() {
             if !visited.insert(key) {
                 continue;
@@ -186,6 +194,9 @@ pub(super) fn build_attribute_groups(
                     wildcard = Some(next.clone());
                 }
             }
+        }
+        if wildcard.is_none() {
+            empty_component = Some(id);
         }
         let local = &definitions[root];
         validator.attribute_groups.insert(
@@ -274,4 +285,40 @@ fn review_attribute_group_chains_store_only_local_uses() {
         measurements.iter().all(|&(n, v)| v == 2 * n - 1),
         "{measurements:?}"
     );
+}
+
+#[test]
+fn review_r16_wildcard_free_cycles() {
+    for n in [32, 64, 128] {
+        for populated in [false, true] {
+            let mut xml = String::from("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>");
+            for i in 0..n {
+                xml.push_str(&format!(
+                    "<xs:attributeGroup name='g{i}'><xs:attributeGroup ref='g{}'/>",
+                    (i + 1) % n
+                ));
+                if populated {
+                    xml.push_str(&format!("<xs:attribute name='a{i}' type='xs:int'/>"));
+                }
+                xml.push_str("</xs:attributeGroup>");
+            }
+            xml.push_str("<xs:element name='r'><xs:complexType><xs:attributeGroup ref='g0'/></xs:complexType></xs:element></xs:schema>");
+            GROUP_VISITS.with(|v| v.set(0));
+            let v = XsdValidator::from_schema(&crate::parse(&xml).unwrap()).unwrap();
+            let visits = GROUP_VISITS.with(|v| v.get());
+            assert_eq!(visits, n, "one wildcard search for the entire cycle");
+            assert_eq!(
+                v.attribute_groups
+                    .values()
+                    .map(|g| g.attributes.len())
+                    .sum::<usize>(),
+                if populated { n } else { 0 }
+            );
+            let xml = format!("<r a{}='42'/>", n - 1);
+            assert_eq!(
+                v.validate(&crate::parse(&xml).unwrap()).is_empty(),
+                populated
+            );
+        }
+    }
 }

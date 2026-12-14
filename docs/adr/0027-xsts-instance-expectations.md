@@ -23,7 +23,7 @@ suite. The two parser implementations must agree on every referenced file.
 | Suite | Groups | Instances | Distinct files | Catalog matches | XSD 1.1 differences | Offline skips |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | NIST Datatypes | 3,953 | 19,217 | 23,170 | 18,957 | 260 | 0 |
-| Microsoft DataTypes | 2,247 | 1,213 | 3,118 | 1,211 | 1 | 1 |
+| Microsoft DataTypes | 2,247 | 1,213 | 3,118 | 1,210 | 2 | 1 |
 | Sun Combined | 52 | 199 | 251 | 199 | 0 | 0 |
 
 Require successful XML parsing even when the instance is expected to fail
@@ -53,6 +53,16 @@ The fixed values and instance values agree after whitespace collapse under
 validation. The regression test
 `fixed_token_and_id_values_collapse_schema_and_instance_whitespace` also
 checks unequal values.
+
+### Microsoft year zero
+
+The XSD 1.0 catalog marks `dateTime011_2008/dateTime011_2008.i` invalid.
+Both the simple and complex content values are `0000-01-01T00:00:00`.
+[XSD 1.1 Datatypes section 3.3.7.1](https://www.w3.org/TR/xmlschema11-2/#dateTime-value-space)
+assigns year zero to 1 BCE. Require both witnesses and successful validation.
+The regression tests `review_r16_date_lexical_space` and
+`review_r16_year_rollovers` cover adjacent years and reject extra leading
+zeros. See [ADR 0030](0030-xsd-facets-and-temporal-values.md).
 
 ### Microsoft offline include
 

@@ -13,8 +13,9 @@ use crate::namespace::build_resolver_for_node;
 use crate::xsd_regex::XsdRegex;
 
 use super::datetime::{
-    durations_equal, is_valid_date, is_valid_datetime, is_valid_duration, is_valid_gday,
-    is_valid_gmonth, is_valid_gmonthday, is_valid_gyear, is_valid_gyearmonth, is_valid_time,
+    days_before_date, durations_equal, is_valid_date, is_valid_datetime, is_valid_duration,
+    is_valid_gday, is_valid_gmonth, is_valid_gmonthday, is_valid_gyear, is_valid_gyearmonth,
+    is_valid_time, parse_date_body, parse_time_body, split_timezone,
 };
 use super::decimal::compare_values;
 use super::types::{BuiltInType, Facet, ValueConstraint, WhiteSpaceHandling};
@@ -67,148 +68,72 @@ fn is_temporal_type(base_type: &BuiltInType) -> bool {
     )
 }
 
-/// Range-validate a value against a date-like temporal base type, so an invalid
-/// facet bound (e.g. `--99` gMonth) is rejected instead of compared lexically.
-fn is_valid_date_like(s: &str, base_type: &BuiltInType) -> bool {
-    match base_type {
-        BuiltInType::Date => is_valid_date(s),
-        BuiltInType::GYear => is_valid_gyear(s),
-        BuiltInType::GYearMonth => is_valid_gyearmonth(s),
-        BuiltInType::GMonth => is_valid_gmonth(s),
-        BuiltInType::GMonthDay => is_valid_gmonthday(s),
-        BuiltInType::GDay => is_valid_gday(s),
-        _ => true,
-    }
-}
-
-/// A temporal value placed on the timeline: `seconds` is UTC-normalized when
-/// the lexical form carries a timezone, otherwise local. Local vs UTC-normalized
-/// instants are only partially ordered (see `compare_temporal_instants`).
+/// A normalized year and whole seconds within that year. The year stays
+/// decimal because yearFrag has no upper digit limit. The timezone flag
+/// distinguishes local times from UTC instants even when the fields agree.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct TemporalInstant {
-    seconds: i128,
+    year: String,
+    seconds: i64,
     fraction: String,
     has_tz: bool,
 }
 
-/// Maximum timezone offset (14:00) in seconds. Per the XSD order relation on
-/// dateTime (Part 2 section 3.2.7.4), a timezone-less value compared against a
-/// timezoned one is determinate only when they are more than this far apart.
-const MAX_TZ_OFFSET_SECONDS: i128 = 14 * 3_600;
-
-/// Reference year used to place the recurring gMonth/gMonthDay/gDay types on
-/// the timeline for comparison (a leap year, so --02-29 is representable),
-/// mirroring the XSD 1.1 timeline mapping.
-const G_TYPE_REFERENCE_YEAR: i128 = 1972;
+const DAY: i64 = 86_400;
+const MAX_TZ_OFFSET_SECONDS: i64 = 14 * 3_600;
+const G_TYPE_REFERENCE_YEAR: &str = "1972";
 
 fn compare_facet_values(
     value: &str,
     facet_value: &str,
     base_type: &BuiltInType,
 ) -> Option<Ordering> {
-    match base_type {
-        BuiltInType::DateTime => compare_datetime_values(value, facet_value),
-        BuiltInType::Time => compare_time_values(value, facet_value),
-        BuiltInType::Date
-        | BuiltInType::GYear
-        | BuiltInType::GYearMonth
-        | BuiltInType::GMonth
-        | BuiltInType::GMonthDay
-        | BuiltInType::GDay => {
-            // Fail closed on lexically-parseable but out-of-range operands, as
-            // compare_datetime_values/compare_time_values do. A raw comparison of
-            // an invalid facet bound would otherwise silently accept instances.
-            if !is_valid_date_like(value, base_type) || !is_valid_date_like(facet_value, base_type)
-            {
-                return None;
-            }
-            let left = date_like_to_instant(value, base_type)?;
-            let right = date_like_to_instant(facet_value, base_type)?;
-            compare_temporal_instants(&left, &right)
-        }
-        _ => Some(compare_values(value, facet_value)),
+    if is_temporal_type(base_type) {
+        let left = temporal_key(value, base_type)?;
+        let right = temporal_key(facet_value, base_type)?;
+        compare_temporal_instants(&left, &right)
+    } else {
+        Some(compare_values(value, facet_value))
     }
 }
 
-/// A timezone-less value occupies its own timeline. Keep the exact
-/// fractional digits used by the temporal ordering operation.
+/// Map validated values to the same timeline for ordering, equality and
+/// identity keys. An invalid bound has no position on the timeline.
 pub(super) fn temporal_key(value: &str, ty: &BuiltInType) -> Option<TemporalInstant> {
-    match ty {
-        BuiltInType::DateTime if is_valid_datetime(value) => datetime_to_instant(value),
-        BuiltInType::Time if is_valid_time(value) => time_to_instant(value),
-        _ if is_temporal_type(ty) && is_valid_date_like(value, ty) => {
-            date_like_to_instant(value, ty)
+    let (body, offset) = split_timezone(value)?;
+    let mut seconds = -i64::from(offset.unwrap_or(0)) * 60;
+    let mut fraction = String::new();
+    let (year, month, day) = match ty {
+        BuiltInType::DateTime | BuiltInType::Time => {
+            let (date, time) = if *ty == BuiltInType::DateTime {
+                let (date, time) = body.split_once('T')?;
+                (parse_date_body(date)?, time)
+            } else {
+                ((G_TYPE_REFERENCE_YEAR, 1, 1), body)
+            };
+            let (clock, frac) = parse_time_body(time)?;
+            // Datatypes §3.3.8 maps 24:00 to 00:00 for time. In a
+            // dateTime the same spelling advances to the following day.
+            let clock = i64::from(clock);
+            seconds += if *ty == BuiltInType::Time {
+                clock % DAY
+            } else {
+                clock
+            };
+            fraction = frac.to_owned();
+            date
         }
-        _ => None,
-    }
-}
-
-fn compare_datetime_values(value: &str, facet_value: &str) -> Option<Ordering> {
-    // Fail closed on lexically-parseable but out-of-range values (e.g. year 0000,
-    // month 99, hour 99). Facet values are stored as raw strings and are not
-    // otherwise range-checked, so an invalid minInclusive/maxInclusive must not
-    // yield a comparable ordering.
-    if !is_valid_datetime(value) || !is_valid_datetime(facet_value) {
-        return None;
-    }
-    let left = datetime_to_instant(value)?;
-    let right = datetime_to_instant(facet_value)?;
-    compare_temporal_instants(&left, &right)
-}
-
-fn compare_time_values(value: &str, facet_value: &str) -> Option<Ordering> {
-    // Fail closed on out-of-range time strings (e.g. 99:99:99Z); see
-    // compare_datetime_values for the rationale.
-    if !is_valid_time(value) || !is_valid_time(facet_value) {
-        return None;
-    }
-    let left = time_to_instant(value)?;
-    let right = time_to_instant(facet_value)?;
-    compare_temporal_instants(&left, &right)
-}
-
-fn datetime_to_instant(value: &str) -> Option<TemporalInstant> {
-    let (date, time) = value.split_once('T')?;
-    let (year, month, day) = parse_xsd_date_parts(date)?;
-    let (hour, minute, second, fraction, offset_minutes) = parse_xsd_time_parts(time)?;
-    let days = days_from_civil(year, month, day);
-    let local_seconds =
-        days * 86_400 + i128::from(hour) * 3_600 + i128::from(minute) * 60 + i128::from(second);
-    Some(TemporalInstant {
-        seconds: local_seconds - i128::from(offset_minutes.unwrap_or(0)) * 60,
-        fraction: normalize_fraction(&fraction),
-        has_tz: offset_minutes.is_some(),
-    })
-}
-
-fn time_to_instant(value: &str) -> Option<TemporalInstant> {
-    let (hour, minute, second, fraction, offset_minutes) = parse_xsd_time_parts(value)?;
-    let local_seconds = i128::from(hour) * 3_600 + i128::from(minute) * 60 + i128::from(second);
-    Some(TemporalInstant {
-        seconds: local_seconds - i128::from(offset_minutes.unwrap_or(0)) * 60,
-        fraction: normalize_fraction(&fraction),
-        has_tz: offset_minutes.is_some(),
-    })
-}
-
-/// Map a date-like temporal value (date, gYear, gYearMonth, gMonth, gMonthDay,
-/// gDay) onto the timeline as the starting instant of its period, so ordering
-/// honors timezone offsets and numeric years instead of lexical form.
-fn date_like_to_instant(value: &str, base_type: &BuiltInType) -> Option<TemporalInstant> {
-    let (body, offset_minutes) = split_tz_suffix(value);
-    let (year, month, day) = match base_type {
-        BuiltInType::Date => parse_xsd_date_parts(body)?,
-        BuiltInType::GYear => (body.parse().ok()?, 1, 1),
-        BuiltInType::GYearMonth => {
+        BuiltInType::Date => parse_date_body(body)?,
+        BuiltInType::GYear if is_valid_gyear(value) => (body, 1, 1),
+        BuiltInType::GYearMonth if is_valid_gyearmonth(value) => {
             let (year, month) = body.rsplit_once('-')?;
-            (year.parse().ok()?, month.parse().ok()?, 1)
+            (year, month.parse().ok()?, 1)
         }
-        BuiltInType::GMonth => {
-            // Accept --MM and the XSD 1.0 legacy --MM-- form.
+        BuiltInType::GMonth if is_valid_gmonth(value) => {
             let month = body.strip_prefix("--")?.trim_end_matches("--");
             (G_TYPE_REFERENCE_YEAR, month.parse().ok()?, 1)
         }
-        BuiltInType::GMonthDay => {
+        BuiltInType::GMonthDay if is_valid_gmonthday(value) => {
             let (month, day) = body.strip_prefix("--")?.split_once('-')?;
             (
                 G_TYPE_REFERENCE_YEAR,
@@ -216,181 +141,91 @@ fn date_like_to_instant(value: &str, base_type: &BuiltInType) -> Option<Temporal
                 day.parse().ok()?,
             )
         }
-        BuiltInType::GDay => (
+        BuiltInType::GDay if is_valid_gday(value) => (
             G_TYPE_REFERENCE_YEAR,
             1,
             body.strip_prefix("---")?.parse().ok()?,
         ),
         _ => return None,
     };
-    // gYear and gYearMonth allow arbitrarily many digits. Bound the
-    // conversion before multiplying by days per era or seconds per day.
-    year.checked_mul(366 * 86_400)?;
+    seconds += DAY * i64::from(days_before_date(year, month, day));
+    let year = if year == "-0000" { "0000" } else { year };
+    let (year, seconds) = normalize_year(year, seconds);
     Some(TemporalInstant {
-        seconds: days_from_civil(year, month, day) * 86_400
-            - i128::from(offset_minutes.unwrap_or(0)) * 60,
-        fraction: String::new(),
-        has_tz: offset_minutes.is_some(),
+        year: year.into_owned(),
+        seconds,
+        fraction,
+        has_tz: offset.is_some(),
     })
 }
 
-/// Compare two timeline instants per XSD's partial order: values that both
-/// carry (or both omit) a timezone are totally ordered; a timezone-less value
-/// against a timezoned one is determinate only when more than 14 hours apart.
-/// Indeterminate comparisons return None, which the facet checks report as an
-/// error (fail closed) instead of assuming UTC.
-fn compare_temporal_instants(left: &TemporalInstant, right: &TemporalInstant) -> Option<Ordering> {
-    match (left.has_tz, right.has_tz) {
-        (true, true) | (false, false) => Some(compare_instant_parts(
-            left.seconds,
-            &left.fraction,
-            right.seconds,
-            &right.fraction,
-        )),
-        (false, true) => {
-            // Timezone-less left could lie anywhere in [-14:00, +14:00]:
-            // left < right only if even its latest interpretation is earlier,
-            // and left > right only if even its earliest one is later.
-            if compare_instant_parts(
-                left.seconds + MAX_TZ_OFFSET_SECONDS,
-                &left.fraction,
-                right.seconds,
-                &right.fraction,
-            ) == Ordering::Less
-            {
-                Some(Ordering::Less)
-            } else if compare_instant_parts(
-                left.seconds - MAX_TZ_OFFSET_SECONDS,
-                &left.fraction,
-                right.seconds,
-                &right.fraction,
-            ) == Ordering::Greater
-            {
-                Some(Ordering::Greater)
-            } else {
-                None
-            }
+/// Move a validated year by one, keeping its canonical width and sign.
+fn adjacent_year(year: &str, forward: bool) -> String {
+    let negative = year.starts_with('-');
+    let magnitude = year.strip_prefix('-').unwrap_or(year);
+    if magnitude == "0000" {
+        return if forward { "0001" } else { "-0001" }.to_owned();
+    }
+    let mut digits = magnitude.as_bytes().to_vec();
+    let increase = forward != negative;
+    let limit = if increase { b'9' } else { b'0' };
+    let mut carry = true;
+    for digit in digits.iter_mut().rev() {
+        if *digit != limit {
+            *digit = if increase { *digit + 1 } else { *digit - 1 };
+            carry = false;
+            break;
         }
+        *digit = if increase { b'0' } else { b'9' };
+    }
+    if carry {
+        digits.insert(0, b'1');
+    } else if digits.len() > 4 && digits[0] == b'0' {
+        digits.remove(0);
+    }
+    if negative && digits != b"0000" {
+        digits.insert(0, b'-');
+    }
+    String::from_utf8(digits).expect("year digits are ASCII")
+}
+
+/// Midnight and the ±14 hour timezone interval cross at most one year
+/// boundary. Only the boundary case needs decimal carry or borrow.
+fn normalize_year(year: &str, seconds: i64) -> (Cow<'_, str>, i64) {
+    let length = |year: &str| DAY * i64::from(days_before_date(year, 12, 31) + 1);
+    if seconds < 0 {
+        let previous = adjacent_year(year, false);
+        let seconds = seconds + length(&previous);
+        (Cow::Owned(previous), seconds)
+    } else if seconds >= length(year) {
+        (
+            Cow::Owned(adjacent_year(year, true)),
+            seconds - length(year),
+        )
+    } else {
+        (Cow::Borrowed(year), seconds)
+    }
+}
+
+/// A timezone-less value is ordered relative to a timezoned one only
+/// if its entire possible UTC interval is strictly on one side.
+fn compare_temporal_instants(left: &TemporalInstant, right: &TemporalInstant) -> Option<Ordering> {
+    let compare = |offset| {
+        let (year, seconds) = normalize_year(&left.year, left.seconds + offset);
+        compare_values(&year, &right.year)
+            .then_with(|| seconds.cmp(&right.seconds))
+            // Fractions have no trailing zeros, so lexical order is exact.
+            .then_with(|| left.fraction.cmp(&right.fraction))
+    };
+    match (left.has_tz, right.has_tz) {
+        (true, true) | (false, false) => Some(compare(0)),
+        (false, true) if compare(MAX_TZ_OFFSET_SECONDS) == Ordering::Less => Some(Ordering::Less),
+        (false, true) if compare(-MAX_TZ_OFFSET_SECONDS) == Ordering::Greater => {
+            Some(Ordering::Greater)
+        }
+        (false, true) => None,
         (true, false) => compare_temporal_instants(right, left).map(Ordering::reverse),
     }
-}
-
-fn compare_instant_parts(
-    left_seconds: i128,
-    left_fraction: &str,
-    right_seconds: i128,
-    right_fraction: &str,
-) -> Ordering {
-    match left_seconds.cmp(&right_seconds) {
-        Ordering::Equal => compare_fraction(left_fraction, right_fraction),
-        ord => ord,
-    }
-}
-
-fn normalize_fraction(fraction: &str) -> String {
-    fraction.trim_end_matches('0').to_string()
-}
-
-fn compare_fraction(left: &str, right: &str) -> Ordering {
-    // Digit-wise comparison with an implied '0' past the shorter end. The
-    // fractional part is attacker-sized (validation allows any number of
-    // digits), so nothing is allocated: the shared prefix is an ordered byte
-    // slice comparison (lowered to SIMD-optimized memcmp) and the leftover
-    // tail only decides the ordering if it contains a non-zero digit. Both
-    // strings are ASCII digits by the time they reach a comparison.
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    let shared = left.len().min(right.len());
-    match left[..shared].cmp(&right[..shared]) {
-        Ordering::Equal => {}
-        ord => return ord,
-    }
-    if left[shared..].iter().any(|&b| b != b'0') {
-        Ordering::Greater
-    } else if right[shared..].iter().any(|&b| b != b'0') {
-        Ordering::Less
-    } else {
-        Ordering::Equal
-    }
-}
-
-fn parse_xsd_date_parts(date: &str) -> Option<(i128, u32, u32)> {
-    let (negative, rest) = date
-        .strip_prefix('-')
-        .map(|s| (true, s))
-        .unwrap_or((false, date));
-    let mut parts = rest.split('-');
-    let year_str = parts.next()?;
-    let month_str = parts.next()?;
-    let day_str = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let year: i128 = year_str.parse().ok()?;
-    let month: u32 = month_str.parse().ok()?;
-    let day: u32 = day_str.parse().ok()?;
-    Some((if negative { -year } else { year }, month, day))
-}
-
-fn parse_xsd_time_parts(time: &str) -> Option<(u32, u32, u32, String, Option<i32>)> {
-    let (time, offset_minutes) = split_tz_suffix(time);
-    let mut parts = time.split(':');
-    let hour: u32 = parts.next()?.parse().ok()?;
-    let minute: u32 = parts.next()?.parse().ok()?;
-    let second_part = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let (second_str, frac_str) = second_part.split_once('.').unwrap_or((second_part, ""));
-    let second: u32 = second_str.parse().ok()?;
-    if !frac_str.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    Some((hour, minute, second, frac_str.to_string(), offset_minutes))
-}
-
-/// Split an optional trailing timezone (`Z` or `+hh:mm`/`-hh:mm`) from a
-/// temporal lexical form. Returns the remaining body and the offset in
-/// minutes; a missing timezone is `None`, not UTC. Unrecognized suffixes are
-/// left in the body, where the callers' numeric parsing fails closed (the
-/// overall lexical form is range-validated separately before comparison).
-fn split_tz_suffix(s: &str) -> (&str, Option<i32>) {
-    if let Some(stripped) = s.strip_suffix('Z') {
-        return (stripped, Some(0));
-    }
-    if s.len() >= 6 {
-        let tz_start = s.len() - 6;
-        let tz = &s.as_bytes()[tz_start..];
-        if !tz.is_ascii() {
-            return (s, None);
-        }
-        let sign = match tz[0] {
-            b'+' => 1,
-            b'-' => -1,
-            _ => return (s, None),
-        };
-        if tz[3] != b':' {
-            return (s, None);
-        }
-        if let (Ok(hours), Ok(minutes)) = (
-            s[tz_start + 1..tz_start + 3].parse::<i32>(),
-            s[tz_start + 4..].parse::<i32>(),
-        ) {
-            return (&s[..tz_start], Some(sign * (hours * 60 + minutes)));
-        }
-    }
-    (s, None)
-}
-
-fn days_from_civil(year: i128, month: u32, day: u32) -> i128 {
-    let mut y = year;
-    let m = i128::from(month);
-    y -= i128::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i128::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 fn push_facet_compare_error(
@@ -409,26 +244,6 @@ fn push_facet_compare_error(
         line: Some(doc.node_line(node)),
         column: Some(doc.node_column(node)),
     });
-}
-
-/// Check if a string is a valid QName (prefix:localname or just localname).
-/// Both prefix and localname must be valid NCNames.
-/// Covers MS tests: QName001/004/005/007/008/010/011
-fn is_valid_qname(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    if let Some(colon_pos) = s.find(':') {
-        // Must have exactly one colon
-        if s[colon_pos + 1..].contains(':') {
-            return false;
-        }
-        let prefix = &s[..colon_pos];
-        let local = &s[colon_pos + 1..];
-        is_valid_ncname(prefix) && is_valid_ncname(local)
-    } else {
-        is_valid_ncname(s)
-    }
 }
 
 /// Whether two whitespace-normalized lexical forms denote the same value of
@@ -615,13 +430,17 @@ impl ValueContext<'_> {
     fn namespace_length(self, doc: &Document, prefix: &str) -> Option<usize> {
         if let Some(fixed) = self.fixed {
             let (ns, _) = fixed.qnames.get(self.item)?.as_ref()?;
-            return Some(ns.as_ref().map_or(0, String::len));
+            return Some(ns.as_ref().map_or(0, |uri| uri.chars().count()));
         }
         let resolver = build_resolver_for_node(doc, self.node);
         if prefix.is_empty() {
-            Some(resolver.resolve_default().map_or(0, |uri| uri.len()))
+            Some(
+                resolver
+                    .resolve_default()
+                    .map_or(0, |uri| uri.chars().count()),
+            )
         } else {
-            resolver.resolve(prefix).map(|uri| uri.len())
+            resolver.resolve(prefix).map(|uri| uri.chars().count())
         }
     }
 }
@@ -1155,7 +974,7 @@ pub(super) fn validate_builtin_value(
         // Note: NOTATION is handled above (validates as NCName, not full QName).
         BuiltInType::QName => {
             let v = text.trim();
-            if !is_valid_qname(v) {
+            if !crate::writer::is_valid_xml_qname(v) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid QName", text),
                     line: Some(doc.node_line(node)),
@@ -1241,9 +1060,9 @@ pub(super) fn type_aware_length(
         BuiltInType::QName => {
             let trimmed = text.trim();
             let (prefix, local) = trimmed.split_once(':').unwrap_or(("", trimmed));
-            context.namespace_length(doc, prefix)? + local.len()
+            context.namespace_length(doc, prefix)? + local.chars().count()
         }
-        _ => text.len(),
+        _ => text.chars().count(),
     })
 }
 
@@ -1359,14 +1178,14 @@ pub(super) fn validate_facet(
             None => push_facet_compare_error("maxExclusive", text.trim(), max, doc, node, errors),
         },
         Facet::TotalDigits(max_digits) => {
-            let digits: String = text.trim().chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() > *max_digits {
+            // Datatypes §4.3.11 bounds both the integer coefficient and
+            // the scale. In 0.01 the first fractional zero counts.
+            let value = text.trim().trim_start_matches(['+', '-']);
+            let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+            let digits = whole.trim_start_matches('0').len() + fraction.trim_end_matches('0').len();
+            if digits > *max_digits {
                 errors.push(ValidationError {
-                    message: format!(
-                        "Total digits {} exceeds totalDigits {}",
-                        digits.len(),
-                        max_digits
-                    ),
+                    message: format!("Total digits {} exceeds totalDigits {}", digits, max_digits),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
@@ -1399,30 +1218,20 @@ pub(super) fn validate_facet(
 /// pattern set and must independently succeed.
 fn validate_patterns(
     text: &str,
-    patterns: &[String],
+    patterns: &[(String, XsdRegex)],
     doc: &Document,
     node: NodeId,
     errors: &mut Vec<ValidationError>,
 ) {
-    let mut matched = false;
-    for pattern in patterns {
-        match XsdRegex::compile(pattern) {
-            Ok(re) => matched |= re.is_match(text),
-            Err(e) => {
-                errors.push(ValidationError {
-                    message: format!("Pattern facet '{pattern}' could not be compiled: {e}"),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-                return;
-            }
-        }
-    }
-    if !matched {
+    if !patterns.iter().any(|(_, re)| re.is_match(text)) {
         errors.push(ValidationError {
             message: format!(
                 "Value '{text}' does not match pattern '{}'",
-                patterns.join(" | ")
+                patterns
+                    .iter()
+                    .map(|(p, _)| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
             ),
             line: Some(doc.node_line(node)),
             column: Some(doc.node_column(node)),

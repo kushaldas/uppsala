@@ -32,13 +32,18 @@ impl Group {
         *copies = copies.checked_sub(size).ok_or_else(|| {
             XmlError::validation("Model group expansion exceeds the particle limit")
         })?;
+        Self::check_depth(depth)?;
+        self.size += size;
+        self.depth = self.depth.max(depth);
+        Ok(())
+    }
+
+    fn check_depth(depth: usize) -> XmlResult<()> {
         if depth > MAX_GROUP_DEPTH {
             return Err(XmlError::validation(
                 "Model group nesting exceeds the depth limit",
             ));
         }
-        self.size += size;
-        self.depth = self.depth.max(depth);
         Ok(())
     }
 }
@@ -116,6 +121,10 @@ pub(super) fn build_model_groups(
                 continue;
             }
             let depth = depth + usize::from(particle);
+            // Even an unused definition is materialized recursively.
+            if owner != outside {
+                Group::check_depth(depth)?;
+            }
             groups[owner].size += usize::from(particle);
             groups[owner].depth = groups[owner].depth.max(depth);
             if kind != "group" {

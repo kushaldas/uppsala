@@ -100,7 +100,7 @@ impl XsdValidator {
             use BuiltInType::*;
             let ty = item.as_ref().unwrap_or(base);
             let other = |value| AtomicKey::Other(std::mem::discriminant(ty), value);
-            match ty {
+            Some(match ty {
                 Decimal | Integer | Long | Int | Short | Byte | NonNegativeInteger
                 | PositiveInteger | NonPositiveInteger | NegativeInteger | UnsignedLong
                 | UnsignedInt | UnsignedShort | UnsignedByte => AtomicKey::Decimal(
@@ -109,12 +109,14 @@ impl XsdValidator {
                 Boolean => AtomicKey::Boolean(matches!(token, "true" | "1")),
                 QName | NOTATION => {
                     let notation = matches!(ty, NOTATION);
-                    if let Some(Some((ns, local))) = supplied.and_then(|v| v.qnames.get(index)) {
-                        return AtomicKey::Name(notation, ns.clone(), local.clone());
+                    if let Some(value) = supplied {
+                        // Never borrow a missing schema binding from the instance.
+                        let (ns, local) = value.qnames.get(index)?.as_ref()?;
+                        return Some(AtomicKey::Name(notation, ns.clone(), local.clone()));
                     }
                     let resolver = build_resolver_for_node(doc, node);
                     let (ns, local) = match token.split_once(':') {
-                        Some((prefix, local)) => (resolver.resolve(prefix), local),
+                        Some((prefix, local)) => (Some(resolver.resolve(prefix)?), local),
                         None => (resolver.resolve_default(), token),
                     };
                     AtomicKey::Name(notation, ns.map(|s| s.to_string()), local.to_string())
@@ -145,7 +147,7 @@ impl XsdValidator {
                     })
                 }
                 _ => other(token.to_string()),
-            }
+            })
         };
         Some(if item.is_some() {
             normalized
@@ -153,9 +155,9 @@ impl XsdValidator {
                 .filter(|s| !s.is_empty())
                 .enumerate()
                 .map(atomic)
-                .collect()
+                .collect::<Option<Vec<_>>>()?
         } else {
-            vec![atomic((context.item, &normalized))]
+            vec![atomic((context.item, &normalized))?]
         })
     }
 

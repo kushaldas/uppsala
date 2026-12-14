@@ -1642,11 +1642,10 @@ fn xsd_pattern_compile_errors_fail_closed() {
   </xs:element>
 </xs:schema>"#;
 
-    let errors = validate(schema, "<code>anything</code>");
-    assert!(
-        errors.iter().any(|e| e.contains("could not be compiled")),
-        "expected invalid pattern to reject validation, got {errors:?}"
-    );
+    let doc = parse(schema).expect("well-formed schema");
+    let result = XsdValidator::from_schema(&doc);
+    assert!(matches!(result, Err(uppsala::XmlError::Validation(error))
+        if error.message.contains("Invalid pattern '['")));
 }
 
 #[test]

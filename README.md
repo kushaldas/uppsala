@@ -36,12 +36,12 @@ Uppsala is tested against the W3C conformance suites:
 | W3C XML Conformance (invalid) | 100% | 46/46 |
 | W3C XSD -- NIST Datatypes | 98.6% | 18,957/19,217 |
 | W3C XSD -- Sun Combined | 100% | 199/199 |
-| W3C XSD -- MS DataTypes | 99.9% | 1,211/1,212 |
+| W3C XSD -- MS DataTypes | 99.8% | 1,210/1,212 |
 
 The XSD percentages show agreement with the bundled catalog. CI checks
 each case against its catalog verdict or a documented exception. The
 [conformance policy](docs/adr/0027-xsts-instance-expectations.md) explains
-the 260 NIST root ID cases and the Microsoft fixed ID case.
+the 260 NIST root ID cases and the Microsoft fixed ID and year zero cases.
 
 The MS DataTypes count includes the [W3C issue 4052 correction for hexBinary](docs/adr/0023-hex-binary-whitespace-and-w3c-4052.md)
 and excludes [one offline schema skip](docs/adr/0003-ms-datatypes-anyuri-test-skip.md).
