@@ -276,7 +276,7 @@ impl Positions {
                 }
             }
         }
-        true
+        self.last != u128::MAX || self.next_at_or_after(self.last).is_none_or(test)
     }
 }
 
