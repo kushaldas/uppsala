@@ -744,6 +744,7 @@ impl XsdValidator {
         active_attrs: &mut crate::fasthash::FastHashMap<ExpandedNameKey<'t>, &'t AttributeDecl>,
         attr_undo: &mut Vec<AttrUndoEntry<'t>>,
     ) -> crate::error::XmlResult<ComplexTypeCache> {
+        let content_kind = Self::derive_content_kind(ct, base);
         if let Some((parent, cache)) = base {
             if ct.explicit_simple_content && cache.content_kind != ContentKind::Simple {
                 return Err(XmlError::validation(
@@ -751,6 +752,11 @@ impl XsdValidator {
                 ));
             }
             if ct.derived_by_extension == Some(false) {
+                if content_kind == ContentKind::Mixed && cache.content_kind != ContentKind::Mixed {
+                    return Err(XmlError::validation(
+                        "Mixed complex content restriction requires a mixed base type",
+                    ));
+                }
                 if Self::model_emptiable(&ct.content) && !Self::content_emptiable(parent, cache) {
                     return Err(XmlError::validation(
                         "Empty restriction requires an emptiable base content model",
@@ -911,7 +917,7 @@ impl XsdValidator {
             simple_value,
             has_cycle: false,
             assertions: ct.effective_assertions(base.map(|(_, cache)| cache)),
-            content_kind: Self::derive_content_kind(ct, base),
+            content_kind,
             effective_attributes,
             has_required_attr,
             effective_wildcard,

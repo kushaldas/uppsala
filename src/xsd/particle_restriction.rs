@@ -13,34 +13,87 @@ use crate::{Document, XmlError, XmlResult};
 use std::collections::{HashMap, HashSet};
 
 type Name<'a> = (Option<&'a str>, &'a str);
+type NamedDecl<'a> = (Name<'a>, &'a ElementDecl);
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Range {
     min: u128,
     max: u128,
+    /// True when every integer in `min..=max` is an attainable word length.
+    contiguous: bool,
+}
+
+impl Default for Range {
+    fn default() -> Self {
+        Self {
+            min: 0,
+            max: 0,
+            contiguous: true,
+        }
+    }
 }
 
 impl Range {
-    const ONE: Self = Self { min: 1, max: 1 };
+    const ONE: Self = Self {
+        min: 1,
+        max: 1,
+        contiguous: true,
+    };
 
     fn merge(&mut self, other: Self, choice: bool) {
         if choice {
+            let touching =
+                self.min <= other.max.saturating_add(1) && other.min <= self.max.saturating_add(1);
             self.min = self.min.min(other.min);
             self.max = self.max.max(other.max);
+            self.contiguous = self.contiguous && other.contiguous && touching;
         } else {
             self.min = self.min.saturating_add(other.min);
             self.max = self.max.saturating_add(other.max);
+            self.contiguous = self.contiguous && other.contiguous;
         }
     }
 
     fn repeat(&mut self, min: u64, max: MaxOccurs) {
-        self.min = self.min.saturating_mul(min.into());
+        let a = self.min;
+        let b = self.max;
+        let was_contiguous = self.contiguous;
+        self.min = a.saturating_mul(min.into());
         // Saturation is monotone. An overflow can hide a difference but
         // cannot reverse the order of two counts. Zero times infinity is zero.
-        self.max = self.max.saturating_mul(match max {
+        self.max = b.saturating_mul(match max {
             MaxOccurs::Bounded(n) => n.into(),
             MaxOccurs::Unbounded => u128::MAX,
         });
+        self.contiguous = match max {
+            MaxOccurs::Bounded(0) => true,
+            MaxOccurs::Bounded(1) => {
+                if min == 1 {
+                    was_contiguous
+                } else {
+                    was_contiguous && a <= 1
+                }
+            }
+            _ => {
+                if self.min == self.max {
+                    true
+                } else if !was_contiguous {
+                    false
+                } else if a == b || min == 0 {
+                    a <= 1
+                } else {
+                    // Adjacent powers k and k+1 touch/overlap for all k >= min
+                    // iff (min + 1) * a <= min * b + 1.
+                    let lhs = u128::from(min)
+                        .checked_add(1)
+                        .and_then(|k| k.checked_mul(a));
+                    let rhs = u128::from(min)
+                        .checked_mul(b)
+                        .and_then(|x| x.checked_add(1));
+                    matches!((lhs, rhs), (Some(l), Some(r)) if l <= r)
+                }
+            }
+        };
     }
 
     fn includes(self, other: Self) -> bool {
@@ -81,15 +134,24 @@ impl Order<'_> {
 }
 
 /// Possible zero-based offsets of a term. The endpoints are witnesses;
-/// gaps inside a repeated group need not be reachable. For a contiguous
-/// run, check every change of coverage without unrolling occurrences.
-#[derive(Clone, Copy, Default)]
+/// `step == 1` marks a contiguous interval, `step > 1` marks an exact
+/// arithmetic progression (from fixed-width repetition), and `step == 0`
+/// marks a sparse range where only `first` and `last` are guaranteed.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Positions {
     first: u128,
     last: u128,
-    sparse: bool,
-    // At first, can a different prefix bypass this term entirely?
-    conditional: bool,
+    step: u128,
+}
+
+impl Default for Positions {
+    fn default() -> Self {
+        Self {
+            first: 0,
+            last: 0,
+            step: 1,
+        }
+    }
 }
 
 impl Positions {
@@ -97,34 +159,163 @@ impl Positions {
         self.first <= index && index <= self.last
     }
 
-    fn reaches(self, index: u128) -> bool {
-        if self.sparse {
-            index == self.first || index == self.last
+    fn shift_by(&mut self, prefix: Range) {
+        self.first = self.first.saturating_add(prefix.min);
+        self.last = self.last.saturating_add(prefix.max);
+        if prefix.min == prefix.max {
+            return;
+        }
+        let span = prefix.max.saturating_sub(prefix.min).saturating_add(1);
+        if prefix.contiguous && self.step != 0 && span >= self.step {
+            self.step = 1;
         } else {
-            self.contains(index)
+            self.step = 0;
         }
     }
 
-    fn check(self, ends: impl Iterator<Item = u128>, mut test: impl FnMut(u128) -> bool) -> bool {
+    fn repeat_by(&mut self, term: Range, max: MaxOccurs) {
+        let shift = match max {
+            MaxOccurs::Bounded(n) => term.max.saturating_mul(u128::from(n - 1)),
+            MaxOccurs::Unbounded => u128::MAX,
+        };
+        if shift == 0 {
+            return;
+        }
+        let single = self.first == self.last;
+        let orig_width = self.last.saturating_sub(self.first).saturating_add(1);
+        self.last = self.last.saturating_add(shift);
+        if term.min == term.max {
+            if single {
+                self.step = term.min;
+            } else if self.step == 1 && orig_width >= term.min {
+                self.step = 1;
+            } else {
+                self.step = 0;
+            }
+        } else if self.step == 1 && term.contiguous && term.min <= 1 {
+            self.step = 1;
+        } else {
+            self.step = 0;
+        }
+    }
+
+    fn next_at_or_after(self, target: u128) -> Option<u128> {
+        if target <= self.first {
+            return Some(self.first);
+        }
+        if target > self.last || self.step == 0 {
+            return None;
+        }
+        if self.step == 1 {
+            return Some(target);
+        }
+        let rem = (target - self.first) % self.step;
+        let aligned = if rem == 0 {
+            target
+        } else {
+            target.checked_add(self.step - rem)?
+        };
+        (aligned <= self.last).then_some(aligned)
+    }
+
+    /// Check `first` and every reachable offset at or after each transition
+    /// point where a base candidate expires or a shadow begins.
+    fn check(self, points: impl Iterator<Item = u128>, mut test: impl FnMut(u128) -> bool) -> bool {
         if !test(self.first) {
             return false;
         }
         if self.first == self.last {
             return true;
         }
-        if self.sparse {
+        if self.step == 0 {
             return test(self.last);
         }
-        // New base candidates can only help. Recheck when one expires.
-        ends.filter(|&end| self.first <= end && end < self.last)
-            .all(|end| test(end + 1))
+        points
+            .filter(|&c| self.first < c && c <= self.last)
+            .filter_map(|c| self.next_at_or_after(c))
+            .all(&mut test)
     }
+}
+
+/// An explicit element declaration that takes precedence over a wildcard
+/// at the recorded offsets.
+struct Shadow<'a> {
+    name: Name<'a>,
+    decl: &'a ElementDecl,
+    positions: Positions,
 }
 
 struct Wildcard<'a> {
     ns: &'a NamespaceConstraint,
     mode: &'a ProcessContents,
     positions: Positions,
+    shadows: Vec<Shadow<'a>>,
+}
+
+impl<'a> Wildcard<'a> {
+    fn add_shadow(&mut self, name: Name<'a>, decl: &'a ElementDecl, positions: Positions) {
+        if !wildcard_allows_namespace(self.ns, name.0) {
+            return;
+        }
+        if self.shadows.iter().any(|s| {
+            s.name == name
+                && std::sync::Arc::ptr_eq(&s.decl.origin, &decl.origin)
+                && s.positions == positions
+        }) {
+            return;
+        }
+        self.shadows.push(Shadow {
+            name,
+            decl,
+            positions,
+        });
+    }
+
+    fn shift_by(&mut self, prefix: Range) {
+        let orig = self.positions;
+        self.positions.shift_by(prefix);
+        if prefix.min == prefix.max {
+            for s in &mut self.shadows {
+                s.positions.shift_by(prefix);
+            }
+            return;
+        }
+        let min_shift = Range {
+            min: prefix.min,
+            max: prefix.min,
+            contiguous: true,
+        };
+        self.shadows.retain_mut(|s| {
+            if s.positions == orig {
+                s.positions.shift_by(prefix);
+                true
+            } else if s.positions.first == orig.first {
+                s.positions.shift_by(min_shift);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn repeat_by(&mut self, term: Range, max: MaxOccurs) {
+        let orig = self.positions;
+        self.positions.repeat_by(term, max);
+        self.shadows.retain_mut(|s| {
+            if s.positions == orig {
+                s.positions.repeat_by(term, max);
+                true
+            } else {
+                s.positions.first == orig.first
+            }
+        });
+    }
+
+    fn is_shadowed_at(&self, name: Name<'a>, index: u128) -> bool {
+        self.shadows
+            .iter()
+            .any(|s| s.name == name && s.positions.contains(index))
+    }
 }
 
 struct Elements<'a> {
@@ -138,6 +329,8 @@ struct Projection<'a> {
     order: Order<'a>,
     names: HashMap<Name<'a>, Elements<'a>>,
     wildcards: Vec<Wildcard<'a>>,
+    first_elements: Vec<NamedDecl<'a>>,
+    first_wildcards: Vec<usize>,
 }
 
 impl<'a> Projection<'a> {
@@ -163,13 +356,15 @@ impl<'a> Projection<'a> {
                 .map(|k| &validator.elements[k]),
         ) {
             if !d.is_abstract {
+                let name = (d.namespace.as_deref(), d.name.as_str());
                 result.names.insert(
-                    (d.namespace.as_deref(), &d.name),
+                    name,
                     Elements {
                         count: Range::ONE,
                         bindings: vec![(Positions::default(), d)],
                     },
                 );
+                result.first_elements.push((name, d));
             }
         }
         if result.names.len() > 1 {
@@ -194,19 +389,14 @@ impl<'a> Projection<'a> {
         };
         if !matches!(max, MaxOccurs::Bounded(1)) {
             term.allow_reordering();
-            let width = term.total.max;
-            let shift = match max {
-                MaxOccurs::Bounded(n) => width.saturating_mul(u128::from(n - 1)),
-                MaxOccurs::Unbounded => u128::MAX,
-            };
-            for pos in term.positions() {
-                pos.last = pos.last.saturating_add(shift);
-                pos.sparse |= width > 1;
+            let orig_total = term.total;
+            for items in term.names.values_mut() {
+                for (pos, _) in &mut items.bindings {
+                    pos.repeat_by(orig_total, max);
+                }
             }
-        }
-        if min == 0 {
-            for pos in term.positions() {
-                pos.conditional |= pos.first != 0;
+            for wc in &mut term.wildcards {
+                wc.repeat_by(orig_total, max);
             }
         }
         term.total.repeat(min, max);
@@ -216,27 +406,38 @@ impl<'a> Projection<'a> {
         Some(term)
     }
 
-    fn positions(&mut self) -> impl Iterator<Item = &mut Positions> + use<'_, 'a> {
-        self.names
-            .values_mut()
-            .flat_map(|items| items.bindings.iter_mut().map(|(pos, _)| pos))
-            .chain(self.wildcards.iter_mut().map(|wc| &mut wc.positions))
-    }
-
     fn unordered(&mut self) {
         self.allow_reordering();
         let last = match self.total.max {
             u128::MAX => u128::MAX,
             n => n.saturating_sub(1),
         };
-        for pos in self.positions() {
-            *pos = Positions {
-                first: 0,
-                last,
-                sparse: true,
-                conditional: false,
-            };
+        let all_pos = Positions {
+            first: 0,
+            last,
+            step: 1,
+        };
+        for items in self.names.values_mut() {
+            for (pos, _) in &mut items.bindings {
+                *pos = all_pos;
+            }
         }
+        for wc in &mut self.wildcards {
+            wc.positions = all_pos;
+            wc.shadows.clear();
+            for (&name, items) in &self.names {
+                for &(_, decl) in &items.bindings {
+                    wc.add_shadow(name, decl, all_pos);
+                }
+            }
+        }
+        self.first_elements.clear();
+        for (&name, items) in &self.names {
+            for &(_, decl) in &items.bindings {
+                self.first_elements.push((name, decl));
+            }
+        }
+        self.first_wildcards = (0..self.wildcards.len()).collect();
     }
 
     fn allow_reordering(&mut self) {
@@ -260,6 +461,13 @@ impl<'a> Projection<'a> {
         // Count appearances instead of scanning all prior names for every
         // alternative. A name missing from any live branch has minimum zero.
         let mut appearances = HashMap::new();
+        // Choice branches' first terms compete with every other branch's first
+        // wildcards at offset 0.
+        let mut choice_branches: Vec<(Vec<NamedDecl<'a>>, Vec<usize>)> = Vec::new();
+        // In a sequence, optional or repeatable elements immediately preceding
+        // a particle shadow its first wildcards at the offsets where they can
+        // still be matched instead of skipping to the wildcard.
+        let mut skippable: Vec<(Name<'a>, &'a ElementDecl, Positions)> = Vec::new();
         for p in particles {
             if matches!(p.max_occurs, MaxOccurs::Bounded(0)) {
                 continue;
@@ -275,7 +483,9 @@ impl<'a> Projection<'a> {
                         ns: namespace_constraint,
                         mode: process_contents,
                         positions: Positions::default(),
+                        shadows: Vec::new(),
                     }],
+                    first_wildcards: vec![0],
                     ..Self::default()
                 }),
                 ParticleKind::Sequence(ps) | ParticleKind::Choice(ps) => Self::group(
@@ -292,13 +502,77 @@ impl<'a> Projection<'a> {
                 }
                 return Self::repeat(None, min, max);
             };
-            if !choice && result.total.max != 0 {
-                for pos in child.positions() {
-                    pos.first = pos.first.saturating_add(result.total.min);
-                    pos.last = pos.last.saturating_add(result.total.max);
-                    if result.total.min != result.total.max {
-                        pos.sparse = true;
-                        pos.conditional |= pos.first != 0;
+            let prev_total = result.total;
+            if !choice && prev_total.max != 0 {
+                for items in child.names.values_mut() {
+                    for (pos, _) in &mut items.bindings {
+                        pos.shift_by(prev_total);
+                    }
+                }
+                for wc in &mut child.wildcards {
+                    wc.shift_by(prev_total);
+                }
+            }
+            if !choice && !skippable.is_empty() {
+                for &wc_idx in &child.first_wildcards {
+                    for &(name, decl, pos) in &skippable {
+                        child.wildcards[wc_idx].add_shadow(name, decl, pos);
+                    }
+                }
+            }
+            let wc_offset = result.wildcards.len();
+            if choice {
+                let first_wcs: Vec<usize> = child
+                    .first_wildcards
+                    .iter()
+                    .map(|&i| i + wc_offset)
+                    .collect();
+                choice_branches.push((child.first_elements.clone(), first_wcs.clone()));
+                result.first_elements.extend(child.first_elements);
+                result.first_wildcards.extend(first_wcs);
+            } else {
+                if prev_total.min == 0 {
+                    result
+                        .first_elements
+                        .extend(child.first_elements.iter().copied());
+                    result
+                        .first_wildcards
+                        .extend(child.first_wildcards.iter().map(|&i| i + wc_offset));
+                }
+                if child.total.min > 0 {
+                    skippable.clear();
+                }
+                let is_elem = matches!(p.kind, ParticleKind::Element(_));
+                if is_elem {
+                    let repeatable = match p.max_occurs {
+                        MaxOccurs::Unbounded => true,
+                        MaxOccurs::Bounded(m) => m > p.min_occurs,
+                    };
+                    if repeatable {
+                        let lo = prev_total.min.saturating_add(u128::from(p.min_occurs));
+                        let hi = match p.max_occurs {
+                            MaxOccurs::Unbounded => u128::MAX,
+                            MaxOccurs::Bounded(m) => {
+                                prev_total.min.saturating_add(u128::from(m - 1))
+                            }
+                        };
+                        let pos = Positions {
+                            first: lo,
+                            last: hi,
+                            step: 1,
+                        };
+                        for &(name, decl) in &child.first_elements {
+                            skippable.push((name, decl, pos));
+                        }
+                    }
+                } else if child.total.min == 0 {
+                    let pos = Positions {
+                        first: prev_total.min,
+                        last: prev_total.min,
+                        step: 1,
+                    };
+                    for &(name, decl) in &child.first_elements {
+                        skippable.push((name, decl, pos));
                     }
                 }
             }
@@ -338,11 +612,25 @@ impl<'a> Projection<'a> {
             if branches == 0 {
                 return Self::repeat(None, min, max);
             }
-            // All first terms compete, but later terms in different
-            // alternatives can follow different prefixes.
             if branches > 1 {
-                for pos in result.positions() {
-                    pos.conditional |= pos.first != 0;
+                for (i, (_, wcs)) in choice_branches.iter().enumerate() {
+                    if wcs.is_empty() {
+                        continue;
+                    }
+                    for (j, (elems, _)) in choice_branches.iter().enumerate() {
+                        if i == j {
+                            continue;
+                        }
+                        for &wc_idx in wcs {
+                            for &(name, decl) in elems {
+                                result.wildcards[wc_idx].add_shadow(
+                                    name,
+                                    decl,
+                                    Positions::default(),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             for (name, n) in appearances {
@@ -376,6 +664,7 @@ impl<'a> Projection<'a> {
                 total: Range {
                     min: 0,
                     max: u128::MAX,
+                    contiguous: true,
                 },
                 wildcards: vec![Wildcard {
                     ns: &NamespaceConstraint::Any,
@@ -383,9 +672,11 @@ impl<'a> Projection<'a> {
                     positions: Positions {
                         first: 0,
                         last: u128::MAX,
-                        ..Positions::default()
+                        step: 1,
                     },
+                    shadows: Vec::new(),
                 }],
+                first_wildcards: vec![0],
                 order: Order::Unknown,
                 ..Self::default()
             }),
@@ -433,16 +724,27 @@ impl<'a> Projection<'a> {
                 }
             }
             for &(positions, child) in &elements.bindings {
-                let ends = base
+                let points = base
                     .iter()
-                    .map(|(p, _)| p.last)
-                    .chain(self.wildcards.iter().map(|wc| wc.positions.last));
-                if !positions.check(ends, |i| {
+                    .filter_map(|(p, _)| p.last.checked_add(1))
+                    .chain(
+                        self.wildcards
+                            .iter()
+                            .filter_map(|wc| wc.positions.last.checked_add(1)),
+                    )
+                    .chain(self.wildcards.iter().flat_map(|wc| {
+                        wc.shadows
+                            .iter()
+                            .filter(move |s| s.name == name)
+                            .map(|s| s.positions.first)
+                    }));
+                if !positions.check(points, |i| {
                     base.iter()
                         .any(|(p, d)| p.contains(i) && validator.element_subsumes(schema, d, child))
                         || self.wildcards.iter().any(|wc| {
                             wc.positions.contains(i)
                                 && wildcard_allows_namespace(wc.ns, name.0)
+                                && !wc.is_shadowed_at(name, i)
                                 && match wc.mode {
                                     ProcessContents::Skip => true,
                                     mode => validator
@@ -459,58 +761,82 @@ impl<'a> Projection<'a> {
         }
 
         for wc in &derived.wildcards {
-            let ends = self.wildcards.iter().map(|b| b.positions.last);
-            if !wc.positions.check(ends, |i| {
-                namespace_subset(
-                    wc.ns,
+            let points = self
+                .wildcards
+                .iter()
+                .filter_map(|b| b.positions.last.checked_add(1))
+                .chain(
                     self.wildcards
                         .iter()
-                        .filter(|b| b.positions.contains(i) && mode_subsumes(b.mode, wc.mode))
-                        .map(|b| b.ns),
+                        .flat_map(|b| b.shadows.iter().map(|s| s.positions.first)),
                 )
-            }) {
-                return false;
-            }
-        }
-        self.wildcards.is_empty() || self.preserves_competitors(validator, schema, derived)
-    }
-
-    // An explicit element takes precedence over a competing wildcard.
-    // Where its prefix is known, compare that declaration even when
-    // some wildcard would otherwise have supplied a weaker binding.
-    fn preserves_competitors(
-        &self,
-        validator: &XsdValidator,
-        schema: &Document,
-        derived: &Self,
-    ) -> bool {
-        for (&name, base) in &self.names {
-            let children = derived.bindings(name);
-            for &(pos, decl) in &base.bindings {
-                if pos.conditional || pos.first == u128::MAX {
-                    continue;
-                }
-                if children.iter().any(|(p, d)| {
-                    p.reaches(pos.first) && !validator.element_subsumes(schema, decl, d)
-                }) {
+                .chain(
+                    wc.shadows
+                        .iter()
+                        .filter_map(|s| s.positions.last.checked_add(1)),
+                );
+            if !wc.positions.check(points, |i| {
+                let covering: Vec<&Wildcard<'a>> = self
+                    .wildcards
+                    .iter()
+                    .filter(|b| b.positions.contains(i) && mode_subsumes(b.mode, wc.mode))
+                    .collect();
+                if !namespace_subset(wc.ns, covering.iter().map(|b| b.ns)) {
                     return false;
                 }
-                if children.iter().any(|(p, _)| p.contains(pos.first)) {
-                    continue;
-                }
-                // Dropping the explicit term exposes its name to the
-                // wildcard. Non-skip modes can still bind a global.
-                for wc in &derived.wildcards {
-                    if wc.positions.reaches(pos.first)
-                        && wildcard_allows_namespace(wc.ns, name.0)
-                        && (*wc.mode == ProcessContents::Skip
-                            || !validator
-                                .lookup_element(name.0, name.1)
-                                .is_some_and(|d| validator.element_subsumes(schema, decl, d)))
-                    {
-                        return false;
+                // Check explicit elements that shadow every covering base
+                // wildcard at this offset.
+                let mut checked = HashSet::new();
+                for b in &covering {
+                    for s in &b.shadows {
+                        if !s.positions.contains(i)
+                            || !wildcard_allows_namespace(wc.ns, s.name.0)
+                            || !checked.insert(s.name)
+                            || wc.is_shadowed_at(s.name, i)
+                        {
+                            continue;
+                        }
+                        // An unshadowed covering base wildcard for this name
+                        // means another branch allows it without `s.decl`.
+                        if covering.iter().any(|other| {
+                            wildcard_allows_namespace(other.ns, s.name.0)
+                                && !other.is_shadowed_at(s.name, i)
+                        }) {
+                            continue;
+                        }
+                        let subsumed = match wc.mode {
+                            ProcessContents::Skip => false,
+                            ProcessContents::Lax => validator
+                                .lookup_element(s.name.0, s.name.1)
+                                .is_some_and(|g| {
+                                    covering.iter().any(|other| {
+                                        other.shadows.iter().any(|os| {
+                                            os.name == s.name
+                                                && os.positions.contains(i)
+                                                && validator.element_subsumes(schema, os.decl, g)
+                                        })
+                                    })
+                                }),
+                            ProcessContents::Strict => validator
+                                .lookup_element(s.name.0, s.name.1)
+                                .is_none_or(|g| {
+                                    covering.iter().any(|other| {
+                                        other.shadows.iter().any(|os| {
+                                            os.name == s.name
+                                                && os.positions.contains(i)
+                                                && validator.element_subsumes(schema, os.decl, g)
+                                        })
+                                    })
+                                }),
+                        };
+                        if !subsumed {
+                            return false;
+                        }
                     }
                 }
+                true
+            }) {
+                return false;
             }
         }
         true

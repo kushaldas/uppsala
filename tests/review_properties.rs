@@ -2329,3 +2329,194 @@ fn review_child_binding_optional_prefix() {
         &["restriction"],
     );
 }
+
+#[test]
+fn review_child_binding_contiguous_and_strided_positions() {
+    // Contiguous variable-length prefix reaches intermediate offset 1.
+    let base_wc = "<xs:any processContents='skip'/><xs:any processContents='strict'/>
+        <xs:any processContents='skip'/><xs:any processContents='skip' minOccurs='0' maxOccurs='2'/>";
+    let deriv_wc = "<xs:element ref='a' minOccurs='0' maxOccurs='2'/>
+        <xs:any processContents='skip'/><xs:element ref='a' minOccurs='2' maxOccurs='2'/>";
+    let wc_schema = format!(
+        "<xs:element name='a'/>{}",
+        child_restriction(base_wc, deriv_wc)
+    );
+    let wc_base = build(&format!(
+        "<xs:element name='a'/><xs:complexType name='B'><xs:sequence>{base_wc}</xs:sequence></xs:complexType>
+         <xs:element name='r' type='B'/>"
+    ))
+    .unwrap();
+    instance(
+        &wc_base,
+        "<r><a/><undeclared/><a/><a/></r>",
+        Some("no element declaration"),
+    );
+    invalid_schema(&wc_schema, &["restriction"]);
+
+    // Same contiguous shift exposes an intermediate fixed element binding.
+    let base_el =
+        "<xs:choice><xs:element name='a'/><xs:element name='x' type='xs:int'/></xs:choice>
+        <xs:choice><xs:element name='a'/><xs:element name='x' type='xs:int' fixed='1'/></xs:choice>
+        <xs:choice><xs:element name='a'/><xs:element name='x' type='xs:int'/></xs:choice>
+        <xs:element name='a' minOccurs='0' maxOccurs='2'/>";
+    let deriv_el = "<xs:element name='a' minOccurs='0' maxOccurs='2'/>
+        <xs:element name='x' type='xs:int'/><xs:element name='a' minOccurs='2' maxOccurs='2'/>";
+    invalid_schema(&child_restriction(base_el, deriv_el), &["restriction"]);
+
+    // Fixed-width repetition checks exact strided offsets without false
+    // rejection on valid unrolled bases.
+    let ab = "<xs:element name='a' type='xs:int'/><xs:element name='b'/>";
+    let ab_fixed = "<xs:element name='a' type='xs:int' fixed='1'/><xs:element name='b'/>";
+    let rep_short = "<xs:sequence minOccurs='3' maxOccurs='3'>
+        <xs:element name='a' type='xs:short'/><xs:element name='b'/></xs:sequence>";
+    let valid_rep = restricted_particles(
+        &format!(
+            "<xs:complexType name='B'><xs:sequence>{ab}{ab}{ab}</xs:sequence></xs:complexType>"
+        ),
+        rep_short,
+    );
+    let v = build(&valid_rep).unwrap();
+    instance(&v, "<r><a>1</a><b/><a>2</a><b/><a>3</a><b/></r>", None);
+    let bad_rep = restricted_particles(
+        &format!(
+            "<xs:complexType name='B'><xs:sequence>{ab}{ab_fixed}{ab}</xs:sequence></xs:complexType>"
+        ),
+        rep_short,
+    );
+    invalid_schema(&bad_rep, &["restriction"]);
+}
+
+#[test]
+fn review_child_binding_shadowed_wildcards_across_prefixes_and_repeats() {
+    let skip = "<xs:any processContents='skip'/>";
+    let z = "<xs:element name='z' minOccurs='1' maxOccurs='2'/>";
+    let x_int = "<xs:element name='x' type='xs:int'/>";
+    let x_fixed = "<xs:element name='x' type='xs:int' fixed='1'/>";
+
+    // Variable-length prefix must not disable explicit-vs-wildcard shadowing.
+    let var_base = format!("{z}<xs:choice>{x_int}{skip}</xs:choice>");
+    build(&child_restriction(&var_base, &var_base)).unwrap();
+    invalid_schema(
+        &child_restriction(&var_base, &format!("{z}{skip}")),
+        &["restriction"],
+    );
+    invalid_schema(
+        &child_restriction(
+            &var_base,
+            &format!("{z}<xs:choice><xs:element name='x' type='xs:int' nillable='true'/>{skip}</xs:choice>"),
+        ),
+        &["restriction"],
+    );
+    let var_fixed_base = format!("{z}<xs:choice>{x_fixed}{skip}</xs:choice>");
+    invalid_schema(
+        &child_restriction(&var_fixed_base, &var_base),
+        &["restriction"],
+    );
+
+    // Repeated choice and xs:all keep explicit shadowing at later offsets.
+    let rep_choice = format!(
+        "<xs:complexType name='B'><xs:choice minOccurs='2' maxOccurs='2'>{x_int}{skip}</xs:choice></xs:complexType>"
+    );
+    let seq_bypass = format!("<xs:sequence>{x_int}{skip}</xs:sequence>");
+    invalid_schema(
+        &restricted_particles(&rep_choice, &seq_bypass),
+        &["restriction"],
+    );
+    build(&restricted_particles(
+        &rep_choice,
+        &format!("<xs:choice minOccurs='2' maxOccurs='2'><xs:element name='x' type='xs:short'/>{skip}</xs:choice>"),
+    ))
+    .unwrap();
+
+    let all_base = "<xs:complexType name='B'><xs:all>
+        <xs:element name='x' type='xs:int' minOccurs='0' maxOccurs='unbounded'/>
+        <xs:any processContents='skip' minOccurs='0' maxOccurs='unbounded'/>
+    </xs:all></xs:complexType>";
+    invalid_schema(
+        &restricted_particles(all_base, &seq_bypass),
+        &["restriction"],
+    );
+
+    // Repeatable element before a wildcard shadows it at offset 1, whereas
+    // an exhausted optional element leaves offset 1 unshadowed.
+    let rep_x_base =
+        format!("<xs:element name='x' type='xs:int' minOccurs='1' maxOccurs='2'/>{skip}");
+    invalid_schema(
+        &child_restriction(&rep_x_base, &format!("{x_int}{skip}")),
+        &["restriction"],
+    );
+
+    let opt_x_base = "<xs:element name='x' type='xs:int' minOccurs='0'/>
+        <xs:any processContents='skip' minOccurs='0' maxOccurs='2'/>";
+    let ok = build(&child_restriction(
+        opt_x_base,
+        &format!("<xs:element name='y'/>{skip}"),
+    ))
+    .unwrap();
+    instance(&ok, "<r><y/><x>oops</x></r>", None);
+    let ok2 = build(&child_restriction(opt_x_base, &format!("{x_int}{skip}"))).unwrap();
+    instance(&ok2, "<r><x>1</x><x>oops</x></r>", None);
+    invalid_schema(&child_restriction(opt_x_base, skip), &["restriction"]);
+}
+
+#[test]
+fn review_complex_restriction_requires_mixed_base_for_mixed_content() {
+    // Structures §3.4.6.3 clause 2.4.1.2: element-only or empty base cannot
+    // be restricted to mixed content.
+    let elem_only_base = "<xs:complexType name='B'><xs:sequence>
+        <xs:element name='x' type='xs:int'/>
+    </xs:sequence></xs:complexType>";
+    let base_v = build(&format!("{elem_only_base}<xs:element name='r' type='B'/>")).unwrap();
+    instance(&base_v, "<r>text<x>1</x></r>", Some("element-only"));
+
+    invalid_schema(
+        &format!(
+            "{elem_only_base}
+             <xs:complexType name='D' mixed='true'><xs:complexContent><xs:restriction base='B'>
+                <xs:sequence><xs:element name='x' type='xs:int'/></xs:sequence>
+             </xs:restriction></xs:complexContent></xs:complexType>
+             <xs:element name='r' type='D'/>"
+        ),
+        &["mixed"],
+    );
+    invalid_schema(
+        &format!(
+            "{elem_only_base}
+             <xs:element name='r'><xs:complexType mixed='true'><xs:complexContent>
+                <xs:restriction base='B'><xs:sequence><xs:element name='x' type='xs:int'/></xs:sequence></xs:restriction>
+             </xs:complexContent></xs:complexType></xs:element>"
+        ),
+        &["mixed"],
+    );
+    invalid_schema(
+        "<xs:complexType name='B'/>
+         <xs:complexType name='D' mixed='true'><xs:complexContent><xs:restriction base='B'/></xs:complexContent></xs:complexType>
+         <xs:element name='r' type='D'/>",
+        &["mixed"],
+    );
+
+    // Controls: mixed -> element-only and mixed -> mixed are valid.
+    let mixed_base = "<xs:complexType name='B' mixed='true'><xs:sequence>
+        <xs:element name='x' type='xs:int'/>
+    </xs:sequence></xs:complexType>";
+    let narrow = build(&format!(
+        "{mixed_base}
+         <xs:complexType name='D'><xs:complexContent><xs:restriction base='B'>
+            <xs:sequence><xs:element name='x' type='xs:short'/></xs:sequence>
+         </xs:restriction></xs:complexContent></xs:complexType>
+         <xs:element name='r' type='D'/>"
+    ))
+    .unwrap();
+    instance(&narrow, "<r><x>1</x></r>", None);
+    instance(&narrow, "<r>text<x>1</x></r>", Some("element-only"));
+
+    let keep_mixed = build(&format!(
+        "{mixed_base}
+         <xs:complexType name='D' mixed='true'><xs:complexContent><xs:restriction base='B'>
+            <xs:sequence><xs:element name='x' type='xs:short'/></xs:sequence>
+         </xs:restriction></xs:complexContent></xs:complexType>
+         <xs:element name='r' type='D'/>"
+    ))
+    .unwrap();
+    instance(&keep_mixed, "<r>text<x>1</x></r>", None);
+}
