@@ -174,6 +174,7 @@ enum Exception {
     Base64Padding,
     TokenMinimum,
     TokenMaximum,
+    PositiveIntegerMaximum(u8),
     OfflineInclude,
 }
 
@@ -215,6 +216,17 @@ fn check_case(
                 actual, expected,
                 "{id}: expected only root ID binding errors"
             );
+        }
+        (Some(Exception::PositiveIntegerMaximum(value)), Ok(errors)) => {
+            assert_eq!(
+                doc.text_content_deep(doc.document_element().unwrap())
+                    .trim(),
+                value.to_string(),
+                "{id}: positiveInteger fixture changed"
+            );
+            assert!(!expected_valid && errors.len() == 1
+                && errors[0].message == format!("Value '{value}' is not less than maxExclusive 1"),
+                "{id}: expected the exclusive upper bound after correcting the base, got {errors:?}");
         }
         (Some(Exception::TokenMinimum), Ok(errors)) => {
             assert!(
@@ -292,6 +304,13 @@ fn schema_correction(
             "Invalid enumeration facet restriction",
             "M0SyLMT=",
             "M0SyLMQ=",
+        )),
+        // Datatypes §4.3.8.4 clause 3 requires maxExclusive to exceed
+        // the inherited minInclusive (1 for positiveInteger, §3.4.25).
+        Exception::PositiveIntegerMaximum(_) => Some((
+            "Invalid maxExclusive facet restriction",
+            r#"<xsd:restriction base="xsd:positiveInteger">"#,
+            r#"<xsd:restriction base="xsd:nonNegativeInteger">"#,
         )),
         Exception::TokenMinimum => Some((
             "Invalid minLength facet restriction",
@@ -407,6 +426,14 @@ fn xsts_ms_datatypes() {
             (
                 "base64Binary_enumeration003_1321/base64Binary_enumeration003_1321.i",
                 Exception::Base64Padding,
+            ),
+            (
+                "positiveInteger_maxExclusive001_1834/positiveInteger_maxExclusive001_1834.i",
+                Exception::PositiveIntegerMaximum(1),
+            ),
+            (
+                "positiveInteger_maxExclusive002_1835/positiveInteger_maxExclusive002_1835.i",
+                Exception::PositiveIntegerMaximum(5),
             ),
             ("float018_1917/float018_1917.i", Exception::PositiveInfinity),
             (

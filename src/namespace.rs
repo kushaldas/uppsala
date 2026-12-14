@@ -195,12 +195,19 @@ impl<'a> Default for NamespaceResolver<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RESOLVER_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Build a `NamespaceResolver` from a document by walking from a node up to
 /// the root, collecting all in-scope namespace declarations.
 pub fn build_resolver_for_node<'a>(
     doc: &'a Document<'a>,
     node_id: NodeId,
 ) -> NamespaceResolver<'a> {
+    #[cfg(test)]
+    RESOLVER_BUILDS.set(RESOLVER_BUILDS.get() + 1);
     let mut resolver = NamespaceResolver::new();
 
     // Collect ancestor chain (from root down to the node)

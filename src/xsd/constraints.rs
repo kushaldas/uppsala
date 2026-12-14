@@ -9,6 +9,11 @@ use super::types::*;
 use super::validation::SubstitutionCheck;
 use super::XsdValidator;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static MODEL_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0,0)) };
+}
+
 impl XsdValidator {
     /// Walk declarations once. Named types are visited through the type map,
     /// never through element references (which may be recursive).
@@ -20,6 +25,10 @@ impl XsdValidator {
         let mut declarations: Vec<_> = self.elements.values().collect();
         let mut attrs: Vec<_> = self.global_attributes.values().collect();
         let mut complex = Vec::new();
+        // Substitution members can inherit the same anonymous type by Arc.
+        // Deduplicate only the model work. Each declaration still contributes
+        // its own constraints, defaults and alternatives below.
+        let mut seen_inline = std::collections::HashSet::new();
         // An extension checks its whole inherited prefix. Validate each
         // maximal list once, avoiding quadratic walks down long chains.
         let mut models = std::collections::HashMap::new();
@@ -86,7 +95,14 @@ impl XsdValidator {
                 } else {
                     self.check_model(&ct.content)?;
                 }
+                #[cfg(test)]
+                let previous = pending.len();
                 pending.extend(particles(&ct.content));
+                #[cfg(test)]
+                {
+                    let (visits, queued) = MODEL_WORK.get();
+                    MODEL_WORK.set((visits + 1, queued + (pending.len() - previous)));
+                }
             }
             while let Some(p) = pending.pop() {
                 match &p.kind {
@@ -129,7 +145,11 @@ impl XsdValidator {
             {
                 if let TypeRef::Inline(td) = ty {
                     match td.as_ref() {
-                        TypeDef::Complex(ct) => complex.push(ct),
+                        TypeDef::Complex(ct) => {
+                            if seen_inline.insert(std::ptr::from_ref(ct)) {
+                                complex.push(ct);
+                            }
+                        }
                         TypeDef::Simple(st) => {
                             self.check_simple_facets(doc, root, st, &rules)?;
                         }
@@ -210,11 +230,7 @@ impl XsdValidator {
                     }
                     _ => self.fixed_value_matches(
                         doc,
-                        ValueContext {
-                            node: root,
-                            item: 0,
-                            fixed: Some(value),
-                        },
+                        ValueContext::new(root, Some(value)),
                         &value.text,
                         kind.as_ref(),
                         fixed,
@@ -263,11 +279,7 @@ impl XsdValidator {
         let text = apply_whitespace_normalization(&value.text, &mode);
         let mut ty = ty;
         let mut errors = Vec::new();
-        let context = ValueContext {
-            node,
-            fixed: Some(value),
-            item: 0,
-        };
+        let context = ValueContext::new(node, Some(value));
         for _ in 0..=self.types.len() + 1 {
             match self.resolve_type(ty) {
                 Some(TypeDef::Simple(st)) => {

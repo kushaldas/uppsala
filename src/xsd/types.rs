@@ -30,6 +30,8 @@ pub struct XsdValidator {
     pub(super) elements: HashMap<(Option<String>, String), ElementDecl>,
     /// Named type definitions: (namespace_uri, local_name) -> TypeDef
     pub(super) types: HashMap<(Option<String>, String), TypeDef>,
+    /// Expanded names of notation declarations across the composed schema.
+    pub(super) notations: HashSet<QNameKey>,
     /// Global attribute declarations: (namespace_uri, local_name) -> AttributeDecl
     pub(super) global_attributes: HashMap<(Option<String>, String), AttributeDecl>,
     /// Attribute group definitions: (namespace_uri, local_name) -> AttributeGroupDef

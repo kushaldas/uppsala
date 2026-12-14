@@ -23,7 +23,7 @@ suite. The two parser implementations must agree on every referenced file.
 | Suite | Groups | Instances | Distinct files | Catalog matches | Corrected schemas | XSD 1.1 differences | Offline skips |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | NIST Datatypes | 3,953 | 19,217 | 23,170 | 18,957 | 0 | 260 | 0 |
-| Microsoft DataTypes | 2,247 | 1,213 | 3,118 | 1,204 | 4 | 4 | 1 |
+| Microsoft DataTypes | 2,247 | 1,213 | 3,118 | 1,202 | 6 | 4 | 1 |
 | Sun Combined | 52 | 199 | 251 | 199 | 0 | 0 | 0 |
 
 Require successful XML parsing even when the instance is expected to fail
@@ -67,7 +67,7 @@ zeros. See [ADR 0030](0030-xsd-facets-and-temporal-values.md).
 ### Microsoft positive infinity and invalid facet declarations
 
 [ADR 0031](0031-facet-restrictions.md) lists the two positive infinity
-instances accepted under XSD 1.1 and the four schema corrections. A
+instances accepted under XSD 1.1 and the six schema corrections. A
 corrected case must first fail schema construction for the specified
 reason, then match the original instance verdict with the correction.
 

@@ -110,11 +110,7 @@ fn with_element_value(
     fixed: Option<&ValueConstraint>,
     validate: impl FnOnce(&str, ValueContext<'_>),
 ) {
-    let context = ValueContext {
-        node,
-        fixed,
-        item: 0,
-    };
+    let context = ValueContext::new(node, fixed);
     match fixed {
         Some(value) => validate(&value.text, context),
         None => with_element_text(doc, node, |text| validate(text, context)),
@@ -1294,7 +1290,7 @@ impl XsdValidator {
     }
 
     /// Get a display name for a built-in type (e.g. "xs:string").
-    fn builtin_type_name(&self, bt: &BuiltInType) -> &'static str {
+    pub(super) fn builtin_type_name(bt: &BuiltInType) -> &'static str {
         match bt {
             BuiltInType::String => "xs:string",
             BuiltInType::Boolean => "xs:boolean",
@@ -1500,11 +1496,7 @@ impl XsdValidator {
             })?;
             self.typed_value(
                 schema,
-                ValueContext {
-                    node: schema.root(),
-                    fixed: Some(v),
-                    item: 0,
-                },
+                ValueContext::new(schema.root(), Some(v)),
                 &v.text,
                 &kind,
             )
@@ -1656,7 +1648,7 @@ impl XsdValidator {
             {
                 return Err("xs:NOTATION cannot be used as the type of an element".to_string());
             }
-            XsiTypeResult::BuiltIn(bt) => (self.builtin_type_name(bt), None, bt),
+            XsiTypeResult::BuiltIn(bt) => (Self::builtin_type_name(bt), None, bt),
             XsiTypeResult::Named(key, td) => {
                 (key.1.as_str(), Some((*key, *td)), &BuiltInType::AnyType)
             }
@@ -2217,11 +2209,7 @@ impl XsdValidator {
                 with_element_text(doc, node, |text| {
                     if !self.fixed_value_matches(
                         doc,
-                        ValueContext {
-                            node,
-                            fixed: None,
-                            item: 0,
-                        },
+                        ValueContext::new(node, None),
                         text,
                         actual.as_ref(),
                         fixed_value,
@@ -2370,10 +2358,6 @@ impl XsdValidator {
         let (base, item) = (&declared.base, &declared.item);
         let text = apply_whitespace_normalization(text, &actual.ws);
         let fixed_text = apply_whitespace_normalization(&fixed.text, &declared.ws);
-        fn tokens(s: &str) -> impl Iterator<Item = &str> {
-            s.split(crate::parser::is_xml_whitespace)
-                .filter(|token| !token.is_empty())
-        }
         if matches!(
             item.as_ref().unwrap_or(base),
             BuiltInType::QName | BuiltInType::NOTATION
@@ -2381,7 +2365,7 @@ impl XsdValidator {
             // Compare expanded names: the instance's bindings against the
             // ones that were in scope at the schema declaration.
             let resolver = build_resolver_for_node(doc, node);
-            let mut actual = tokens(&text);
+            let mut actual = crate::parser::xml_tokens(&text);
             for expected in &fixed.qnames {
                 let (Some(token), Some((expected_ns, expected_local))) = (actual.next(), expected)
                 else {
@@ -2404,7 +2388,10 @@ impl XsdValidator {
         }
         match item {
             Some(item) => {
-                let (mut left, mut right) = (tokens(&text), tokens(&fixed_text));
+                let (mut left, mut right) = (
+                    crate::parser::xml_tokens(&text),
+                    crate::parser::xml_tokens(&fixed_text),
+                );
                 loop {
                     match (left.next(), right.next()) {
                         (None, None) => return true,
@@ -2712,11 +2699,7 @@ impl XsdValidator {
                         &kind,
                         &value.text,
                         doc,
-                        ValueContext {
-                            node,
-                            fixed: Some(value),
-                            item: 0,
-                        },
+                        ValueContext::new(node, Some(value)),
                         Some(node),
                         &mut state.ids,
                     );
@@ -4139,7 +4122,7 @@ impl XsdValidator {
             if let Facet::Enumeration(values) = facet {
                 self.check_enumeration(text, values, &kind, doc, context, errors);
             } else if kind.item.is_some() {
-                let items = text.split_ascii_whitespace().collect::<Vec<_>>();
+                let items = crate::parser::xml_tokens(text).collect::<Vec<_>>();
                 validate_list_facet(&items, facet, text, doc, context.node, errors);
             } else {
                 validate_facet(
@@ -4175,11 +4158,7 @@ impl XsdValidator {
         let mut pending = vec![(members, None::<&ValueConstraint>, 0usize)];
         let mut selected = HashMap::new();
         let mut trial = Vec::new();
-        let literal_context = |v| ValueContext {
-            node: context.node,
-            fixed: Some(v),
-            item: 0,
-        };
+        let literal_context = |v| ValueContext::new(context.node, Some(v));
         let key = |ty: &TypeRef, value: &str, ctx| {
             let kind = self.simple_value_kind(ty, self.resolve_type(ty))?;
             self.typed_value(doc, ctx, value, &kind)
@@ -4376,11 +4355,7 @@ impl XsdValidator {
             .typed_value(doc, context, text, kind)
             .is_some_and(|actual| {
                 values.iter().any(|v| {
-                    let expected = ValueContext {
-                        node: context.node,
-                        fixed: Some(v),
-                        item: 0,
-                    };
+                    let expected = ValueContext::new(context.node, Some(v));
                     self.typed_value(doc, expected, &v.text, kind)
                         .is_some_and(|key| key == actual)
                 })
@@ -4391,6 +4366,20 @@ impl XsdValidator {
                 line: Some(doc.node_line(context.node)),
                 column: Some(doc.node_column(context.node)),
             });
+        }
+    }
+
+    /// NOTATION uses QName syntax only under an enumeration. Its values
+    /// retain their own primitive type for equality and member selection.
+    fn lexical_type<'a>(base: &'a BuiltInType, layers: &[&SimpleTypeDef]) -> &'a BuiltInType {
+        if *base == BuiltInType::NOTATION
+            && layers
+                .iter()
+                .any(|st| st.facets.iter().any(|f| matches!(f, Facet::Enumeration(_))))
+        {
+            &BuiltInType::QName
+        } else {
+            base
         }
     }
 
@@ -4423,7 +4412,14 @@ impl XsdValidator {
             }
             let normalized = apply_whitespace_normalization(text, &ws_mode);
             let text: &str = normalized.as_ref();
-            validate_builtin_value(text, &st.base, doc, context, errors, self.lenient);
+            validate_builtin_value(
+                text,
+                Self::lexical_type(&st.base, &[st]),
+                doc,
+                context,
+                errors,
+                self.lenient,
+            );
             self.check_atomic_facets(text, &st.base, [st], doc, context, errors);
             return;
         }
@@ -4469,11 +4465,10 @@ impl XsdValidator {
         let text: &str = normalized.as_ref();
 
         if st.is_list {
+            let resolver = std::cell::LazyCell::new(|| build_resolver_for_node(doc, context.node));
+            let context = context.with_resolver(&resolver);
             // List type: value is whitespace-separated items
-            let items: Vec<&str> = text
-                .split(crate::parser::is_xml_whitespace)
-                .filter(|s| !s.is_empty())
-                .collect();
+            let items: Vec<&str> = crate::parser::xml_tokens(text).collect();
 
             // Only the three built-in lists have an implicit minLength of
             // one. A user-defined list of the same item type may be empty.
@@ -4517,6 +4512,7 @@ impl XsdValidator {
                     }
                 }
 
+                let lexical = Self::lexical_type(item_bt, &item_ref_chain);
                 for (index, item) in items.iter().enumerate() {
                     let context = ValueContext {
                         item: index,
@@ -4525,7 +4521,7 @@ impl XsdValidator {
                     if let Some(members) = self.union_members(st) {
                         self.validate_union(item, members, doc, context, errors);
                     } else {
-                        validate_builtin_value(item, item_bt, doc, context, errors, self.lenient);
+                        validate_builtin_value(item, lexical, doc, context, errors, self.lenient);
                     }
                     self.check_atomic_facets(
                         item,
@@ -4553,7 +4549,14 @@ impl XsdValidator {
             if let Some(members) = self.union_members(st) {
                 self.validate_union(text, members, doc, context, errors);
             } else {
-                validate_builtin_value(text, &st.base, doc, context, errors, self.lenient);
+                validate_builtin_value(
+                    text,
+                    Self::lexical_type(&st.base, &chain),
+                    doc,
+                    context,
+                    errors,
+                    self.lenient,
+                );
             }
 
             self.check_atomic_facets(
@@ -4618,6 +4621,8 @@ impl XsdValidator {
             );
             return;
         };
+        let resolver = std::cell::LazyCell::new(|| build_resolver_for_node(doc, ctx.node));
+        let ctx = ctx.with_resolver(&resolver);
         let mut selected = |token: &str, context| {
             if let Some(ty) = self.validate_union(token, members, doc, context, &mut Vec::new()) {
                 if let Some(selected) = self.id_kind(ty, self.resolve_type(ty)) {
@@ -4626,7 +4631,7 @@ impl XsdValidator {
             }
         };
         if kind.item.is_some() {
-            for (item, token) in text.split_ascii_whitespace().enumerate() {
+            for (item, token) in crate::parser::xml_tokens(text).enumerate() {
                 selected(token, ValueContext { item, ..ctx });
             }
         } else {
@@ -4674,11 +4679,7 @@ impl XsdValidator {
                 &kind,
                 value,
                 doc,
-                ValueContext {
-                    node,
-                    fixed: None,
-                    item: 0,
-                },
+                ValueContext::new(node, None),
                 Some(node),
                 &mut state.ids,
             );
@@ -4702,11 +4703,7 @@ impl XsdValidator {
             let kind = self.simple_value_kind(ty, self.resolve_type(ty));
             if !self.fixed_value_matches(
                 doc,
-                ValueContext {
-                    node,
-                    fixed: None,
-                    item: 0,
-                },
+                ValueContext::new(node, None),
                 value,
                 kind.as_ref(),
                 constraint,
@@ -4733,11 +4730,7 @@ impl XsdValidator {
         node: NodeId,
         errors: &mut Vec<ValidationError>,
     ) {
-        let context = ValueContext {
-            node,
-            fixed: None,
-            item: 0,
-        };
+        let context = ValueContext::new(node, None);
         match type_ref {
             TypeRef::BuiltIn(bt) => {
                 validate_builtin_value(value, bt, doc, context, errors, self.lenient);

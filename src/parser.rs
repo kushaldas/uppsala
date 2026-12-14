@@ -318,6 +318,10 @@ pub(crate) fn is_xml_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n')
 }
 
+pub(crate) fn xml_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(is_xml_whitespace).filter(|s| !s.is_empty())
+}
+
 /// Check if a character is valid as the start of an XML Name.
 pub(crate) fn is_name_start_char(c: char) -> bool {
     matches!(c,

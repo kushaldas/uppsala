@@ -322,3 +322,13 @@ fn temporal_union_members_compare_by_instant_and_timezone_presence() {
         }
     }
 }
+
+#[test]
+fn review_r19_notation_union_falls_through_to_string() {
+    let v = build("<xs:notation name='gif' public='image/gif'/>
+        <xs:simpleType name='T'><xs:restriction base='xs:NOTATION'>
+        <xs:enumeration value='gif'/></xs:restriction></xs:simpleType>
+        <xs:simpleType name='U'><xs:union memberTypes='T xs:string'/></xs:simpleType>
+        <xs:element name='r'><xs:complexType><xs:attribute name='fmt' type='U' fixed='png'/></xs:complexType></xs:element>").unwrap();
+    check(&v, &[("<r fmt='png'/>", true), ("<r fmt='gif'/>", false)]);
+}

@@ -83,7 +83,7 @@ pub(super) fn check_document(
                 }
                 "block" | "blockDefault" | "final" | "finalDefault" => {
                     value == "#all"
-                        || value.split_ascii_whitespace().all(|token| match token {
+                        || crate::parser::xml_tokens(value).all(|token| match token {
                             "restriction" | "extension" => true,
                             "substitution" => {
                                 key == "blockDefault" || key == "block" && kind == "element"
@@ -96,7 +96,7 @@ pub(super) fn check_document(
                 }
                 "namespace" | "notNamespace" if matches!(kind, "any" | "anyAttribute") => {
                     key == "namespace" && matches!(value, "##other" | "##any")
-                        || value.split_ascii_whitespace().all(|ns| {
+                        || crate::parser::xml_tokens(value).all(|ns| {
                             !ns.starts_with("##") || matches!(ns, "##targetNamespace" | "##local")
                         })
                 }
@@ -117,7 +117,7 @@ pub(super) fn check_document(
                     | "substitutionGroup"
                     | "defaultAttributes"
             ) {
-                for qname in value.split_ascii_whitespace() {
+                for qname in crate::parser::xml_tokens(value) {
                     let (ns, _) = super::parser::resolve_qname(doc, node, qname, key)?;
                     // Unqualified component references in a chameleon source
                     // acquire the including namespace before resolution.
@@ -237,6 +237,9 @@ pub(super) fn check_document(
         }
 
         match kind {
+            "notation" if attr("public").is_none() && attr("system").is_none() => {
+                return Err(error("notation requires public or system"));
+            }
             "include" | "override" | "redefine" if attr("schemaLocation").is_none() => {
                 return Err(error("missing schemaLocation"))
             }
@@ -397,7 +400,7 @@ pub(super) fn check_document(
                 if attr("notNamespace") == Some("")
                     || kind == "anyAttribute"
                         && attr("notQName").is_some_and(|s| {
-                            s.split_ascii_whitespace().any(|x| x == "##definedSibling")
+                            crate::parser::xml_tokens(s).any(|x| x == "##definedSibling")
                         })
                 {
                     return Err(error("invalid wildcard exclusions"));

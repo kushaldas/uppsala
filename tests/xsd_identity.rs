@@ -334,3 +334,20 @@ fn numeric_assertion_promotion_does_not_change_uniqueness_keys() {
         Some("duplicate value"),
     );
 }
+
+#[test]
+fn review_r19_wide_integer_supplied_key_and_adjacent_reference() {
+    let a = "170141183460469231731687303715884105728";
+    let b = "170141183460469231731687303715884105729";
+    let v = schema(&format!("<xs:element name='r'><xs:complexType><xs:sequence>
+        <xs:element name='n' type='xs:integer' fixed='{a}'/><xs:element name='ref' type='xs:integer'/>
+        </xs:sequence></xs:complexType>
+        <xs:key name='k'><xs:selector xpath='n'/><xs:field xpath='.'/></xs:key>
+        <xs:keyref name='kr' refer='k'><xs:selector xpath='ref'/><xs:field xpath='.'/></xs:keyref></xs:element>"));
+    check(&v, &format!("<r><n/><ref>+0{a}</ref></r>"), None);
+    check(
+        &v,
+        &format!("<r><n>{a}</n><ref>{b}</ref></r>"),
+        Some("no matching key value"),
+    );
+}

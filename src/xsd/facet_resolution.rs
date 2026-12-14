@@ -147,6 +147,12 @@ fn resolve_inline_simple_type(
     st: &mut SimpleTypeDef,
     named_simple_meta: &HashMap<TypeKey, SimpleTypeMeta>,
 ) -> XmlResult<()> {
+    // Structures §3.16.1 reserves the complex base for xs:anySimpleType itself.
+    if st.base == BuiltInType::AnyType {
+        return Err(XmlError::validation(
+            "Invalid simpleType base xs:anyType (complex type)",
+        ));
+    }
     if let Some(UnionMembers::Local(members)) = st.union_members.as_deref_mut() {
         for member in std::sync::Arc::make_mut(members) {
             let has_list = match member {
@@ -332,9 +338,7 @@ pub(super) fn check_facets(
                         // be empty, and each token has its own saved binding.
                         if (!list && value.qnames.len() != 1)
                             || value.qnames.iter().any(Option::is_none)
-                            || !value
-                                .text
-                                .split_ascii_whitespace()
+                            || !crate::parser::xml_tokens(&value.text)
                                 .all(crate::writer::is_valid_xml_qname)
                         {
                             return Err(XmlError::validation(format!(

@@ -198,6 +198,10 @@ fn compare_pairs(left: &str, right: &str, op: &str) -> bool {
         right.chars().any(|b| match op {
             "=" => a == b,
             "!=" => a != b,
+            "&lt;" => a < b,
+            "&lt;=" => a <= b,
+            ">" => a > b,
+            ">=" => a >= b,
             _ => unreachable!(),
         })
     })
@@ -215,7 +219,7 @@ fn check_assertion(v: &XsdValidator, expr: &str, xml: &str, expected: bool) {
 #[test]
 fn xsd_node_comparisons_quantify_over_pairs() {
     let sequences = words(&['x', 'y'], 2);
-    for op in ["=", "!="] {
+    for op in ["=", "!=", "&lt;", "&lt;=", ">", ">="] {
         let expr = format!("a {op} b");
         let v = assertion(&expr);
         for left in &sequences {
@@ -1414,7 +1418,7 @@ fn review_ordered_numeric_and_duration_facets() {
 
 #[test]
 fn review_typed_item_budget() {
-    for (op, full, early) in [("=", "b", "a"), ("!=", "a", "b")] {
+    for (op, full, early) in [("=", "b", "a"), ("!=", "a", "b"), ("&lt;", "a", "b")] {
         let v=build(&format!("<xs:simpleType name='L'><xs:list itemType='xs:string'/></xs:simpleType>
         <xs:element name='r'><xs:complexType><xs:attribute name='a' type='L'/><xs:attribute name='b' type='L'/>
         <xs:assert test='@a {op} @b'/></xs:complexType></xs:element>")).unwrap();
@@ -2519,4 +2523,97 @@ fn review_complex_restriction_requires_mixed_base_for_mixed_content() {
     ))
     .unwrap();
     instance(&keep_mixed, "<r>text<x>1</x></r>", None);
+}
+
+#[test]
+fn review_r19_alternative_uses_later_attribute() {
+    let v = build("<xs:complexType name='N'><xs:simpleContent><xs:extension base='xs:int'>
+        <xs:attribute name='a'/><xs:attribute name='b'/></xs:extension></xs:simpleContent></xs:complexType>
+        <xs:element name='r'><xs:alternative test='(@a | @b) > 1' type='N'/>
+        <xs:alternative type='xs:anyType'/></xs:element>").unwrap();
+    instance(&v, "<r a='0' b='2'>bad</r>", Some("int"));
+    instance(&v, "<r a='0' b='1'>bad</r>", None);
+    instance(&v, "<r a='0' b='2'>7</r>", None);
+}
+
+#[test]
+fn review_r19_integer_endpoints() {
+    for (ty, facet, end) in [
+        ("byte", "minExclusive", "127"),
+        ("unsignedLong", "maxExclusive", "-0"),
+        ("negativeInteger", "minExclusive", "-1"),
+        ("positiveInteger", "maxExclusive", "1"),
+    ] {
+        invalid_schema(&format!("<xs:simpleType name='T'><xs:restriction base='xs:{ty}'><xs:{facet} value='{end}'/></xs:restriction></xs:simpleType>"), &[&facet.to_lowercase()]);
+    }
+}
+
+#[test]
+fn review_r19_exact_wide_integer_bounds() {
+    for (ty, sign, facet) in [
+        ("positiveInteger", "", "minExclusive"),
+        ("negativeInteger", "-", "maxExclusive"),
+    ] {
+        let bound = format!("{sign}170141183460469231731687303715884105729");
+        let v = build(&format!(
+            "<xs:element name='r'><xs:simpleType><xs:restriction base='xs:{ty}'>
+            <xs:{facet} value='{bound}'/></xs:restriction></xs:simpleType></xs:element>"
+        ))
+        .unwrap();
+        instance(&v, &format!("<r>{bound}</r>"), Some(&facet.to_lowercase()));
+        instance(
+            &v,
+            &format!("<r>{sign}170141183460469231731687303715884105730</r>"),
+            None,
+        );
+        for bad in ["0", "-00", "+", "--2", "1.0"] {
+            instance(&v, &format!("<r>{bad}</r>"), Some("not a valid"));
+        }
+    }
+}
+
+#[test]
+fn review_r19_alternative_converts_untyped_attributes_per_pair() {
+    for (test, attrs, selected) in [
+        ("@a > 1", "a='+2'", true),
+        ("1 &lt; @a", "a='2E0'", true),
+        ("not(@a > 1)", "a='bad'", false),
+        ("@a &lt; @b", "a='10' b='2'", true),
+        ("@a = false()", "a='false'", true),
+        ("@a = false()", "", false),
+    ] {
+        let v = build(&format!("<xs:complexType name='N'><xs:simpleContent><xs:extension base='xs:int'>
+            <xs:attribute name='a'/><xs:attribute name='b'/></xs:extension></xs:simpleContent></xs:complexType>
+            <xs:element name='r'><xs:alternative test='{test}' type='N'/>
+            <xs:alternative type='xs:anyType'/></xs:element>")).unwrap();
+        instance(
+            &v,
+            &format!("<r {attrs}>bad</r>"),
+            selected.then_some("int"),
+        );
+    }
+}
+
+#[test]
+fn review_r19_inherited_model_keeps_member_constraints() {
+    invalid_schema("<xs:element name='h'><xs:complexType/></xs:element>
+        <xs:element name='a' substitutionGroup='h'/>
+        <xs:element name='b' substitutionGroup='h'>
+        <xs:keyref name='broken' refer='absent'><xs:selector xpath='.'/><xs:field xpath='@id'/></xs:keyref>
+        </xs:element>", &["keyref"]);
+}
+
+#[test]
+fn review_r19_xsts_positive_integer_max_exclusive() {
+    // Datatypes §§3.4.25 and 4.3.8.4 clause 3. Preserve the two MS
+    // instance witnesses and check the new base admits zero.
+    let body = "<xs:element name='foo'><xs:simpleType>
+        <xs:restriction base='xs:positiveInteger'><xs:maxExclusive value='1'/></xs:restriction>
+        </xs:simpleType></xs:element>";
+    let v = build(&body.replace("xs:positiveInteger", "xs:nonNegativeInteger")).unwrap();
+    instance(&v, "<foo>0</foo>", None);
+    for value in [1, 5] {
+        instance(&v, &format!("<foo>{value}</foo>"), Some("maxexclusive 1"));
+    }
+    invalid_schema(body, &["invalid maxexclusive facet restriction"]);
 }

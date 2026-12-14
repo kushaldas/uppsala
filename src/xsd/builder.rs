@@ -78,9 +78,7 @@ impl<'a> SchemaSource<'a> {
             None
         };
         let blocks = |method| {
-            elem.schema_attribute("blockDefault")
-                .unwrap_or("")
-                .split_ascii_whitespace()
+            crate::parser::xml_tokens(elem.schema_attribute("blockDefault").unwrap_or(""))
                 .any(|t| t == "#all" || t == method)
         };
         Self {
@@ -312,6 +310,7 @@ impl XsdValidator {
             elements: HashMap::new(),
             types: HashMap::new(),
             global_attributes: HashMap::new(),
+            notations: Default::default(),
             attribute_groups: HashMap::new(),
             model_groups: HashMap::new(),
             identities: HashMap::new(),
@@ -446,6 +445,19 @@ impl XsdValidator {
                 let local = &elem.name.local_name;
 
                 match &**local {
+                    "notation" => {
+                        let name = elem
+                            .schema_attribute("name")
+                            .expect("checked notation name");
+                        if !self
+                            .notations
+                            .insert((source.target.clone(), name.to_owned()))
+                        {
+                            return Err(crate::error::XmlError::validation(format!(
+                                "Duplicate notation declaration '{name}'"
+                            )));
+                        }
+                    }
                     "element" => {
                         let mut decl = parse_element_decl(
                             schema_doc,

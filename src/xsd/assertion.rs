@@ -1,14 +1,14 @@
 //! XSD 1.1 Part 1 §3.13. The internal XPath engine supports a subset of
 //! XPath 2.0 tests. Reject unsupported syntax, functions and variables at
 //! schema construction, including references in short-circuited branches.
-//! Equality between assessed nodes uses their typed values. Other operations
-//! retain the XPath engine's lexical and floating-point conversions.
+//! General comparisons use assessed values or the untyped operands of
+//! §3.12 type alternatives. Scalar expressions retain XPath engine conversions.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, mem::discriminant, sync::Arc};
 
 use crate::dom::{Document, NodeId, NodeKind, QName};
 use crate::error::{ValidationError, XmlError, XmlResult};
-use crate::xpath::CompiledXPath;
+use crate::xpath::{string_value_of_node, Comparison, CompiledXPath, EvalBudget, Peer, XPathValue};
 
 use super::builtins::ValueContext;
 use super::identity::{AtomicKey, IdentityScope};
@@ -51,8 +51,49 @@ impl XPathTest {
 
     /// The caller supplies the isolated XPath tree for this particular host.
     pub(super) fn evaluate(&self, doc: &Document, node: NodeId) -> XmlResult<bool> {
+        // Type alternatives see the unassessed attributes (Structures §3.12.4).
+        self.evaluate_with_values(doc, node, &HashMap::new())
+    }
+
+    fn evaluate_with_values(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        values: &HashMap<NodeId, Vec<AtomicKey>>,
+    ) -> XmlResult<bool> {
+        let operand = |id| match values.get(&id) {
+            Some(keys) => Operand::Assessed(keys),
+            None => Operand::Untyped(string_value_of_node(doc, id)),
+        };
+        let compare = |a, b: Peer<'_>, op, budget: &EvalBudget| {
+            if values.get(&a).is_some_and(Vec::is_empty)
+                || matches!(b, Peer::Node(id) if values.get(&id).is_some_and(Vec::is_empty))
+            {
+                return Ok(false);
+            }
+            let left = operand(a);
+            let right = match b {
+                Peer::Node(id) => operand(id),
+                Peer::Scalar(value) => Operand::Scalar(value),
+            };
+            // The evaluator charged for the first pair. Charge extra
+            // list items only as visited, sharing the expression budget.
+            let mut first = true;
+            for l in left.items() {
+                for r in right.items() {
+                    if !first {
+                        budget.charge(1)?;
+                    }
+                    first = false;
+                    if xpath_atomic_compare(l, r, op)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        };
         self.compiled
-            .evaluate_xsd_test(doc, node, &self.namespaces, None)
+            .evaluate_xsd_test(doc, node, &self.namespaces, &compare)
     }
 }
 
@@ -70,53 +111,123 @@ impl ComplexTypeDef {
     }
 }
 
-/// XPath general comparisons promote each numeric pair independently.
-/// Identity constraints retain their own equality and hashing rules.
-fn xpath_atomic_equal(left: &AtomicKey, right: &AtomicKey) -> XmlResult<bool> {
-    // Float keys already contain the value rounded to single precision.
-    fn numeric(key: &AtomicKey) -> Option<(BuiltInType, &str)> {
-        use std::mem::discriminant;
+/// A recorded empty sequence must never fall back to the node's string value.
+enum Operand<'a> {
+    Assessed(&'a [AtomicKey]),
+    Untyped(String),
+    Scalar(&'a XPathValue),
+}
+
+impl Operand<'_> {
+    fn items(&self) -> impl Iterator<Item = Atom<'_>> {
+        let (keys, single): (&[AtomicKey], _) = match self {
+            Self::Assessed(keys) => (keys, None),
+            Self::Untyped(text) => (&[], Some(Atom::Untyped(text))),
+            Self::Scalar(value) => (
+                &[],
+                Some(match value {
+                    XPathValue::String(text) => Atom::Text(text),
+                    XPathValue::Boolean(flag) => Atom::Boolean(*flag),
+                    XPathValue::Number(n) => Atom::Double(*n),
+                    XPathValue::NodeSet(_) => unreachable!(),
+                }),
+            ),
+        };
+        keys.iter().map(Atom::from_key).chain(single)
+    }
+}
+
+/// Borrow the assessed keys. Numeric promotion is specific to XPath and
+/// must not change the equality or hash of an identity-constraint key.
+#[derive(Clone, Copy)]
+enum Atom<'a> {
+    Untyped(&'a str),
+    Text(&'a str),
+    Boolean(bool),
+    Decimal(&'a str),
+    Float(&'a str),
+    Double(f64),
+    Other(&'a AtomicKey),
+}
+
+impl<'a> Atom<'a> {
+    fn from_key(key: &'a AtomicKey) -> Self {
         match key {
-            AtomicKey::Decimal(value) => Some((BuiltInType::Decimal, value)),
-            AtomicKey::Other(kind, value) if *kind == discriminant(&BuiltInType::Float) => {
-                Some((BuiltInType::Float, value))
+            AtomicKey::Text(x) => Self::Text(x),
+            AtomicKey::Boolean(x) => Self::Boolean(*x),
+            AtomicKey::Decimal(x) => Self::Decimal(x),
+            AtomicKey::Other(t, x) if *t == discriminant(&BuiltInType::AnyURI) => Self::Text(x),
+            AtomicKey::Other(t, x) if *t == discriminant(&BuiltInType::Float) => Self::Float(x),
+            AtomicKey::Other(t, x) if *t == discriminant(&BuiltInType::Double) => {
+                Self::Double(x.parse().unwrap_or(f64::NAN))
             }
-            AtomicKey::Other(kind, value) if *kind == discriminant(&BuiltInType::Double) => {
-                Some((BuiltInType::Double, value))
-            }
-            _ => None,
+            _ => Self::Other(key),
         }
     }
-    let (Some((a, x)), Some((b, y))) = (numeric(left), numeric(right)) else {
-        use AtomicKey::*;
-        let compatible = match (left, right) {
-            (Text(_), Text(_)) | (Boolean(_), Boolean(_)) => true,
-            (Name(x, ..), Name(y, ..)) => x == y,
-            (Other(x, _), Other(y, _))
-            | (Temporal(x, _), Temporal(y, _))
-            | (Temporal(x, _), Other(y, _))
-            | (Other(x, _), Temporal(y, _)) => x == y,
-            // XPath promotes anyURI to string.
-            (Text(a), Other(t, b)) | (Other(t, b), Text(a))
-                if *t == std::mem::discriminant(&BuiltInType::AnyURI) =>
-            {
-                return Ok(a == b)
+
+    /// XPath 2.0 §3.5.2 casts untypedAtomic against the individual peer.
+    fn cast(self, peer: Atom<'_>) -> XmlResult<Self> {
+        let Self::Untyped(text) = self else {
+            return Ok(self);
+        };
+        let trimmed = text.trim_matches(crate::parser::is_xml_whitespace);
+        match peer {
+            Atom::Text(_) | Atom::Untyped(_) => Ok(Self::Text(text)),
+            Atom::Decimal(_) | Atom::Float(_) | Atom::Double(_) => {
+                super::builtins::parse_double(trimmed)
+                    .map(Self::Double)
+                    .ok_or_else(|| XmlError::xpath("FORG0001: invalid double"))
             }
-            _ => false,
-        };
-        return if compatible {
-            Ok(left == right)
-        } else {
-            Err(XmlError::xpath("XPTY0004: incomparable assessed values"))
-        };
-    };
-    Ok(match (a, b) {
-        (BuiltInType::Decimal, BuiltInType::Decimal) => x == y,
-        (BuiltInType::Double, _) | (_, BuiltInType::Double) => {
-            matches!((x.parse::<f64>(), y.parse::<f64>()), (Ok(a), Ok(b)) if a == b)
+            Atom::Boolean(_) => match trimmed {
+                "true" | "1" => Ok(Self::Boolean(true)),
+                "false" | "0" => Ok(Self::Boolean(false)),
+                _ => Err(XmlError::xpath("FORG0001: invalid boolean")),
+            },
+            Atom::Other(_) => Err(XmlError::xpath("XPTY0004: unsupported untyped conversion")),
         }
-        _ => matches!((x.parse::<f32>(), y.parse::<f32>()), (Ok(a), Ok(b)) if a == b),
-    })
+    }
+}
+
+fn xpath_atomic_compare(left: Atom<'_>, right: Atom<'_>, op: Comparison) -> XmlResult<bool> {
+    use Atom::*;
+    let order = match (left.cast(right)?, right.cast(left)?) {
+        (Text(a), Text(b)) => Some(a.cmp(b)),
+        (Boolean(a), Boolean(b)) => Some(a.cmp(&b)),
+        (Decimal(a), Decimal(b)) => super::decimal::compare_decimal_strings(a, b),
+        (Float(a), Float(b) | Decimal(b)) | (Decimal(a), Float(b)) => {
+            super::builtins::compare_facet_values(a, b, &BuiltInType::Float)
+        }
+        // A float key already contains the value rounded to single precision.
+        (Double(a), Double(b)) => a.partial_cmp(&b),
+        (Double(a), Decimal(b) | Float(b)) => a.partial_cmp(&b.parse().unwrap_or(f64::NAN)),
+        (Decimal(a) | Float(a), Double(b)) => a.parse::<f64>().unwrap_or(f64::NAN).partial_cmp(&b),
+        (Other(a), Other(b)) => {
+            use AtomicKey::{Name, Temporal};
+            let comparable = match (a, b) {
+                (Temporal(x, l), Temporal(y, r))
+                    if x == y
+                        && !op.equality()
+                        && [BuiltInType::DateTime, BuiltInType::Date, BuiltInType::Time]
+                            .iter()
+                            .any(|ty| discriminant(ty) == *x) =>
+                {
+                    return Ok(op.matches(super::builtins::compare_temporal_instants(l, r)))
+                }
+                (Name(x, ..), Name(y, ..)) => x == y,
+                (AtomicKey::Other(x, _), AtomicKey::Other(y, _))
+                | (Temporal(x, _), Temporal(y, _))
+                | (Temporal(x, _), AtomicKey::Other(y, _))
+                | (AtomicKey::Other(x, _), Temporal(y, _)) => x == y,
+                _ => false,
+            };
+            if !comparable || !op.equality() {
+                return Err(XmlError::xpath("XPTY0004: incomparable assessed values"));
+            }
+            return Ok((a == b) == matches!(op, Comparison::Eq));
+        }
+        _ => return Err(XmlError::xpath("XPTY0004: incomparable assessed values")),
+    };
+    Ok(op.matches(order))
 }
 
 impl XsdValidator {
@@ -179,11 +290,7 @@ impl XsdValidator {
             if element.nilled {
                 values.insert(copy, Vec::new());
             } else if let Some(kind) = &element.kind {
-                let ctx = ValueContext {
-                    node: source,
-                    fixed: element.supplied.as_deref(),
-                    item: 0,
-                };
+                let ctx = ValueContext::new(source, element.supplied.as_deref());
                 if let Some(keys) = self.typed_value(doc, ctx, &tree.text_content_deep(copy), kind)
                 {
                     values.insert(copy, keys);
@@ -213,53 +320,18 @@ impl XsdValidator {
                     .and_then(|a| a.value_constraint.as_deref())
                     .or(decl.value_constraint.as_deref())
                     .filter(|_| doc.get_attribute_exact(source, ns, local).is_none());
-                let ctx = ValueContext {
-                    node: source,
-                    fixed,
-                    item: 0,
-                };
+                let ctx = ValueContext::new(source, fixed);
                 if let Some(keys) = self.typed_value(doc, ctx, text, &kind) {
                     values.insert(id, keys);
                 }
             }
         }
-        let compare = |a, b: Option<NodeId>, unequal, budget: &crate::xpath::EvalBudget| {
-            let left = values.get(&a);
-            let right = b.and_then(|id| values.get(&id));
-            // An empty atomized sequence has no pairs even if the other
-            // operand is untyped and would normally trigger fallback.
-            if left.is_some_and(Vec::is_empty) || right.is_some_and(Vec::is_empty) {
-                return Ok(Some(false));
-            }
-            let (Some(left), Some(right)) = (left, right) else {
-                return Ok(None);
-            };
-            // XPath already charged one visit per node pair. Atomizing a
-            // list can expand that pair. Charge only items actually visited.
-            let mut first = true;
-            for l in left {
-                for r in right {
-                    if !first {
-                        budget.charge(1)?;
-                    }
-                    first = false;
-                    if unequal != xpath_atomic_equal(l, r)? {
-                        return Ok(Some(true));
-                    }
-                }
-            }
-            Ok(Some(false))
-        };
         for test in tests.segments().iter() {
-            let message =
-                match test
-                    .compiled
-                    .evaluate_xsd_test(&tree, root, &test.namespaces, Some(&compare))
-                {
-                    Ok(true) => continue,
-                    Ok(false) => format!("Assertion '{}' failed", test.source),
-                    Err(err) => format!("Assertion '{}' failed: {err}", test.source),
-                };
+            let message = match test.evaluate_with_values(&tree, root, &values) {
+                Ok(true) => continue,
+                Ok(false) => format!("Assertion '{}' failed", test.source),
+                Err(err) => format!("Assertion '{}' failed: {err}", test.source),
+            };
             errors.push(ValidationError {
                 message,
                 line: Some(doc.node_line(node)),

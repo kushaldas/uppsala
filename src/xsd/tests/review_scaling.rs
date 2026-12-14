@@ -1,5 +1,5 @@
-//! Count retained entries after schema construction. Timing is deliberately
-//! absent from the assertions. These checks cover storage, not peak memory.
+//! Count component visits, resolver builds and retained entries separately.
+//! Timing and peak memory are outside these deterministic checks.
 
 use super::{complex_cache, extension_chain_schema, parse, XsdValidator};
 use std::fmt::Write;
@@ -127,4 +127,106 @@ fn review_unused_substitution_chains_have_linear_storage() {
         samples.iter().all(|(direct, stored)| *stored <= 2 * direct),
         "unused chain (direct edges, retained memberships): {samples:?}"
     );
+}
+
+fn build(body: &str) -> XsdValidator {
+    let source = format!(
+        "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' xmlns:p='urn:q'>{body}</xs:schema>"
+    );
+    XsdValidator::from_schema(&parse(&source).unwrap()).unwrap()
+}
+
+#[test]
+fn review_r19_queue_once_per_distinct_model() {
+    use crate::xsd::constraints::MODEL_WORK;
+    for n in [8, 16, 32] {
+        let members: String = (0..n)
+            .map(|i| format!("<xs:element name='m{i}' substitutionGroup='h'/>"))
+            .collect();
+        for width in [0, n] {
+            let children: String = (0..width)
+                .map(|i| format!("<xs:element name='a{i}' type='xs:int' minOccurs='0'/>"))
+                .collect();
+            let model = format!("<xs:sequence>{children}</xs:sequence>");
+            let named = format!(
+                "<xs:complexType name='T'>{model}</xs:complexType><xs:element name='h' type='T'/>"
+            );
+            let inline = format!(
+                "<xs:element name='h'><xs:complexType>{model}</xs:complexType></xs:element>"
+            );
+            for head in [named, inline] {
+                MODEL_WORK.set((0, 0));
+                let v = build(&format!("{head}{members}"));
+                assert_eq!(v.elements.len(), n + 1);
+                assert!(v.substitution_groups.is_empty());
+                assert_eq!(MODEL_WORK.get(), (1, width), "n={n} {head}");
+                if width > 0 {
+                    for _ in 0..2 {
+                        assert!(v
+                            .validate(&parse("<m0><a0>7</a0></m0>").unwrap())
+                            .is_empty());
+                        assert!(!v
+                            .validate(&parse("<m0><a0>bad</a0></m0>").unwrap())
+                            .is_empty());
+                    }
+                }
+            }
+        }
+        let distinct: String = (0..n)
+            .map(|i| format!("<xs:element name='r{i}'><xs:complexType/></xs:element>"))
+            .collect();
+        MODEL_WORK.set((0, 0));
+        let _v = build(&distinct);
+        assert_eq!(MODEL_WORK.get(), (n, 0));
+    }
+}
+
+#[test]
+fn review_r19_one_environment_per_schema_literal() {
+    use crate::namespace::RESOLVER_BUILDS;
+    for n in [8, 16, 32] {
+        let templates = ["<xs:element name='r' type='xs:string' default='WORDS'/>",
+            "<xs:element name='r' type='xs:string' fixed='WORDS'/>",
+            "<xs:simpleType name='T'><xs:restriction><xs:simpleType><xs:restriction base='xs:string'>
+            <xs:enumeration value='WORDS'/></xs:restriction></xs:simpleType></xs:restriction></xs:simpleType>"];
+        for template in templates {
+            let cost = |words: &str| {
+                RESOLVER_BUILDS.set(0);
+                let _v = build(&template.replace("WORDS", words));
+                RESOLVER_BUILDS.get()
+            };
+            assert!(cost(&"word ".repeat(n)) <= cost("") + 1, "{template} n={n}");
+        }
+    }
+}
+
+#[test]
+fn review_r19_list_resolvers_across_assessments() {
+    use crate::namespace::RESOLVER_BUILDS;
+    for n in [8, 16, 32] {
+        let words = "p:x ".repeat(n);
+        for (assertion, key, phases) in [
+            ("", "", 1),
+            ("<xs:assert test='@a = @a'/>", "", 2),
+            (
+                "",
+                "<xs:key name='k'><xs:selector xpath='.'/><xs:field xpath='@a'/></xs:key>",
+                2,
+            ),
+        ] {
+            let v = build(&format!("<xs:simpleType name='L'><xs:list itemType='xs:QName'/></xs:simpleType>
+                <xs:element name='r'><xs:complexType><xs:attribute name='a' type='L' default='{words}'/>
+                {assertion}</xs:complexType>{key}</xs:element>"));
+            for (attr, bound) in [(String::new(), 0), (format!("a='{words}'"), phases)] {
+                let xml = format!("<r xmlns:p='urn:shadow' {attr}/>");
+                let doc = parse(&xml).unwrap();
+                for _ in 0..2 {
+                    RESOLVER_BUILDS.set(0);
+                    let errors = v.validate(&doc);
+                    assert!(errors.is_empty(), "{errors:?}");
+                    assert_eq!(RESOLVER_BUILDS.get(), bound, "{xml} {assertion} {key}");
+                }
+            }
+        }
+    }
 }

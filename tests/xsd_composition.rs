@@ -1486,3 +1486,28 @@ fn imported_group_members_keep_the_authors_namespace() {
 fn review_chameleon_group_members_keep_the_authors_namespace() {
     check_group_owners(true);
 }
+
+#[test]
+fn review_r19_imported_notation_uses_expanded_names() {
+    let dir = mkdir_unique("notation");
+    fs::write(
+        dir.join("images.xsd"),
+        "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' targetNamespace='urn:images'>
+        <xs:notation name='gif' system='image.gif'/></xs:schema>",
+    )
+    .unwrap();
+    let schema = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+        <xs:import namespace='urn:images' schemaLocation='images.xsd'/>
+        <xs:simpleType name='T'><xs:restriction base='xs:NOTATION'>
+        <xs:enumeration xmlns:t='urn:images' value='t:gif'/></xs:restriction></xs:simpleType>
+        <xs:element name='r'><xs:complexType><xs:attribute name='fmt' type='T'/></xs:complexType></xs:element>
+        </xs:schema>";
+    let validator = XsdValidator::from_schema_with_base_path(&parse(schema).unwrap(), Some(&dir));
+    fs::remove_dir_all(dir).unwrap();
+    let v = validator.unwrap();
+    for (ns, valid) in [("urn:images", true), ("urn:other", false)] {
+        let xml = format!("<r xmlns:q='{ns}' fmt='q:gif'/>");
+        let errors = v.validate(&parse(&xml).unwrap());
+        assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
+    }
+}

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use crate::dom::{Document, NodeId, NodeKind};
 use crate::error::{XmlError, XmlResult};
-use crate::namespace::build_resolver_for_node;
+use crate::namespace::{build_resolver_for_node, NamespaceResolver};
 
 use super::types::{
     AttributeDecl, AttributeGroupDef, AttributeWildcard, BuiltInType, ComplexTypeDef, ContentModel,
@@ -59,13 +59,12 @@ fn schema_value(
     value: &str,
     is_fixed: bool,
 ) -> super::types::ValueConstraint {
+    let resolver = std::cell::LazyCell::new(|| build_resolver_for_node(doc, node));
     super::types::ValueConstraint {
         is_fixed,
         text: value.to_string(),
-        qnames: value
-            .split(crate::parser::is_xml_whitespace)
-            .filter(|token| !token.is_empty())
-            .map(|token| resolve_qname(doc, node, token, "value constraint").ok())
+        qnames: crate::parser::xml_tokens(value)
+            .map(|token| resolve_in_scope(&resolver, token, "value constraint").ok())
             .collect(),
     }
 }
@@ -118,7 +117,7 @@ pub(super) fn parse_element_decl(
     let (block_ext, block_rst) = if let Some(block) = elem.schema_attribute("block") {
         let mut ext = false;
         let mut rst = false;
-        for token in block.split_whitespace() {
+        for token in crate::parser::xml_tokens(block) {
             match token {
                 "extension" => ext = true,
                 "restriction" => rst = true,
@@ -185,17 +184,12 @@ pub(super) fn parse_element_decl(
     let blocks = |key, default, token| {
         elem.schema_attribute(key)
             .or_else(|| schema.and_then(|s| s.schema_attribute(default)))
-            .is_some_and(|s| {
-                s.split_ascii_whitespace()
-                    .any(|t| t == "#all" || t == token)
-            })
+            .is_some_and(|s| crate::parser::xml_tokens(s).any(|t| t == "#all" || t == token))
     };
-    let substitution_heads = elem
-        .schema_attribute("substitutionGroup")
-        .unwrap_or("")
-        .split_ascii_whitespace()
-        .map(|head| resolve_qname(doc, node, head, "substitutionGroup"))
-        .collect::<XmlResult<Vec<_>>>()?;
+    let substitution_heads =
+        crate::parser::xml_tokens(elem.schema_attribute("substitutionGroup").unwrap_or(""))
+            .map(|head| resolve_qname(doc, node, head, "substitutionGroup"))
+            .collect::<XmlResult<Vec<_>>>()?;
     let inherit_head_type = !substitution_heads.is_empty()
         && elem.schema_attribute("type").is_none()
         && matches!(type_ref, TypeRef::BuiltIn(BuiltInType::AnyType));
@@ -350,14 +344,21 @@ pub(super) fn resolve_qname(
     qname: &str,
     attr_name: &str,
 ) -> XmlResult<(Option<String>, String)> {
-    let trimmed = qname.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    resolve_in_scope(&build_resolver_for_node(doc, node), qname, attr_name)
+}
+
+fn resolve_in_scope(
+    resolver: &NamespaceResolver<'_>,
+    qname: &str,
+    attr_name: &str,
+) -> XmlResult<(Option<String>, String)> {
+    let trimmed = qname.trim_matches(crate::parser::is_xml_whitespace);
     if trimmed.is_empty() {
         return Err(XmlError::validation(format!(
             "Empty {} QName '{}'",
             attr_name, qname
         )));
     }
-    let resolver = build_resolver_for_node(doc, node);
     if let Some(colon) = trimmed.find(':') {
         let prefix = &trimmed[..colon];
         let local = &trimmed[colon + 1..];
@@ -594,7 +595,7 @@ pub(super) fn parse_complex_type(
     let (block_ext, block_rst) = if let Some(block) = elem.schema_attribute("block") {
         let mut ext = false;
         let mut rst = false;
-        for token in block.split_whitespace() {
+        for token in crate::parser::xml_tokens(block) {
             match token {
                 "extension" => ext = true,
                 "restriction" => rst = true,
@@ -878,11 +879,8 @@ pub(super) fn parse_complex_type(
                 .schema_attribute("finalDefault")
         })
         .unwrap_or("");
-    let prohibits = |method| {
-        final_set
-            .split_ascii_whitespace()
-            .any(|t| t == "#all" || t == method)
-    };
+    let prohibits =
+        |method| crate::parser::xml_tokens(final_set).any(|t| t == "#all" || t == method);
     Ok(TypeDef::Complex(ComplexTypeDef {
         final_extension: prohibits("extension"),
         final_restriction: prohibits("restriction"),
@@ -923,7 +921,7 @@ pub(super) fn parse_any_attribute(
         // Not excludes absent names. AnyExcept allows absent names.
         let mut exclude_local = false;
         let mut excluded = Vec::new();
-        for token in list.split_ascii_whitespace() {
+        for token in crate::parser::xml_tokens(list) {
             match token {
                 "##local" => exclude_local = true,
                 "##targetNamespace" => match target_ns {
@@ -947,7 +945,7 @@ pub(super) fn parse_any_attribute(
             Some(ns_list) => {
                 // Space-separated list of URIs, possibly with ##local and ##targetNamespace
                 let mut uris = Vec::new();
-                for part in ns_list.split_whitespace() {
+                for part in crate::parser::xml_tokens(ns_list) {
                     match part {
                         "##local" => uris.push("##local".to_string()),
                         "##targetNamespace" => {
@@ -1382,9 +1380,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
         })
         .unwrap_or("");
     let blocks = |method| {
-        final_set
-            .split_ascii_whitespace()
-            .any(|token| token == "#all" || token == method)
+        crate::parser::xml_tokens(final_set).any(|token| token == "#all" || token == method)
     };
     let mut item_type = None;
     let mut inline_item = None;
@@ -1400,7 +1396,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
             if child_elem.name.local_name == "union" {
                 let mut members = Vec::new();
                 if let Some(names) = child_elem.schema_attribute("memberTypes") {
-                    for qname in names.split_ascii_whitespace() {
+                    for qname in crate::parser::xml_tokens(names) {
                         members.push(resolve_type_name(doc, child, qname, "memberTypes")?);
                     }
                 }

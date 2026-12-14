@@ -17,6 +17,7 @@
 //!   `div`, `mod`, `|`
 
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use crate::dom::{Document, NodeId, NodeKind};
@@ -33,6 +34,18 @@ pub enum XPathValue {
     Number(f64),
     /// A string value.
     String(String),
+}
+
+/// XPath 1.0 §4.4 permits a decimal Number and an optional minus.
+/// Exclude exponents, plus signs and special float spellings before parsing.
+fn xpath_number(text: &str) -> f64 {
+    let text = text.trim_matches(crate::parser::is_xml_whitespace);
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+        text.parse().unwrap_or(f64::NAN)
+    } else {
+        f64::NAN
+    }
 }
 
 impl XPathValue {
@@ -57,11 +70,8 @@ impl XPathValue {
                     0.0
                 }
             }
-            XPathValue::String(s) => s.trim().parse::<f64>().unwrap_or(f64::NAN),
-            XPathValue::NodeSet(_) => {
-                let s = self.to_string_value(doc);
-                s.trim().parse::<f64>().unwrap_or(f64::NAN)
-            }
+            XPathValue::String(s) => xpath_number(s),
+            XPathValue::NodeSet(_) => xpath_number(&self.to_string_value(doc)),
         }
     }
 
@@ -465,12 +475,7 @@ impl CompiledXPath {
                 }
                 Expr::Or(a, b)
                 | Expr::And(a, b)
-                | Expr::Eq(a, b)
-                | Expr::NotEq(a, b)
-                | Expr::Lt(a, b)
-                | Expr::Gt(a, b)
-                | Expr::LtEq(a, b)
-                | Expr::GtEq(a, b)
+                | Expr::Compare(_, a, b)
                 | Expr::Add(a, b)
                 | Expr::Sub(a, b)
                 | Expr::Mul(a, b) => {
@@ -494,7 +499,7 @@ impl CompiledXPath {
         doc: &Document<'_>,
         node: NodeId,
         namespaces: &HashMap<String, String>,
-        compare_nodes: Option<&NodeComparison<'_>>,
+        compare_nodes: &NodeComparison<'_>,
     ) -> XmlResult<bool> {
         let budget = EvalBudget::new(DEFAULT_MAX_XPATH_NODE_VISITS);
         let ctx = EvalContext {
@@ -507,7 +512,7 @@ impl CompiledXPath {
             vars: &NoVariables,
             funcs: &NoFunctions,
             budget: &budget,
-            compare_nodes,
+            compare_nodes: Some(compare_nodes),
         };
         evaluate_expr(&self.ast, &ctx).map(|v| v.to_boolean())
     }
@@ -937,14 +942,7 @@ fn matches_steps(
 /// uncertain fall back to the full-context selection path.
 fn predicate_is_per_node(expr: &Expr) -> bool {
     let boolean_typed = match expr {
-        Expr::Eq(..)
-        | Expr::NotEq(..)
-        | Expr::Lt(..)
-        | Expr::Gt(..)
-        | Expr::LtEq(..)
-        | Expr::GtEq(..)
-        | Expr::And(..)
-        | Expr::Or(..) => true,
+        Expr::Compare(..) | Expr::And(..) | Expr::Or(..) => true,
         Expr::FunctionCall(name, _) => matches!(
             name.as_str(),
             "not" | "true" | "false" | "boolean" | "contains" | "starts-with" | "lang"
@@ -968,12 +966,7 @@ fn expr_uses_position_or_last(expr: &Expr) -> bool {
         Expr::Union(a, b)
         | Expr::Or(a, b)
         | Expr::And(a, b)
-        | Expr::Eq(a, b)
-        | Expr::NotEq(a, b)
-        | Expr::Lt(a, b)
-        | Expr::Gt(a, b)
-        | Expr::LtEq(a, b)
-        | Expr::GtEq(a, b)
+        | Expr::Compare(_, a, b)
         | Expr::Add(a, b)
         | Expr::Sub(a, b)
         | Expr::Mul(a, b)
@@ -1296,12 +1289,7 @@ enum Expr {
     // Binary operators
     Or(Box<Expr>, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
-    Eq(Box<Expr>, Box<Expr>),
-    NotEq(Box<Expr>, Box<Expr>),
-    Lt(Box<Expr>, Box<Expr>),
-    Gt(Box<Expr>, Box<Expr>),
-    LtEq(Box<Expr>, Box<Expr>),
-    GtEq(Box<Expr>, Box<Expr>),
+    Compare(Comparison, Box<Expr>, Box<Expr>),
     Add(Box<Expr>, Box<Expr>),
     Sub(Box<Expr>, Box<Expr>),
     Mul(Box<Expr>, Box<Expr>),
@@ -1351,12 +1339,7 @@ impl Expr {
                 Expr::Union(l, r)
                 | Expr::Or(l, r)
                 | Expr::And(l, r)
-                | Expr::Eq(l, r)
-                | Expr::NotEq(l, r)
-                | Expr::Lt(l, r)
-                | Expr::Gt(l, r)
-                | Expr::LtEq(l, r)
-                | Expr::GtEq(l, r)
+                | Expr::Compare(_, l, r)
                 | Expr::Add(l, r)
                 | Expr::Sub(l, r)
                 | Expr::Mul(l, r)
@@ -1570,21 +1553,15 @@ impl<'a> XPathParser<'a> {
         let mut left = self.parse_relational_expr()?;
         let mut chain_depth = 0;
         loop {
-            match self.peek() {
-                Some(Token::Eq) => {
-                    self.advance();
-                    self.charge_binary_chain(&mut chain_depth)?;
-                    let right = self.parse_relational_expr()?;
-                    left = Expr::Eq(Box::new(left), Box::new(right));
-                }
-                Some(Token::NotEq) => {
-                    self.advance();
-                    self.charge_binary_chain(&mut chain_depth)?;
-                    let right = self.parse_relational_expr()?;
-                    left = Expr::NotEq(Box::new(left), Box::new(right));
-                }
+            let op = match self.peek() {
+                Some(Token::Eq) => Comparison::Eq,
+                Some(Token::NotEq) => Comparison::Ne,
                 _ => break,
-            }
+            };
+            self.advance();
+            self.charge_binary_chain(&mut chain_depth)?;
+            let right = self.parse_relational_expr()?;
+            left = Expr::Compare(op, Box::new(left), Box::new(right));
         }
         Ok(left)
     }
@@ -1593,33 +1570,17 @@ impl<'a> XPathParser<'a> {
         let mut left = self.parse_additive_expr()?;
         let mut chain_depth = 0;
         loop {
-            match self.peek() {
-                Some(Token::Lt) => {
-                    self.advance();
-                    self.charge_binary_chain(&mut chain_depth)?;
-                    let right = self.parse_additive_expr()?;
-                    left = Expr::Lt(Box::new(left), Box::new(right));
-                }
-                Some(Token::Gt) => {
-                    self.advance();
-                    self.charge_binary_chain(&mut chain_depth)?;
-                    let right = self.parse_additive_expr()?;
-                    left = Expr::Gt(Box::new(left), Box::new(right));
-                }
-                Some(Token::LtEq) => {
-                    self.advance();
-                    self.charge_binary_chain(&mut chain_depth)?;
-                    let right = self.parse_additive_expr()?;
-                    left = Expr::LtEq(Box::new(left), Box::new(right));
-                }
-                Some(Token::GtEq) => {
-                    self.advance();
-                    self.charge_binary_chain(&mut chain_depth)?;
-                    let right = self.parse_additive_expr()?;
-                    left = Expr::GtEq(Box::new(left), Box::new(right));
-                }
+            let op = match self.peek() {
+                Some(Token::Lt) => Comparison::Lt,
+                Some(Token::Gt) => Comparison::Gt,
+                Some(Token::LtEq) => Comparison::Le,
+                Some(Token::GtEq) => Comparison::Ge,
                 _ => break,
-            }
+            };
+            self.advance();
+            self.charge_binary_chain(&mut chain_depth)?;
+            let right = self.parse_additive_expr()?;
+            left = Expr::Compare(op, Box::new(left), Box::new(right));
         }
         Ok(left)
     }
@@ -1925,12 +1886,53 @@ fn parse_axis_name(name: &str) -> XmlResult<Axis> {
 
 // ─── XPath Evaluator ───────────────────────────────────
 
-/// Schema assertions may supply assessed values for node comparisons.
-/// A missing second node denotes a scalar operand. Return None to use
-/// lexical comparison, including for unassessed nodes. Errors must survive
-/// negation and other expressions surrounding the comparison.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Comparison {
+    pub(crate) fn equality(self) -> bool {
+        matches!(self, Self::Eq | Self::Ne)
+    }
+
+    fn reversed(self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+            _ => self,
+        }
+    }
+
+    /// An unordered pair (NaN) satisfies only inequality.
+    pub(crate) fn matches(self, order: Option<Ordering>) -> bool {
+        match self {
+            Self::Eq => order == Some(Ordering::Equal),
+            Self::Ne => order != Some(Ordering::Equal),
+            Self::Lt => order == Some(Ordering::Less),
+            Self::Gt => order == Some(Ordering::Greater),
+            Self::Le => order.is_some_and(Ordering::is_le),
+            Self::Ge => order.is_some_and(Ordering::is_ge),
+        }
+    }
+}
+
+pub(crate) enum Peer<'a> {
+    Node(NodeId),
+    Scalar(&'a XPathValue),
+}
+
+/// XSD comparisons also atomize unassessed operands. The node is always
+/// on the left, with the relation reversed if necessary.
 pub(crate) type NodeComparison<'a> =
-    dyn Fn(NodeId, Option<NodeId>, bool, &EvalBudget) -> XmlResult<Option<bool>> + 'a;
+    dyn Fn(NodeId, Peer<'_>, Comparison, &EvalBudget) -> XmlResult<bool> + 'a;
 
 struct EvalContext<'a, 'b> {
     compare_nodes: Option<&'a NodeComparison<'a>>,
@@ -2019,32 +2021,10 @@ fn evaluate_expr(expr: &Expr, ctx: &EvalContext) -> XmlResult<XPathValue> {
             let r = evaluate_expr(right, ctx)?.to_boolean();
             Ok(XPathValue::Boolean(r))
         }
-        Expr::Eq(left, right) | Expr::NotEq(left, right) => {
+        Expr::Compare(op, left, right) => {
             let l = evaluate_expr(left, ctx)?;
             let r = evaluate_expr(right, ctx)?;
-            charge_comparison(&l, &r, ctx)?;
-            let unequal = matches!(expr, Expr::NotEq(..));
-            Ok(XPathValue::Boolean(xpath_compare(&l, &r, unequal, ctx)?))
-        }
-        Expr::Lt(left, right) => {
-            let l = evaluate_expr(left, ctx)?.to_number(ctx.doc);
-            let r = evaluate_expr(right, ctx)?.to_number(ctx.doc);
-            Ok(XPathValue::Boolean(l < r))
-        }
-        Expr::Gt(left, right) => {
-            let l = evaluate_expr(left, ctx)?.to_number(ctx.doc);
-            let r = evaluate_expr(right, ctx)?.to_number(ctx.doc);
-            Ok(XPathValue::Boolean(l > r))
-        }
-        Expr::LtEq(left, right) => {
-            let l = evaluate_expr(left, ctx)?.to_number(ctx.doc);
-            let r = evaluate_expr(right, ctx)?.to_number(ctx.doc);
-            Ok(XPathValue::Boolean(l <= r))
-        }
-        Expr::GtEq(left, right) => {
-            let l = evaluate_expr(left, ctx)?.to_number(ctx.doc);
-            let r = evaluate_expr(right, ctx)?.to_number(ctx.doc);
-            Ok(XPathValue::Boolean(l >= r))
+            Ok(XPathValue::Boolean(xpath_compare(&l, &r, *op, ctx)?))
         }
         Expr::Add(left, right) => {
             let l = evaluate_expr(left, ctx)?.to_number(ctx.doc);
@@ -2093,92 +2073,76 @@ fn evaluate_expr(expr: &Expr, ctx: &EvalContext) -> XmlResult<XPathValue> {
     }
 }
 
-/// Charge the evaluation budget for an `=`/`!=` comparison.
-///
-/// Node-set comparison is an O(n*m) cartesian scan over string-values, and that
-/// work is not otherwise charged (the budget only covers node-set *building*).
-/// Without this, `(/r/a) = (/r/b)` over disjoint-valued sets built via cheap
-/// child-axis paths runs for minutes while staying under the node-visit cap.
-///
-/// Only node-set work is charged, matching the actual number of string-value
-/// scans the comparison performs:
-/// - node-set vs node-set: `n * m`
-/// - node-set vs scalar: `n` (the scalar is converted once, then scanned against
-///   each node)
-/// - scalar vs scalar: `0` (no node visits — e.g. `1 = 1` must not consume budget,
-///   otherwise it would fail under a zero budget despite touching no nodes)
-///
-/// The operands are matched on their enum variants rather than via
-/// `as_node_set().len()`, because that helper returns an empty slice for *both* a
-/// scalar and an empty node-set. An empty node-set short-circuits the comparison
-/// with zero scans, so it must charge `0`, not be billed as a 1-wide scalar.
-fn charge_comparison(left: &XPathValue, right: &XPathValue, ctx: &EvalContext) -> XmlResult<()> {
-    let cost = match (left, right) {
-        (XPathValue::NodeSet(a), XPathValue::NodeSet(b)) => a.len().saturating_mul(b.len()),
-        (XPathValue::NodeSet(ns), _) | (_, XPathValue::NodeSet(ns)) => ns.len(),
-        _ => 0,
-    };
-    ctx.budget.charge(cost)
-}
-
-/// XPath equality comparison (handles node-set vs string/number/boolean).
+/// XPath 1.0 §3.4. Charge each visited pair before comparison, so an
+/// early match and an empty sequence do not pay for a Cartesian product.
+/// The assertion callback charges additional pairs after atomization.
 fn xpath_compare(
     left: &XPathValue,
     right: &XPathValue,
-    unequal: bool,
+    op: Comparison,
     ctx: &EvalContext<'_, '_>,
 ) -> XmlResult<bool> {
     use XPathValue::*;
     let doc = ctx.doc;
-    // Both = and != are existential. Negating the final result loses
-    // empty sets and sets containing both equal and unequal pairs.
-    let equal = match (left, right) {
+    match (left, right) {
         (NodeSet(ls), NodeSet(rs)) => {
             for &a in ls {
                 let mut lexical = None;
                 for &b in rs {
-                    let typed = match ctx.compare_nodes {
-                        Some(compare) => compare(a, Some(b), unequal, ctx.budget)?,
-                        None => None,
-                    };
-                    if typed.unwrap_or_else(|| {
+                    ctx.budget.charge(1)?;
+                    let matched = if let Some(compare) = ctx.compare_nodes {
+                        compare(a, Peer::Node(b), op, ctx.budget)?
+                    } else {
                         let lhs = lexical.get_or_insert_with(|| string_value_of_node(doc, a));
-                        unequal != (*lhs == string_value_of_node(doc, b))
-                    }) {
+                        let rhs = string_value_of_node(doc, b);
+                        if op.equality() {
+                            op.matches(Some(lhs.as_str().cmp(&rhs)))
+                        } else {
+                            op.matches(xpath_number(lhs).partial_cmp(&xpath_number(&rhs)))
+                        }
+                    };
+                    if matched {
                         return Ok(true);
                     }
                 }
             }
-            return Ok(false);
+            Ok(false)
         }
-        // XPath 1.0 converts the entire node set to a boolean.
-        (Boolean(_), _) | (_, Boolean(_)) => left.to_boolean() == right.to_boolean(),
+        // Public XPath converts the entire set to a boolean, including for ordering.
+        (Boolean(_), NodeSet(_)) | (NodeSet(_), Boolean(_)) if ctx.compare_nodes.is_none() => {
+            Ok(op.matches(left.to_boolean().partial_cmp(&right.to_boolean())))
+        }
         (NodeSet(ns), other) | (other, NodeSet(ns)) => {
+            let op = if matches!(left, NodeSet(_)) {
+                op
+            } else {
+                op.reversed()
+            };
+            let number = std::cell::LazyCell::new(|| other.to_number(doc));
             for &a in ns {
-                if let Some(compare) = ctx.compare_nodes {
-                    if let Some(matched) = compare(a, None, unequal, ctx.budget)? {
-                        if matched {
-                            return Ok(true);
-                        }
-                        continue;
-                    }
-                }
-                let value = string_value_of_node(doc, a);
-                let equal = match other {
-                    Number(n) => value.trim().parse::<f64>() == Ok(*n),
-                    String(s) => value == *s,
-                    _ => unreachable!(),
+                ctx.budget.charge(1)?;
+                let matched = if let Some(compare) = ctx.compare_nodes {
+                    compare(a, Peer::Scalar(other), op, ctx.budget)?
+                } else {
+                    let value = string_value_of_node(doc, a);
+                    let order = match other {
+                        String(s) if op.equality() => Some(value.cmp(s)),
+                        _ => xpath_number(&value).partial_cmp(&number),
+                    };
+                    op.matches(order)
                 };
-                if equal != unequal {
+                if matched {
                     return Ok(true);
                 }
             }
-            return Ok(false);
+            Ok(false)
         }
-        (String(a), String(b)) => a == b,
-        _ => left.to_number(doc) == right.to_number(doc),
-    };
-    Ok(unequal != equal)
+        (Boolean(_), _) | (_, Boolean(_)) if op.equality() => {
+            Ok(op.matches(left.to_boolean().partial_cmp(&right.to_boolean())))
+        }
+        (String(a), String(b)) if op.equality() => Ok(op.matches(Some(a.cmp(b)))),
+        _ => Ok(op.matches(left.to_number(doc).partial_cmp(&right.to_number(doc)))),
+    }
 }
 
 /// Is `step` the `descendant-or-self::node()` step the parser injects for
@@ -2995,7 +2959,7 @@ fn evaluate_function(name: &str, args: &[Expr], ctx: &EvalContext) -> XmlResult<
             } else {
                 evaluate_expr(&args[0], ctx)?.to_string_value(ctx.doc)
             };
-            let normalized: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            let normalized: String = crate::parser::xml_tokens(&s).collect::<Vec<_>>().join(" ");
             Ok(XPathValue::String(normalized))
         }
         "translate" => {
@@ -3037,12 +3001,9 @@ fn evaluate_function(name: &str, args: &[Expr], ctx: &EvalContext) -> XmlResult<
         }
         "number" => {
             if args.is_empty() {
-                Ok(XPathValue::Number(
-                    string_value_of_node(ctx.doc, ctx.node)
-                        .trim()
-                        .parse::<f64>()
-                        .unwrap_or(f64::NAN),
-                ))
+                Ok(XPathValue::Number(xpath_number(&string_value_of_node(
+                    ctx.doc, ctx.node,
+                ))))
             } else {
                 let val = evaluate_expr(&args[0], ctx)?;
                 Ok(XPathValue::Number(val.to_number(ctx.doc)))
@@ -3056,7 +3017,7 @@ fn evaluate_function(name: &str, args: &[Expr], ctx: &EvalContext) -> XmlResult<
             let mut total = 0.0f64;
             for &node in val.as_node_set() {
                 let sv = string_value_of_node(ctx.doc, node);
-                total += sv.trim().parse::<f64>().unwrap_or(f64::NAN);
+                total += xpath_number(&sv);
             }
             Ok(XPathValue::Number(total))
         }
@@ -3085,8 +3046,19 @@ fn evaluate_function(name: &str, args: &[Expr], ctx: &EvalContext) -> XmlResult<
             if args.len() != 1 {
                 return Err(XmlError::xpath("id() takes exactly 1 argument"));
             }
-            let val = evaluate_expr(&args[0], ctx)?.to_string_value(ctx.doc);
-            let ids: Vec<&str> = val.split_whitespace().collect();
+            // §4.1 takes the union of the IDs from each node's string value.
+            let mut ids = HashSet::new();
+            let mut add =
+                |value: &str| ids.extend(crate::parser::xml_tokens(value).map(str::to_owned));
+            match evaluate_expr(&args[0], ctx)? {
+                XPathValue::NodeSet(nodes) => {
+                    for node in nodes {
+                        ctx.budget.charge(1)?;
+                        add(&string_value_of_node(ctx.doc, node));
+                    }
+                }
+                scalar => add(&scalar.to_string_value(ctx.doc)),
+            }
             if ids.is_empty() {
                 return Ok(XPathValue::NodeSet(Vec::new()));
             }
@@ -3138,7 +3110,7 @@ fn node_lang_matches(doc: &Document<'_>, node: NodeId, target: &str) -> bool {
 fn collect_elements_with_id(
     doc: &Document<'_>,
     node: NodeId,
-    ids: &[&str],
+    ids: &HashSet<String>,
     result: &mut Vec<NodeId>,
     budget: &EvalBudget,
 ) -> XmlResult<()> {
@@ -3149,7 +3121,7 @@ fn collect_elements_with_id(
         if let Some(NodeKind::Element(e)) = doc.node_kind(current) {
             for attr in &e.attributes {
                 if (&*attr.name.local_name == "id" || &*attr.name.local_name == "ID")
-                    && ids.contains(&&*attr.value)
+                    && ids.contains(attr.value.as_ref())
                 {
                     result.push(current);
                     break;

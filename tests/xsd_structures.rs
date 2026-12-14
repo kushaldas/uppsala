@@ -781,3 +781,73 @@ fn restriction_cannot_use_an_unresolved_attribute_as_a_type() {
     check(&format!("{global}{schema}"), &[("<r code='42'/>", true)]);
     assert!(build(&schema).is_err());
 }
+
+#[test]
+fn review_r19_complex_base_is_never_a_simple_restriction() {
+    for (open, close) in [
+        ("<xs:simpleType name='T'>", "</xs:simpleType>"),
+        (
+            "<xs:element name='r'><xs:simpleType>",
+            "</xs:simpleType></xs:element>",
+        ),
+    ] {
+        let schema = format!("{open}<xs:restriction base='xs:anyType'/>{close}");
+        let err = build(&schema).err().expect("complex base").to_string();
+        assert!(
+            err.contains("anyType") && err.contains("simpleType"),
+            "{err}"
+        );
+    }
+    check("<xs:element name='r'><xs:simpleType><xs:restriction base='T'/></xs:simpleType></xs:element>
+           <xs:simpleType name='T'><xs:restriction base='xs:int'/></xs:simpleType>",
+          &[("<r>7</r>", true), ("<r>bad</r>", false)]);
+}
+
+#[test]
+fn review_r19_wildcard_namespace_tokens() {
+    for sep in ["\u{a0}", "\u{2003}"] {
+        let whole = format!("urn:a{sep}urn:b");
+        for (attr, include) in [("namespace", true), ("notNamespace", false)] {
+            for (model, content) in [
+                (format!("<xs:sequence><xs:any {attr}='{whole}' processContents='skip'/></xs:sequence>"), "><p:x/></r>"),
+                (format!("<xs:anyAttribute {attr}='{whole}' processContents='skip'/>"), " p:x='1'/>")] {
+                let v = build(&format!("<xs:element name='r'><xs:complexType>{model}</xs:complexType></xs:element>")).unwrap();
+                for uri in [&whole[..], "urn:a", "urn:b"] {
+                    let xml = format!("<r xmlns:p='{uri}'{content}");
+                    let errors = v.validate(&parse(&xml).unwrap());
+                    assert_eq!(errors.is_empty(), (uri == whole) == include, "{model} {xml} {errors:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn review_r19_notation_requires_a_declaration() {
+    let restriction = "<xs:simpleType name='T'><xs:restriction base='xs:NOTATION'>
+        <xs:enumeration value='gif'/></xs:restriction></xs:simpleType>";
+    let err = build(restriction)
+        .err()
+        .expect("undeclared notation")
+        .to_string();
+    assert!(err.contains("NOTATION") && err.contains("gif"), "{err}");
+    check(&format!("{restriction}<xs:notation name='gif' public='image/gif'/>
+        <xs:element name='r'><xs:complexType><xs:attribute name='fmt' type='T'/></xs:complexType></xs:element>"),
+        &[("<r fmt='gif'/>", true), ("<r fmt='png'/>", false)]);
+}
+
+#[test]
+fn review_r19_notation_requires_enumeration_for_assessment() {
+    check("<xs:notation name='gif' public='image/gif'/>
+        <xs:element name='r'><xs:complexType><xs:attribute name='fmt' type='xs:NOTATION'/></xs:complexType></xs:element>",
+        &[("<r/>", true), ("<r fmt='gif'/>", false)]);
+}
+
+#[test]
+fn review_r19_enumerated_notation_list_uses_item_bindings() {
+    check("<xs:notation name='gif' public='image/gif'/>
+        <xs:simpleType name='T'><xs:restriction base='xs:NOTATION'><xs:enumeration value='gif'/></xs:restriction></xs:simpleType>
+        <xs:simpleType name='L'><xs:list itemType='T'/></xs:simpleType>
+        <xs:element name='r'><xs:complexType><xs:attribute name='a' type='L' fixed='gif gif'/></xs:complexType></xs:element>",
+        &[("<r a='gif gif'/>", true), ("<r xmlns:p='urn:p' a='gif p:gif'/>", false)]);
+}

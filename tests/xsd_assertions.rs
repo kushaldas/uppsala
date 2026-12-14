@@ -305,3 +305,45 @@ fn assertions_promote_numeric_pairs_without_rounding_decimal_pairs() {
         );
     }
 }
+
+#[test]
+fn review_r19_list_comparisons_atomize_both_operands() {
+    check(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:simpleType name="L"><xs:list itemType="xs:int"/></xs:simpleType>
+        <xs:element name="r"><xs:complexType>
+        <xs:attribute name="a" type="L"/><xs:attribute name="b" type="L"/>
+        <xs:assert test="@a > @b and @b &lt; @a and @a >= 10 and 10 &lt;= @a and @a = 1 and 1 != @a"/>
+        </xs:complexType></xs:element></xs:schema>"#,
+        &[
+            ("<r a='01 10' b='12 2'/>", true),
+            ("<r a='' b='2'/>", false),
+            ("<r a='01 10' b='10'/>", false),
+        ],
+    );
+}
+
+#[test]
+fn review_r19_incomparable_ordering_survives_negation() {
+    check(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="r"><xs:complexType>
+        <xs:attribute name="a" type="xs:string"/><xs:attribute name="b" type="xs:int"/>
+        <xs:assert test="not(@a > @b)"/>
+        </xs:complexType></xs:element></xs:schema>"#,
+        &[("<r a='1' b='2'/>", false), ("<r b='2'/>", true)],
+    );
+}
+
+#[test]
+fn review_r19_list_against_untyped_text() {
+    check(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:simpleType name="L"><xs:list itemType="xs:int"/></xs:simpleType>
+        <xs:element name="r"><xs:complexType mixed="true">
+        <xs:attribute name="a" type="L"/>
+        <xs:assert test="@a > text() and text() &lt; @a"/>
+        </xs:complexType></xs:element></xs:schema>"#,
+        &[("<r a='0 10'>2</r>", true), ("<r a='0 10'>10</r>", false)],
+    );
+}

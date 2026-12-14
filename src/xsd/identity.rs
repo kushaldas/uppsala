@@ -75,6 +75,8 @@ impl XsdValidator {
             fixed: supplied,
             ..
         } = context;
+        let resolver = std::cell::LazyCell::new(|| build_resolver_for_node(doc, node));
+        let context = context.with_resolver(&resolver);
         if let Some(members) = union {
             let selected = |token: &str, context: ValueContext<'_>| {
                 let ty = self.validate_union(token, members, doc, context, &mut Vec::new())?;
@@ -85,7 +87,7 @@ impl XsdValidator {
                 return selected(&normalized, context);
             }
             let mut keys = Vec::new();
-            for (index, token) in normalized.split_ascii_whitespace().enumerate() {
+            for (index, token) in crate::parser::xml_tokens(&normalized).enumerate() {
                 keys.extend(selected(
                     token,
                     ValueContext {
@@ -114,7 +116,7 @@ impl XsdValidator {
                         let (ns, local) = value.qnames.get(index)?.as_ref()?;
                         return Some(AtomicKey::Name(notation, ns.clone(), local.clone()));
                     }
-                    let resolver = build_resolver_for_node(doc, node);
+                    let resolver = context.resolver?.get();
                     let (ns, local) = match token.split_once(':') {
                         Some((prefix, local)) => (Some(resolver.resolve(prefix)?), local),
                         None => (resolver.resolve_default(), token),
@@ -150,9 +152,7 @@ impl XsdValidator {
             })
         };
         Some(if item.is_some() {
-            normalized
-                .split(crate::parser::is_xml_whitespace)
-                .filter(|s| !s.is_empty())
+            crate::parser::xml_tokens(&normalized)
                 .enumerate()
                 .map(atomic)
                 .collect::<Option<Vec<_>>>()?
@@ -334,22 +334,14 @@ impl XsdValidator {
                     if let Some(value) = element.supplied.as_deref() {
                         self.typed_value(
                             doc,
-                            ValueContext {
-                                node: owner,
-                                fixed: Some(value),
-                                item: 0,
-                            },
+                            ValueContext::new(owner, Some(value)),
                             &value.text,
                             kind,
                         )
                     } else {
                         self.typed_value(
                             doc,
-                            ValueContext {
-                                node: owner,
-                                fixed: None,
-                                item: 0,
-                            },
+                            ValueContext::new(owner, None),
                             &doc.text_content_deep(owner),
                             kind,
                         )
@@ -374,16 +366,7 @@ impl XsdValidator {
                     if let Some(kind) = decl.and_then(|d| {
                         self.simple_value_kind(&d.type_ref, self.resolve_type(&d.type_ref))
                     }) {
-                        self.typed_value(
-                            doc,
-                            ValueContext {
-                                node: owner,
-                                fixed: supplied,
-                                item: 0,
-                            },
-                            value,
-                            &kind,
-                        )
+                        self.typed_value(doc, ValueContext::new(owner, supplied), value, &kind)
                     } else {
                         Some(vec![AtomicKey::Text(value.to_string())])
                     }

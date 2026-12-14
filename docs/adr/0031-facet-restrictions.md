@@ -86,9 +86,9 @@ and [double section 3.3.5.2](https://www.w3.org/TR/xmlschema11-2/#double).
 Both simple and complex values in `float018_1917/float018_1917.i` and
 `double018_1956/double018_1956.i` must be `+INF` and validate under 1.1.
 
-Four schemas marked valid violate the following constraints. Require each
+Six schemas marked valid violate the following constraints. Require each
 original constructor diagnostic, then correct exactly one occurrence in
-memory and check the same instance and catalog verdict. Report these four
+memory and check the same instance and catalog verdict. Report these six
 separately. Never count them as unmodified passes or offline skips.
 
 | Microsoft group and instance | Original schema defect | Additional instance check |
@@ -97,6 +97,16 @@ separately. Never count them as unmodified passes or offline skips.
 | `NMTOKENS_minLength001_1464/NMTOKENS_minLength001_1464.v` | A zero minimum weakens the inherited minimum of one. | Restore one. The single token passes. |
 | `NMTOKENS_minLength004_1467/NMTOKENS_minLength004_1467.v` | Same zero minimum with a maximum of two. | Restore one and keep the maximum. The single token passes. |
 | `NMTOKENS_maxLength001_1468/NMTOKENS_maxLength001_1468.i` | A zero maximum contradicts the inherited minimum. | Retain zero and restrict a fresh list of NMTOKEN. The single token must fail maxLength. |
+| `positiveInteger_maxExclusive001_1834/positiveInteger_maxExclusive001_1834.i` | maxExclusive 1 equals the inherited minimum. Use nonNegativeInteger. | 1 must fail maxExclusive 1. |
+| `positiveInteger_maxExclusive002_1835/positiveInteger_maxExclusive002_1835.i` | Same invalid endpoint and correction. | 5 must fail maxExclusive 1. |
+
+[Datatypes section 3.4.25](https://www.w3.org/TR/xmlschema11-2/#positiveInteger)
+gives positiveInteger a minimum of 1.
+[Section 4.3.8.4](https://www.w3.org/TR/xmlschema11-2/#rf-maxExclusive)
+clause 3 requires maxExclusive to exceed that inherited minimum.
+Both original schemas must fail construction with an invalid maxExclusive
+facet restriction. The in-memory correction preserves the endpoint and
+admits zero, as checked by `review_r19_xsts_positive_integer_max_exclusive`.
 
 The NMTOKENS decisions follow [section 3.4.5.1](https://www.w3.org/TR/xmlschema11-2/#NMTOKENS)
 and [section 4.3.2.4](https://www.w3.org/TR/xmlschema11-2/#rf-minLength).

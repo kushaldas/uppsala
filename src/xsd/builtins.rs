@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 
 use crate::dom::{Document, NodeId};
 use crate::error::ValidationError;
-use crate::namespace::build_resolver_for_node;
+use crate::namespace::{build_resolver_for_node, NamespaceResolver};
 use crate::xsd_regex::XsdRegex;
 
 use super::datetime::{
@@ -39,6 +39,27 @@ pub(super) fn unsigned_lexical(text: &str) -> &str {
     text.strip_prefix('-')
         .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b == b'0'))
         .unwrap_or(text)
+}
+
+/// Datatypes §§3.4.13–25. The same inclusive limits constrain both
+/// instance values and the opposite endpoint of a derived restriction.
+pub(super) fn integer_bounds(bt: &BuiltInType) -> (Option<&'static str>, Option<&'static str>) {
+    use BuiltInType::*;
+    match bt {
+        Long => (Some("-9223372036854775808"), Some("9223372036854775807")),
+        Int => (Some("-2147483648"), Some("2147483647")),
+        Short => (Some("-32768"), Some("32767")),
+        Byte => (Some("-128"), Some("127")),
+        UnsignedLong => (Some("0"), Some("18446744073709551615")),
+        UnsignedInt => (Some("0"), Some("4294967295")),
+        UnsignedShort => (Some("0"), Some("65535")),
+        UnsignedByte => (Some("0"), Some("255")),
+        NonNegativeInteger => (Some("0"), None),
+        PositiveInteger => (Some("1"), None),
+        NonPositiveInteger => (None, Some("0")),
+        NegativeInteger => (None, Some("-1")),
+        _ => (None, None),
+    }
 }
 
 /// Whether a type carries an XSD timezone/fractional-second lexical form whose
@@ -212,7 +233,10 @@ fn normalize_year(year: &str, seconds: i64) -> (Cow<'_, str>, i64) {
 
 /// A timezone-less value is ordered relative to a timezoned one only
 /// if its entire possible UTC interval is strictly on one side.
-fn compare_temporal_instants(left: &TemporalInstant, right: &TemporalInstant) -> Option<Ordering> {
+pub(super) fn compare_temporal_instants(
+    left: &TemporalInstant,
+    right: &TemporalInstant,
+) -> Option<Ordering> {
     let compare = |offset| {
         let (year, seconds) = normalize_year(&left.year, left.seconds + offset);
         compare_values(&year, &right.year)
@@ -418,6 +442,20 @@ pub(crate) fn apply_whitespace_normalization<'a>(
     }
 }
 
+/// Expose a value-local lazy resolver without tying the context to the
+/// lifetime of the source document or the particular initializer closure.
+pub(super) trait ValueResolver {
+    fn get(&self) -> &NamespaceResolver<'_>;
+}
+
+impl<'a, F: FnOnce() -> NamespaceResolver<'a>> ValueResolver
+    for std::cell::LazyCell<NamespaceResolver<'a>, F>
+{
+    fn get(&self) -> &NamespaceResolver<'_> {
+        self
+    }
+}
+
 /// Diagnostics always refer to the instance node. Supplied fixed values
 /// use the schema declaration's namespace bindings, including for list items.
 #[derive(Clone, Copy)]
@@ -425,9 +463,28 @@ pub(super) struct ValueContext<'a> {
     pub(super) node: NodeId,
     pub(super) fixed: Option<&'a ValueConstraint>,
     pub(super) item: usize,
+    // A list lends its lazy namespace environment to item facets, union
+    // trials and recursive atomization. No cache outlives the value.
+    pub(super) resolver: Option<&'a dyn ValueResolver>,
 }
 
-impl ValueContext<'_> {
+impl<'a> ValueContext<'a> {
+    pub(super) fn new(node: NodeId, fixed: Option<&'a ValueConstraint>) -> Self {
+        Self {
+            node,
+            fixed,
+            item: 0,
+            resolver: None,
+        }
+    }
+
+    pub(super) fn with_resolver(self, resolver: &'a dyn ValueResolver) -> Self {
+        Self {
+            resolver: self.resolver.or(Some(resolver)),
+            ..self
+        }
+    }
+
     /// Resolve a prefix for lexical validation and QName length facets.
     /// A failed schema lookup must never fall back to instance bindings.
     fn namespace_length(self, doc: &Document, prefix: &str) -> Option<usize> {
@@ -435,7 +492,13 @@ impl ValueContext<'_> {
             let (ns, _) = fixed.qnames.get(self.item)?.as_ref()?;
             return Some(ns.as_ref().map_or(0, |uri| uri.chars().count()));
         }
-        let resolver = build_resolver_for_node(doc, self.node);
+        let local;
+        let resolver = if let Some(cache) = self.resolver {
+            cache.get()
+        } else {
+            local = build_resolver_for_node(doc, self.node);
+            &local
+        };
         if prefix.is_empty() {
             Some(
                 resolver
@@ -445,6 +508,19 @@ impl ValueContext<'_> {
         } else {
             resolver.resolve(prefix).map(|uri| uri.chars().count())
         }
+    }
+}
+
+/// XSD 1.1 double lexical mapping, also used to cast untyped XPath operands.
+pub(super) fn parse_double(text: &str) -> Option<f64> {
+    if matches!(text, "INF" | "+INF" | "-INF" | "NaN")
+        || text
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'))
+    {
+        text.parse().ok()
+    } else {
+        None
     }
 }
 
@@ -531,12 +607,7 @@ pub(super) fn validate_builtin_value(
         // Datatypes §§3.3.4.2 and 3.3.5.2. Rust accepts additional
         // spellings of infinity and NaN. Only delegate ordinary numerals.
         BuiltInType::Float | BuiltInType::Double => {
-            let valid = matches!(text, "INF" | "+INF" | "-INF" | "NaN")
-                || (text
-                    .bytes()
-                    .all(|c| matches!(c, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'))
-                    && text.parse::<f64>().is_ok());
-            if !valid {
+            if parse_double(text).is_none() {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid float/double", text),
                     line: Some(doc.node_line(node)),
@@ -544,122 +615,29 @@ pub(super) fn validate_builtin_value(
                 });
             }
         }
-        BuiltInType::Integer => {
-            if text.parse::<i128>().is_err() {
+        BuiltInType::Integer
+        | BuiltInType::Long
+        | BuiltInType::Int
+        | BuiltInType::Short
+        | BuiltInType::Byte
+        | BuiltInType::NonNegativeInteger
+        | BuiltInType::PositiveInteger
+        | BuiltInType::NonPositiveInteger
+        | BuiltInType::NegativeInteger
+        | BuiltInType::UnsignedLong
+        | BuiltInType::UnsignedInt
+        | BuiltInType::UnsignedShort
+        | BuiltInType::UnsignedByte => {
+            let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+            let (min, max) = integer_bounds(bt);
+            if digits.is_empty()
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+                || min.is_some_and(|lo| compare_values(text, lo).is_lt())
+                || max.is_some_and(|hi| compare_values(text, hi).is_gt())
+            {
+                let name = super::XsdValidator::builtin_type_name(bt).trim_start_matches("xs:");
                 errors.push(ValidationError {
-                    message: format!("'{}' is not a valid integer", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::Long => {
-            if text.parse::<i64>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid long", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::Int => {
-            if text.parse::<i32>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid int", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::Short => {
-            if text.parse::<i16>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid short", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::Byte => {
-            if text.parse::<i8>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid byte", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::NonNegativeInteger => match text.parse::<i128>() {
-            Ok(n) if n >= 0 => {}
-            _ => {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid nonNegativeInteger", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        },
-        BuiltInType::PositiveInteger => match text.parse::<i128>() {
-            Ok(n) if n > 0 => {}
-            _ => {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid positiveInteger", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        },
-        BuiltInType::NonPositiveInteger => match text.parse::<i128>() {
-            Ok(n) if n <= 0 => {}
-            _ => {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid nonPositiveInteger", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        },
-        BuiltInType::NegativeInteger => match text.parse::<i128>() {
-            Ok(n) if n < 0 => {}
-            _ => {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid negativeInteger", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        },
-        BuiltInType::UnsignedLong => {
-            if unsigned_lexical(text).parse::<u64>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid unsignedLong", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::UnsignedInt => {
-            if unsigned_lexical(text).parse::<u32>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid unsignedInt", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::UnsignedShort => {
-            if unsigned_lexical(text).parse::<u16>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid unsignedShort", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::UnsignedByte => {
-            if unsigned_lexical(text).parse::<u8>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid unsignedByte", text),
+                    message: format!("'{text}' is not a valid {name}"),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
@@ -791,15 +769,13 @@ pub(super) fn validate_builtin_value(
                 }
             }
         }
-        BuiltInType::NOTATION => {
-            if !is_valid_ncname(text) {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid NOTATION value", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
+        // Datatypes §3.3.19. Only enumerated restrictions can validate
+        // values. Their lexical mapping is checked as QName.
+        BuiltInType::NOTATION => errors.push(ValidationError {
+            message: "NOTATION requires an enumeration".into(),
+            line: Some(doc.node_line(node)),
+            column: Some(doc.node_column(node)),
+        }),
         BuiltInType::ENTITY => {
             if !is_valid_ncname(text) {
                 errors.push(ValidationError {
@@ -893,7 +869,6 @@ pub(super) fn validate_builtin_value(
             }
         }
         // MS tests: QName001/004/005/007/008/010/011
-        // Note: NOTATION is handled above (validates as NCName, not full QName).
         BuiltInType::QName => {
             if !crate::writer::is_valid_xml_qname(text) {
                 errors.push(ValidationError {
@@ -978,7 +953,7 @@ pub(super) fn type_aware_length(
     Some(match base_type {
         BuiltInType::HexBinary => return hex_binary_length(text),
         BuiltInType::Base64Binary => return base64_binary_length(text),
-        BuiltInType::QName => {
+        BuiltInType::QName | BuiltInType::NOTATION => {
             let trimmed = text.trim_matches(crate::parser::is_xml_whitespace);
             let (prefix, local) = trimmed.split_once(':').unwrap_or(("", trimmed));
             context.namespace_length(doc, prefix)? + local.chars().count()

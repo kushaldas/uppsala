@@ -79,6 +79,13 @@ impl<'a> Rules<'a> {
                 fixed: false,
             });
         }
+        let (min, max) = super::builtins::integer_bounds(base);
+        let inclusive = |text| Bound {
+            text,
+            inclusive: true,
+        };
+        self.lower = self.lower.or_else(|| min.map(inclusive));
+        self.upper = self.upper.or_else(|| max.map(inclusive));
         for (i, step) in facets.steps.iter().enumerate() {
             let end = facets.steps.get(i + 1).map_or(facets.len(), |s| s.start);
             let fixed = |name: &str| step.fixed.iter().any(|f| f == name);
@@ -272,11 +279,7 @@ fn bound_validator<'a>(
             text,
             base,
             doc,
-            ValueContext {
-                node,
-                fixed: None,
-                item: 0,
-            },
+            ValueContext::new(node, None),
             &mut errors,
             false,
         );
@@ -356,8 +359,29 @@ impl XsdValidator {
             &st.facets,
             &st.base,
             |start, name, value| {
+                // QName syntax and prefix binding were checked during resolution.
+                // Declaration lookup needs the complete composed symbol space.
+                if st.base == BuiltInType::NOTATION
+                    && !st.is_list
+                    && st.union_members.is_none()
+                    && !value
+                        .qnames
+                        .first()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|q| self.notations.contains(q))
+                {
+                    return Err(XmlError::validation(format!(
+                        "Undeclared NOTATION '{}' in enumeration facet",
+                        value.text
+                    )));
+                }
                 let base = prefix.get_or_insert_with(|| {
                     let mut b = st.clone();
+                    // The enumeration literal itself is the one exception
+                    // to the enumeration prerequisite (Datatypes §3.3.19).
+                    if b.base == BuiltInType::NOTATION {
+                        b.base = BuiltInType::QName;
+                    }
                     b.facets.values.clear();
                     b
                 });
@@ -370,11 +394,7 @@ impl XsdValidator {
                     &value.text,
                     base,
                     doc,
-                    ValueContext {
-                        node,
-                        fixed: Some(value),
-                        item: 0,
-                    },
+                    ValueContext::new(node, Some(value)),
                     &mut errors,
                 );
                 if errors.is_empty() {
