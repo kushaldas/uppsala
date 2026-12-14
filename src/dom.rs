@@ -3470,42 +3470,30 @@ impl<'a> Document<'a> {
     /// Collect all text content of this node and its descendants (depth-first).
     pub fn text_content_deep(&self, id: NodeId) -> String {
         let mut buf = String::new();
-        match &self.storage {
-            DocStorage::Compact(t) => {
-                if id.0 < t.nodes.len() {
-                    self.collect_text_compact(t, id.0, &mut buf);
-                }
-            }
-            DocStorage::Mutable(_) => {
-                self.collect_text(id, &mut buf);
+        for node in self.subtree_iter(id) {
+            if let Some(text) = self.text_content(node) {
+                buf.push_str(text);
             }
         }
         buf
     }
 
-    fn collect_text_compact(&self, t: &CompactTree<'a>, idx: usize, buf: &mut String) {
-        let n = t.nodes[idx];
-        if n.kind == KIND_TEXT || n.kind == KIND_CDATA {
-            buf.push_str(t.text_str(n, self.input));
-        } else {
-            let mut child = n.first_child;
-            while child != IDX_NONE {
-                self.collect_text_compact(t, child as usize, buf);
-                child = t.nodes[child as usize].next_sibling;
+    /// Preorder including the root. Parent links let us visit arbitrarily
+    /// deep subtrees without recursion or a stack of pending siblings.
+    pub(crate) fn subtree_iter(&self, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(Some(root), move |&node| {
+            if let Some(child) = self.first_child(node) {
+                return Some(child);
             }
-        }
-    }
-
-    fn collect_text(&self, id: NodeId, buf: &mut String) {
-        match self.node_kind(id) {
-            Some(NodeKind::Text(t)) => buf.push_str(t),
-            Some(NodeKind::CData(t)) => buf.push_str(t),
-            _ => {
-                for child in self.children_iter(id) {
-                    self.collect_text(child, buf);
+            let mut current = node;
+            while current != root {
+                if let Some(sibling) = self.next_sibling(current) {
+                    return Some(sibling);
                 }
+                current = self.parent(current)?;
             }
-        }
+            None
+        })
     }
 
     // ─── Tree mutation ───
@@ -4003,21 +3991,7 @@ impl<'a> Document<'a> {
 
     /// Depth-first pre-order traversal of descendants (not including the node itself).
     pub fn descendants(&self, id: NodeId) -> Vec<NodeId> {
-        let mut result = Vec::new();
-        // Iterative pre-order walk using the zero-allocation child iterator:
-        // the previous recursive `collect_descendants` allocated a `Vec` per
-        // node (children()), which dominated wide-tree traversal cost.
-        let mut stack = Vec::new();
-        for child in self.children_iter(id).rev() {
-            stack.push(child);
-        }
-        while let Some(current) = stack.pop() {
-            result.push(current);
-            for child in self.children_iter(current).rev() {
-                stack.push(child);
-            }
-        }
-        result
+        self.subtree_iter(id).skip(1).collect()
     }
 
     // ─── Serialization ───

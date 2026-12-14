@@ -2493,36 +2493,11 @@ fn walk_descendants(
     doc: &Document<'_>,
     root: NodeId,
     include_self: bool,
-    mut visit: impl FnMut(NodeId) -> XmlResult<()>,
+    visit: impl FnMut(NodeId) -> XmlResult<()>,
 ) -> XmlResult<()> {
-    if include_self {
-        visit(root)?;
-    }
-    let mut cur = match doc.first_child(root) {
-        Some(c) => c,
-        None => return Ok(()),
-    };
-    loop {
-        visit(cur)?;
-        // Descend first: pre-order means a node's subtree comes right after it.
-        if let Some(c) = doc.first_child(cur) {
-            cur = c;
-            continue;
-        }
-        // Leaf reached: move to the next sibling, or climb until an ancestor
-        // (strictly below `root`) has one. Reaching `root` means every
-        // descendant has been visited.
-        loop {
-            if let Some(s) = doc.next_sibling(cur) {
-                cur = s;
-                break;
-            }
-            match doc.parent(cur) {
-                Some(p) if p != root => cur = p,
-                _ => return Ok(()),
-            }
-        }
-    }
+    doc.subtree_iter(root)
+        .skip(usize::from(!include_self))
+        .try_for_each(visit)
 }
 
 fn apply_predicate(

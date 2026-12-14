@@ -228,3 +228,80 @@ fn assertion_context_element_uses_its_assessed_simple_content() {
         &[("<r>01.0</r>", true), ("<r n='2'>1.00</r>", false)],
     );
 }
+
+/// Skipped subtrees still contribute their full string value to XPath.
+#[test]
+fn assertions_read_deep_skipped_descendants_in_order() {
+    use uppsala::{Document, QName};
+    let schema = parse(
+        "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+        <xs:element name='r'><xs:complexType>
+          <xs:sequence><xs:any processContents='skip' maxOccurs='unbounded'/></xs:sequence>
+          <xs:assert test=\"string(x) = 'abc' and string(.) = 'abcd'\"/>
+        </xs:complexType></xs:element></xs:schema>",
+    )
+    .unwrap();
+    let v = XsdValidator::from_schema(&schema).unwrap();
+    // Build bottom-up to keep the cost of checking for ancestor cycles linear.
+    let mut doc = Document::new();
+    let mut nested = doc.create_cdata("b");
+    for _ in 0..8192 {
+        let parent = doc.create_element(QName::local("n"));
+        doc.append_child(parent, nested);
+        nested = parent;
+    }
+    let root = doc.create_element(QName::local("r"));
+    doc.append_child(doc.root(), root);
+    let x = doc.create_element(QName::local("x"));
+    doc.append_child(root, x);
+    let a = doc.create_text("a");
+    let c = doc.create_text("c");
+    for child in [a, nested, c] {
+        doc.append_child(x, child);
+    }
+    let y = doc.create_element(QName::local("y"));
+    doc.append_child(root, y);
+    let d = doc.create_text("d");
+    doc.append_child(y, d);
+    // Give the traversal a fixed stack budget independent of the test runner.
+    let errors = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || v.validate(&doc))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn assertions_promote_numeric_pairs_without_rounding_decimal_pairs() {
+    for (a, b, left, right, equal) in [
+        ("int", "double", "1", "1.0", true),
+        ("float", "decimal", "16777216", "16777217", true),
+        ("double", "float", "16777217", "16777216", false),
+        ("float", "double", "0.1", "0.1", false),
+        ("float", "double", "INF", "INF", true),
+        ("double", "double", "NaN", "NaN", false),
+        (
+            "decimal",
+            "integer",
+            "9007199254740993",
+            "9007199254740992",
+            false,
+        ),
+    ] {
+        let schema = format!(
+            "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+          <xs:element name='r'><xs:complexType>
+            <xs:attribute name='a' type='xs:{a}'/><xs:attribute name='b' type='xs:{b}'/>
+            <xs:assert test='@a = @b and not(@b != @a)'/>
+          </xs:complexType></xs:element></xs:schema>"
+        );
+        let xml = format!("<r a='{left}' b='{right}'/>");
+        check(&schema, &[(&xml, equal)]);
+        check(
+            &schema.replace("@a = @b and not(@b != @a)", "@a != @b and not(@b = @a)"),
+            &[(&xml, !equal)],
+        );
+    }
+}

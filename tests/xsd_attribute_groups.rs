@@ -113,3 +113,87 @@ fn an_entire_cycle_waits_for_its_external_dependencies() {
     check(&v, "<r code='a'/>", true);
     check(&v, "<r/>", false);
 }
+
+// XSD 1.1 Part 1 sections 3.4.2.5 and 3.6.2.2
+const GROUPS: &str = "<xs:attributeGroup name='A'><xs:anyAttribute namespace='urn:a' processContents='skip'/></xs:attributeGroup>
+<xs:attributeGroup name='B'><xs:anyAttribute namespace='urn:b' processContents='skip'/></xs:attributeGroup>
+<xs:attributeGroup name='C'><xs:anyAttribute namespace='##any' processContents='skip'/></xs:attributeGroup>
+<xs:attributeGroup name='S'><xs:anyAttribute namespace='##any' processContents='strict'/></xs:attributeGroup>";
+
+fn wildcard_type(body: &str) -> XsdValidator {
+    let xml = schema(&format!(
+        "{GROUPS}<xs:complexType name='Base'/>
+        <xs:element name='r'><xs:complexType>{body}</xs:complexType></xs:element>"
+    ));
+    XsdValidator::from_schema(&parse(&xml).unwrap()).unwrap()
+}
+
+fn wild(body: &str, valid: bool) {
+    check(&wildcard_type(body), "<r xmlns:b='urn:b' b:x='1'/>", valid);
+}
+
+#[test]
+fn empty_intersection_stays_empty() {
+    wild(
+        "<xs:attributeGroup ref='A'/><xs:attributeGroup ref='B'/>",
+        false,
+    );
+    wild(
+        "<xs:attributeGroup ref='A'/><xs:attributeGroup ref='B'/><xs:attributeGroup ref='C'/>",
+        false,
+    );
+}
+
+#[test]
+fn precedence_first_referenced_wildcard() {
+    wild(
+        "<xs:attributeGroup ref='S'/><xs:attributeGroup ref='C'/>",
+        false,
+    );
+    wild(
+        "<xs:attributeGroup ref='C'/><xs:attributeGroup ref='S'/>",
+        true,
+    );
+}
+
+#[test]
+fn precedence_local_wildcard() {
+    wild(
+        "<xs:attributeGroup ref='C'/><xs:anyAttribute processContents='strict'/>",
+        false,
+    );
+    wild(
+        "<xs:attributeGroup ref='S'/><xs:anyAttribute processContents='skip'/>",
+        true,
+    );
+}
+
+#[test]
+fn extension_intersects_group_and_local_wildcards() {
+    let attrs = "<xs:attributeGroup ref='A'/><xs:anyAttribute processContents='skip'/>";
+    wild(attrs, false);
+    let derived = format!(
+        "<xs:complexContent><xs:extension base='Base'>{attrs}</xs:extension></xs:complexContent>"
+    );
+    let v = wildcard_type(&derived);
+    check(&v, "<r xmlns:a='urn:a' a:x='1'/>", true);
+    check(&v, "<r xmlns:b='urn:b' b:x='1'/>", false);
+}
+
+#[test]
+fn default_group_and_local_wildcard_use_the_same_intersection_in_derivations() {
+    for content in [
+        "<xs:anyAttribute processContents='skip'/>",
+        "<xs:complexContent><xs:restriction base='xs:anyType'>
+           <xs:anyAttribute processContents='skip'/></xs:restriction></xs:complexContent>",
+        "<xs:simpleContent><xs:extension base='xs:string'>
+           <xs:anyAttribute processContents='skip'/></xs:extension></xs:simpleContent>",
+    ] {
+        let xml=format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' defaultAttributes='G'>
+           <xs:attributeGroup name='G'><xs:anyAttribute namespace='urn:a' processContents='strict'/></xs:attributeGroup>
+           <xs:element name='r'><xs:complexType>{content}</xs:complexType></xs:element></xs:schema>");
+        let v = XsdValidator::from_schema(&parse(&xml).unwrap()).unwrap();
+        check(&v, "<r xmlns:a='urn:a' a:x='1'/>", true);
+        check(&v, "<r xmlns:b='urn:b' b:x='1'/>", false);
+    }
+}

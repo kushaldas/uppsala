@@ -192,6 +192,33 @@ fn ids_and_references_are_checked_at_the_validation_root() {
     );
 }
 
+/// XSD 1.1 Part 1 §§3.3.4.5 and 3.17.5.2. The same ID content
+/// identifies a parent element only when that parent is in scope.
+#[test]
+fn root_id_and_list_items_need_an_owner_in_the_validation_scope() {
+    for (ty, value) in [("xs:ID", "a"), ("Keys", "a b")] {
+        let validator = build(&format!(
+            "<xs:simpleType name='Keys'><xs:list itemType='xs:ID'/></xs:simpleType>
+             <xs:element name='key' type='{ty}'/>
+             <xs:element name='owner'><xs:complexType><xs:sequence>
+               <xs:element ref='key'/>
+             </xs:sequence></xs:complexType></xs:element>"
+        ))
+        .unwrap();
+        let key = format!("<key>{value}</key>");
+        let errors = validator.validate(&parse(&key).unwrap());
+        let messages: Vec<_> = errors.into_iter().map(|e| e.message).collect();
+        let expected: Vec<_> = value
+            .split_whitespace()
+            .map(|v| format!("ID/IDREF '{v}' has no matching ID binding"))
+            .collect();
+        assert_eq!(messages, expected);
+        let owner = format!("<owner>{key}</owner>");
+        let errors = validator.validate(&parse(&owner).unwrap());
+        assert!(errors.is_empty(), "{owner}: {errors:?}");
+    }
+}
+
 #[test]
 fn supplied_ids_and_references_participate_in_the_table() {
     check(
@@ -623,6 +650,134 @@ fn fixed_token_and_id_values_collapse_schema_and_instance_whitespace() {
                 "<r><token>Jo hn</token><id>John</id><ref>John</ref></r>",
                 false,
             ),
+            // The ID and reference agree, but violate their fixed values.
+            (
+                "<r><token>John</token><id>Jane</id><ref>Jane</ref></r>",
+                false,
+            ),
         ],
     );
+}
+
+#[test]
+fn extensions_cannot_replace_inherited_attribute_uses() {
+    let base = "<xs:attributeGroup name='A'><xs:attribute name='x' type='xs:int' use='required'/></xs:attributeGroup>
+        <xs:complexType name='Base'><xs:attributeGroup ref='A'/></xs:complexType>
+        <xs:complexType name='Mid'><xs:complexContent><xs:extension base='Base'/></xs:complexContent></xs:complexType>";
+    for inline in [false, true] {
+        let schema = |usage: &str| {
+            let name = if inline { "" } else { "name='Derived'" };
+            let ty = format!(
+                "<xs:complexType {name}><xs:complexContent><xs:extension base='Mid'>
+                {usage}</xs:extension></xs:complexContent></xs:complexType>"
+            );
+            if inline {
+                format!("{base}<xs:element name='r'>{ty}</xs:element>")
+            } else {
+                format!("{base}{ty}<xs:element name='r' type='Derived'/>")
+            }
+        };
+        check(
+            &schema("<xs:attributeGroup ref='A'/>"),
+            &[
+                ("<r x='2'/>", true),
+                ("<r/>", false),
+                ("<r x='text'/>", false),
+            ],
+        );
+        for usage in [
+            "<xs:attribute name='x' type='xs:string'/>",
+            "<xs:attribute name='x' type='xs:int' use='required'/>",
+        ] {
+            assert!(build(&schema(usage)).is_err(), "inline={inline}, {usage}");
+        }
+    }
+}
+
+#[test]
+fn anonymous_list_and_union_alternatives_use_their_derivation_base() {
+    let alternative = |base: &str, body: &str| {
+        format!(
+            "<xs:element name='r' type='xs:{base}'>
+                <xs:alternative><xs:simpleType>{body}</xs:simpleType></xs:alternative>
+            </xs:element>"
+        )
+    };
+    for body in [
+        "<xs:list itemType='xs:int'/>",
+        "<xs:union memberTypes='xs:int xs:boolean'/>",
+    ] {
+        assert!(build(&alternative("string", body)).is_err(), "{body}");
+        check(
+            &alternative("anySimpleType", body),
+            &[("<r>1</r>", true), ("<r>bad</r>", false)],
+        );
+    }
+    check(
+        &alternative(
+            "NMTOKENS",
+            "<xs:restriction base='xs:NMTOKENS'><xs:length value='2'/></xs:restriction>",
+        ),
+        &[("<r>a b</r>", true), ("<r>a</r>", false)],
+    );
+}
+
+fn restrict_attribute(declaration: &str) -> String {
+    format!("<xs:complexType name='B'><xs:attribute name='code' type='xs:int' use='required'/></xs:complexType>
+    <xs:complexType name='D'><xs:complexContent><xs:restriction base='B'>{declaration}</xs:restriction></xs:complexContent></xs:complexType>
+    <xs:element name='r' type='D'/>")
+}
+
+#[test]
+fn restriction_preserves_required_attribute() {
+    let control = restrict_attribute("<xs:attribute name='code' type='xs:short' use='required'/>");
+    check(&control, &[("<r code='1'/>", true), ("<r/>", false)]);
+    for usage in ["prohibited", "optional"] {
+        let illegal = restrict_attribute(&format!(
+            "<xs:attribute name='code' type='xs:int' use='{usage}'/>"
+        ));
+        assert!(build(&illegal).is_err(), "{illegal}");
+    }
+}
+
+#[test]
+fn restriction_cannot_broaden_type() {
+    let control = restrict_attribute("<xs:attribute name='code' type='xs:short' use='required'/>");
+    check(&control, &[("<r code='abc'/>", false)]);
+    for ty in ["xs:string", "xs:integer"] {
+        let illegal = restrict_attribute(&format!(
+            "<xs:attribute name='code' type='{ty}' use='required'/>"
+        ));
+        assert!(build(&illegal).is_err(), "{illegal}");
+    }
+}
+
+#[test]
+fn inline_restrictions_use_global_attribute_types_and_named_bases() {
+    let schema = "<xs:attribute name='code' type='xs:int'/>
+        <xs:attributeGroup name='G'><xs:attribute ref='code' use='required'/></xs:attributeGroup>
+        <xs:complexType name='B'><xs:attributeGroup ref='G'/></xs:complexType>
+        <xs:simpleType name='Small'><xs:restriction base='xs:short'/></xs:simpleType>
+        <xs:element name='r'><xs:complexType><xs:complexContent><xs:restriction base='B'>
+          <xs:attribute name='code' type='Small' use='required'/>
+        </xs:restriction></xs:complexContent></xs:complexType></xs:element>";
+    check(
+        schema,
+        &[("<r code='42'/>", true), ("<r code='40000'/>", false)],
+    );
+    assert!(build(&schema.replace("xs:short", "xs:string")).is_err());
+    let reverse = schema
+        .replace("ref='code'", "BASE_USE")
+        .replace("name='code' type='Small'", "ref='code'")
+        .replace("BASE_USE", "name='code' type='Small'");
+    assert!(build(&reverse).is_err());
+}
+
+#[test]
+fn restriction_cannot_use_an_unresolved_attribute_as_a_type() {
+    let schema = restrict_attribute("<xs:attribute ref='code' use='required'/>")
+        .replace("type='xs:int'", "type='xs:anySimpleType'");
+    let global = "<xs:attribute name='code' type='xs:int'/>";
+    check(&format!("{global}{schema}"), &[("<r code='42'/>", true)]);
+    assert!(build(&schema).is_err());
 }

@@ -10,9 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-use super::wildcard::{
-    intersect_namespace_constraints, stricter_process_contents, wildcard_allows_namespace,
-};
+use super::wildcard::{intersect_namespace_constraints, wildcard_allows_namespace};
 
 /// Type alias for substitution group maps: head element key -> vec of member element keys.
 pub(super) type SubstitutionGroupMap =
@@ -40,12 +38,6 @@ pub struct XsdValidator {
     pub(super) model_groups: HashMap<(Option<String>, String), ModelGroupDef>,
     /// Shared definitions for xs:key, xs:unique and xs:keyref references.
     pub(super) identities: HashMap<QNameKey, IdentityConstraint>,
-    /// Target namespace of the schema.
-    pub(super) target_namespace: Option<String>,
-    /// Schema-level blockDefault for extension.
-    pub(super) block_default_extension: bool,
-    /// Schema-level blockDefault for restriction.
-    pub(super) block_default_restriction: bool,
     /// Whether to enforce length/minLength/maxLength facets on QName and NOTATION types.
     /// NIST tests expect these to be ignored (Bug #4009), MS tests expect enforcement.
     /// Default: true (enforce).
@@ -245,21 +237,15 @@ pub(crate) struct AttributeWildcard {
 }
 
 impl AttributeWildcard {
-    /// Compute the intersection of two wildcards (used when merging attribute groups).
-    ///
-    /// Returns `None` if the intersection is empty (no namespace allowed by both).
-    /// The `processContents` of the result is the stricter of the two inputs.
-    pub(super) fn intersect(&self, other: &AttributeWildcard) -> Option<AttributeWildcard> {
-        let ns = intersect_namespace_constraints(
+    /// Section 3.6.2.2 keeps the local wildcard's processing mode, or the
+    /// first referenced group's mode when there is no local wildcard.
+    /// An empty intersection is still a constraint on subsequent groups.
+    pub(super) fn intersect_with(&mut self, other: &Self) {
+        self.namespace_constraint = intersect_namespace_constraints(
             &self.namespace_constraint,
             &other.namespace_constraint,
-        )?;
-        // processContents: use stricter of the two (strict > lax > skip)
-        let pc = stricter_process_contents(&self.process_contents, &other.process_contents);
-        Some(AttributeWildcard {
-            namespace_constraint: ns,
-            process_contents: pc,
-        })
+        )
+        .unwrap_or_else(|| NamespaceConstraint::List(Vec::new()));
     }
 }
 
@@ -896,12 +882,6 @@ pub(crate) struct ComplexTypeDef {
     /// Block constraint: blocks xsi:type substitution by these derivation methods.
     pub(super) block_extension: bool,
     pub(super) block_restriction: bool,
-    /// Unresolved model group reference (namespace, local_name) from xs:group ref.
-    /// Used to re-resolve after xs:redefine updates the group definition.
-    pub(super) group_ref: Option<ModelGroupRef>,
-    /// Unresolved attribute group references (namespace, local_name) from xs:attributeGroup ref.
-    /// Used to re-resolve after xs:redefine updates the attribute group definition.
-    pub(super) attribute_group_refs: Vec<(Option<String>, String)>,
     /// Precomputed inheritance-resolved validation cache (populated at build
     /// time). A `OnceLock` so it can be attached through the shared `Arc` of
     /// an inline type: every clone of that `Arc` then sees the same cache.

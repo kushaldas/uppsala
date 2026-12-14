@@ -3,14 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::dom::{Document, NodeId};
+use super::builder::SchemaSource;
 use crate::error::{XmlError, XmlResult};
 
-use super::parser::{parse_attribute_group_def, resolve_qname};
-use super::types::{
-    AttributeGroupDef, AttributeWildcard, NamespaceConstraint, QNameKey, XsdValidator,
-};
-use super::wildcard::intersect_namespace_constraints;
+use super::parser::{parse_attribute_group_def, resolve_component_ref};
+use super::types::{AttributeGroupDef, AttributeWildcard, QNameKey, XsdValidator};
 use super::{is_xs_element, SchemaAttributes};
 
 struct Definition {
@@ -21,52 +18,71 @@ struct Definition {
 /// Collect local declarations before expanding any references. This also
 /// makes groups available to model groups appearing earlier in the document.
 pub(super) fn build_attribute_groups(
-    doc: &Document,
-    schema: NodeId,
+    sources: &[SchemaSource<'_>],
     validator: &mut XsdValidator,
 ) -> XmlResult<()> {
     let mut definitions = HashMap::new();
     let mut order = Vec::new();
-    for node in doc.children_iter(schema) {
-        let Some(group) = doc
-            .element(node)
-            .filter(|e| is_xs_element(e) && e.name.local_name == "attributeGroup")
-        else {
-            continue;
-        };
-        let name = group
-            .schema_attribute("name")
-            .ok_or_else(|| XmlError::validation("Top-level attributeGroup requires a name"))?;
-        let key = (validator.target_namespace.clone(), name.to_string());
-        if definitions.contains_key(&key) || validator.attribute_groups.contains_key(&key) {
-            return Err(XmlError::validation(format!(
-                "Duplicate attributeGroup definition: {name}"
-            )));
-        }
-        let mut references = Vec::new();
-        for child in doc.children_iter(node) {
-            let Some(elem) = doc
-                .element(child)
-                .filter(|e| is_xs_element(e) && e.name.local_name == "attributeGroup")
-            else {
-                continue;
+    for source in sources {
+        let doc = source.doc;
+        for (node, replacement) in source.groups("attributeGroup") {
+            let group = doc.element(node).unwrap();
+            let name = group
+                .schema_attribute("name")
+                .ok_or_else(|| XmlError::validation("Top-level attributeGroup requires a name"))?;
+            let key = (source.target.clone(), name.to_string());
+            // A replacement's own reference denotes the previous version.
+            // NUL keeps saved versions outside the XML name space.
+            let original = if replacement {
+                let previous = definitions.remove(&key).ok_or_else(|| {
+                    XmlError::validation(format!(
+                        "Missing original attributeGroup '{name}' in redefine"
+                    ))
+                })?;
+                let saved = (source.target.clone(), format!("{name}\0{}", order.len()));
+                definitions.insert(saved.clone(), previous);
+                order.push(saved.clone());
+                Some(saved)
+            } else {
+                if definitions.contains_key(&key) {
+                    return Err(XmlError::validation(format!(
+                        "Duplicate attributeGroup definition: {name}"
+                    )));
+                }
+                order.push(key.clone());
+                None
             };
-            let reference = elem
-                .schema_attribute("ref")
-                .ok_or_else(|| XmlError::validation("Nested attributeGroup requires a ref"))?;
-            references.push(resolve_qname(doc, child, reference, "ref")?);
+            let mut references = Vec::new();
+            for child in doc.children_iter(node) {
+                let Some(elem) = doc
+                    .element(child)
+                    .filter(|e| is_xs_element(e) && e.name.local_name == "attributeGroup")
+                else {
+                    continue;
+                };
+                let reference = elem
+                    .schema_attribute("ref")
+                    .ok_or_else(|| XmlError::validation("Nested attributeGroup requires a ref"))?;
+                let mut dependency = resolve_component_ref(doc, child, reference, &source.target)?;
+                if let Some(saved) = &original {
+                    if dependency == key {
+                        dependency = saved.clone();
+                    }
+                }
+                references.push(dependency);
+            }
+            // Resolve wildcard tokens in the effective namespace, before
+            // intersecting with any referenced group's constraint.
+            let mut local =
+                parse_attribute_group_def(doc, node, &source.target, &validator.global_attributes)?;
+            if source.chameleon {
+                super::composition::chameleon_fixup_attribute_decls(
+                    &mut local.attributes,
+                    &source.target,
+                );
+            }
+            definitions.insert(key, Definition { local, references });
         }
-        // Supply no already-expanded groups. Every outgoing edge is
-        // evaluated below, including edges to imported definitions.
-        let local = parse_attribute_group_def(
-            doc,
-            node,
-            &validator.target_namespace,
-            &validator.global_attributes,
-            &HashMap::new(),
-        )?;
-        order.push(key.clone());
-        definitions.insert(key, Definition { local, references });
     }
 
     // Iterative Kosaraju traversal. Finish dependencies first and
@@ -152,11 +168,7 @@ pub(super) fn build_attribute_groups(
                 // §3.6.2.2 retains processContents from the local wildcard
                 // or the first referenced wildcard, in document order.
                 if let Some(current) = &mut wildcard {
-                    current.namespace_constraint = intersect_namespace_constraints(
-                        &current.namespace_constraint,
-                        &next.namespace_constraint,
-                    )
-                    .unwrap_or_else(|| NamespaceConstraint::List(Vec::new()));
+                    current.intersect_with(next);
                 } else {
                     wildcard = Some(next.clone());
                 }

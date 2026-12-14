@@ -1,13 +1,12 @@
 //! Wildcard namespace constraint operations.
 //!
 //! Provides functions for checking namespace membership against wildcard
-//! constraints, computing the intersection and union of namespace constraints,
-//! and determining the stricter of two processContents values.
+//! constraints, computing the intersection and union of namespace constraints.
 //!
 //! These are used by `AttributeWildcard` methods
 //! and by element wildcard validation in the validation module.
 
-use super::types::{NamespaceConstraint, ProcessContents};
+use super::types::NamespaceConstraint;
 
 /// Check if a namespace URI matches a wildcard namespace constraint.
 ///
@@ -42,21 +41,6 @@ pub(crate) fn wildcard_allows_namespace(
             None => true,
             Some(uri) => !excluded.iter().any(|u| u == uri),
         },
-    }
-}
-
-/// Return the stricter of two processContents values.
-///
-/// Ordering: Strict > Lax > Skip. Used when intersecting wildcards to
-/// ensure the most restrictive validation mode is preserved.
-pub(super) fn stricter_process_contents(
-    a: &ProcessContents,
-    b: &ProcessContents,
-) -> ProcessContents {
-    match (a, b) {
-        (ProcessContents::Strict, _) | (_, ProcessContents::Strict) => ProcessContents::Strict,
-        (ProcessContents::Lax, _) | (_, ProcessContents::Lax) => ProcessContents::Lax,
-        _ => ProcessContents::Skip,
     }
 }
 

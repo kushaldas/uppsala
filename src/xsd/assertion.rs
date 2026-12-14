@@ -11,8 +11,8 @@ use crate::error::{ValidationError, XmlError, XmlResult};
 use crate::xpath::CompiledXPath;
 
 use super::builtins::ValueContext;
-use super::identity::IdentityScope;
-use super::types::{ComplexTypeCache, ComplexTypeDef, SegList, XsdValidator};
+use super::identity::{AtomicKey, IdentityScope};
+use super::types::{BuiltInType, ComplexTypeCache, ComplexTypeDef, SegList, XsdValidator};
 use super::SchemaAttributes;
 
 #[derive(Debug, Clone)]
@@ -43,6 +43,12 @@ impl XPathTest {
         })
     }
 
+    /// Section 3.8.6.3 permits a conservative comparison of type tests.
+    /// Include the static namespace bindings, including the XPath default.
+    pub(super) fn same_expression(&self, other: &Self) -> bool {
+        self.source == other.source && self.namespaces == other.namespaces
+    }
+
     /// The caller supplies the isolated XPath tree for this particular host.
     pub(super) fn evaluate(&self, doc: &Document, node: NodeId) -> XmlResult<bool> {
         self.compiled
@@ -61,6 +67,35 @@ impl ComplexTypeDef {
             None if self.assertions.is_empty() => None,
             None => Some(SegList::root(self.assertions.clone())),
         }
+    }
+}
+
+/// XPath general comparisons promote each numeric pair independently.
+/// Identity constraints retain their own equality and hashing rules.
+fn xpath_atomic_equal(left: &AtomicKey, right: &AtomicKey) -> bool {
+    // Float keys already contain the value rounded to single precision.
+    fn numeric(key: &AtomicKey) -> Option<(BuiltInType, &str)> {
+        use std::mem::discriminant;
+        match key {
+            AtomicKey::Decimal(value) => Some((BuiltInType::Decimal, value)),
+            AtomicKey::Other(kind, value) if *kind == discriminant(&BuiltInType::Float) => {
+                Some((BuiltInType::Float, value))
+            }
+            AtomicKey::Other(kind, value) if *kind == discriminant(&BuiltInType::Double) => {
+                Some((BuiltInType::Double, value))
+            }
+            _ => None,
+        }
+    }
+    let (Some((a, x)), Some((b, y))) = (numeric(left), numeric(right)) else {
+        return left == right;
+    };
+    match (a, b) {
+        (BuiltInType::Decimal, BuiltInType::Decimal) => x == y,
+        (BuiltInType::Double, _) | (_, BuiltInType::Double) => {
+            matches!((x.parse::<f64>(), y.parse::<f64>()), (Ok(a), Ok(b)) if a == b)
+        }
+        _ => matches!((x.parse::<f32>(), y.parse::<f32>()), (Ok(a), Ok(b)) if a == b),
     }
 }
 
@@ -173,7 +208,7 @@ impl XsdValidator {
             let right = values.get(&b)?;
             Some(
                 left.iter()
-                    .any(|l| right.iter().any(|r| unequal != (l == r))),
+                    .any(|l| right.iter().any(|r| unequal != xpath_atomic_equal(l, r))),
             )
         };
         for test in tests.segments().iter() {

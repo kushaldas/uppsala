@@ -336,3 +336,247 @@ fn effective_extension_particles_compete_across_segment_boundaries() {
         reject(&schema);
     }
 }
+
+#[test]
+fn trailing_competitors_survive_nested_group_boundaries() {
+    for tail in [
+        "<xs:element name='b' minOccurs='0'/>",
+        "<xs:sequence minOccurs='0'><xs:element name='b'/></xs:sequence>",
+        "<xs:choice><xs:element name='b' maxOccurs='2'/><xs:element name='c'/></xs:choice>",
+    ] {
+        reject(&root(&format!(
+            "<xs:sequence><xs:sequence><xs:element name='a'/>{tail}</xs:sequence>
+            <xs:element name='c' minOccurs='0'/><xs:element name='b'/></xs:sequence>"
+        )));
+    }
+    reject(&root(
+        "<xs:sequence><xs:sequence><xs:element name='a'/><xs:any minOccurs='0'/></xs:sequence>
+        <xs:any/></xs:sequence>",
+    ));
+    // The branch ending in c cannot expose its required, single b.
+    check(&root("<xs:sequence><xs:sequence><xs:element name='b'/><xs:element name='c' minOccurs='0'/></xs:sequence>
+        <xs:element name='b'/></xs:sequence>"), &[("<b/><b/>", true), ("<b/><c/><b/>", true)]);
+}
+
+#[test]
+fn nested_wildcards_yield_to_reachable_outer_elements() {
+    for group in ["sequence", "choice"] {
+        let content = format!("<xs:sequence><xs:{group}>
+            <xs:sequence><xs:element name='a'/><xs:any minOccurs='0' maxOccurs='unbounded' processContents='skip'/></xs:sequence>
+            </xs:{group}><xs:element name='gap' minOccurs='0'/><xs:element name='x' type='xs:int'/></xs:sequence>");
+        check(
+            &root(&content),
+            &[
+                ("<a/><x>1</x>", true),
+                ("<a/><other/><gap/><x>2</x>", true),
+                ("<a/><x>bad</x><x>2</x>", false),
+                ("<a/><other/>", false),
+            ],
+        );
+        let required = content.replace("any minOccurs='0'", "any minOccurs='1'");
+        check(
+            &root(&required),
+            &[("<a/><x/><x>2</x>", true), ("<a/><x>1</x>", false)],
+        );
+    }
+}
+
+#[test]
+fn optional_and_repeating_groups_yield_only_at_legal_boundaries() {
+    for kind in ["sequence", "choice"] {
+        let model = format!("<xs:sequence><xs:{kind} minOccurs='0' maxOccurs='unbounded'>
+            <xs:any processContents='skip'/></xs:{kind}><xs:element name='x' type='xs:int'/></xs:sequence>");
+        check(
+            &root(&model),
+            &[
+                ("<x>1</x>", true),
+                ("<a/><b/><x>2</x>", true),
+                ("<x>bad</x><x>2</x>", false),
+            ],
+        );
+    }
+    // A non-nullable suffix prevents the outer x from competing.
+    check(
+        &root(
+            "<xs:sequence><xs:sequence><xs:any minOccurs='0' processContents='skip'/>
+        <xs:element name='y'/></xs:sequence><xs:element name='x' type='xs:int'/></xs:sequence>",
+        ),
+        &[
+            ("<x/><y/><x>1</x>", true),
+            ("<y/><x>1</x>", true),
+            ("<x/>", false),
+        ],
+    );
+}
+
+#[test]
+fn nested_choice_wildcard_preserves_its_minimum_before_outer_element() {
+    check(&root("<xs:sequence><xs:choice><xs:any minOccurs='1' maxOccurs='unbounded' processContents='skip'/>
+        <xs:element name='y'/></xs:choice><xs:element name='x' type='xs:int'/></xs:sequence>"),
+        &[("<x/><x>1</x>", true), ("<a/><b/><x>2</x>", true), ("<x>2</x>", false), ("<y/><x>1</x>", true)]);
+}
+
+/// A run of two wildcard matches can satisfy two choice repetitions, even
+/// when both children would also fit within one repetition.
+#[test]
+fn nested_choice_can_split_a_wildcard_run_before_yielding() {
+    check(
+        &root(
+            "<xs:sequence><xs:choice minOccurs='2' maxOccurs='2'>
+            <xs:any maxOccurs='unbounded' processContents='skip'/>
+            </xs:choice><xs:element name='x' type='xs:int'/></xs:sequence>",
+        ),
+        &[
+            ("<a/><b/><x>3</x>", true),
+            ("<a/><x>1</x>", false),
+            ("<a/><x/><x>3</x>", true),
+        ],
+    );
+}
+
+fn repeated_pair(pair: &str) {
+    check(&root(&format!("<xs:sequence>{pair}</xs:sequence>")), &[]);
+    for range in ["minOccurs='2' maxOccurs='2'", "maxOccurs='unbounded'"] {
+        let declarations = root(&format!("<xs:sequence {range}>{pair}</xs:sequence>"));
+        let error = XsdValidator::from_schema(&parse(&schema(&declarations)).unwrap())
+            .err()
+            .expect("ambiguous repetition");
+        assert!(error.to_string().contains("Competing"), "{error}");
+    }
+}
+
+#[test]
+fn repeat_boundary_competition() {
+    repeated_pair("<xs:element name='a'/><xs:element name='a' minOccurs='0'/>");
+}
+
+#[test]
+fn repeat_boundary_wildcards() {
+    repeated_pair("<xs:any namespace='urn:a'/><xs:any namespace='urn:a' minOccurs='0'/>");
+}
+
+#[test]
+fn repeated_sequence_can_split_run() {
+    for kind in ["choice", "sequence"] {
+        for (min, max) in [(1, 2), (2, 3), (2, 2)] {
+            let body = root(&format!(
+                "<xs:{kind} minOccurs='2' maxOccurs='2'>
+                <xs:element name='x' minOccurs='{min}' maxOccurs='{max}'/></xs:{kind}>"
+            ));
+            for n in 0..=2 * max + 1 {
+                check(
+                    &body,
+                    &[(&"<x/>".repeat(n), (2 * min..=2 * max).contains(&n))],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_choice_with_single_use_wrapper() {
+    let body = root(
+        "<xs:choice minOccurs='2' maxOccurs='2'><xs:sequence>
+        <xs:element name='x' maxOccurs='2'/></xs:sequence><xs:element name='y'/></xs:choice>",
+    );
+    check(
+        &body,
+        &[
+            ("<x/>", false),
+            ("<x/><x/>", true),
+            ("<x/><x/><y/>", true),
+            ("<x/><y/><x/>", false),
+        ],
+    );
+}
+
+#[test]
+fn same_name_requires_consistent_type_tables() {
+    let x = "<xs:element name='x' type='xs:anyType'/>";
+    let y = "<xs:element name='x' type='xs:anyType'>
+        <xs:alternative test='true()' type='xs:int'/></xs:element>";
+    for item in [x, y] {
+        check(
+            &root(&format!("<xs:sequence>{item}{item}</xs:sequence>")),
+            &[("<x>1</x><x>2</x>", true)],
+        );
+    }
+    for other in [
+        x.to_owned(),
+        y.replace("true()", "false()"),
+        y.replace("xs:int", "xs:string"),
+    ] {
+        reject(&root(&format!("<xs:sequence>{other}{y}</xs:sequence>")));
+    }
+
+    // The same XPath text can select different attributes. An explicit
+    // default equal to the declared type preserves the implicit default.
+    let implicit = y.replace("test='true()'", "xmlns:p='urn:a' test='@p:flag'");
+    let explicit = implicit.replace(
+        "</xs:element>",
+        "<xs:alternative type='xs:anyType'/></xs:element>",
+    );
+    let pair = |second: &str| root(&format!("<xs:sequence>{implicit}{second}</xs:sequence>"));
+    check(&pair(&explicit), &[("<x/><x/>", true)]);
+    reject(&pair(&explicit.replace("urn:a", "urn:b")));
+    reject(&pair(&explicit.replace(
+        "<xs:alternative type='xs:anyType'",
+        "<xs:alternative type='xs:string'",
+    )));
+}
+
+#[test]
+fn repeat_boundaries_in_named_groups_preserve_explicit_precedence() {
+    let body = "<xs:group name='G'><xs:sequence><xs:element name='x' type='xs:int'/>
+        <xs:any minOccurs='0' processContents='skip'/></xs:sequence></xs:group>
+        <xs:element name='r'><xs:complexType><xs:group ref='G' minOccurs='2' maxOccurs='2'/>
+        </xs:complexType></xs:element>";
+    check(
+        body,
+        &[
+            ("<x>1</x><x>2</x>", true),
+            ("<x>1</x><x>bad</x><x>2</x>", false),
+        ],
+    );
+    reject(&body.replace(
+        "<xs:any minOccurs='0' processContents='skip'/>",
+        "<xs:element name='x' type='xs:int' minOccurs='0'/>",
+    ));
+}
+
+#[test]
+fn repeated_sequences_split_single_runs_with_an_optional_suffix() {
+    let body = root(
+        "<xs:sequence minOccurs='2' maxOccurs='2'>
+        <xs:element name='x' minOccurs='2' maxOccurs='3'/>
+        <xs:element name='y' minOccurs='0'/></xs:sequence>",
+    );
+    check(
+        &body,
+        &[
+            ("<x/><x/><x/>", false),
+            ("<x/><x/><x/><x/>", true),
+            ("<x/><x/><x/><x/><y/>", true),
+            ("<x/><y/><x/><x/><x/>", false),
+        ],
+    );
+}
+
+#[test]
+fn repeated_wildcards_split_before_optional_or_enclosing_elements() {
+    let model = root(
+        "<xs:sequence><xs:sequence minOccurs='2' maxOccurs='2'>
+        <xs:any minOccurs='2' maxOccurs='3' processContents='skip'/>
+        <xs:element name='y' minOccurs='0' type='xs:int'/></xs:sequence>
+        <xs:element name='end'/></xs:sequence>",
+    );
+    check(
+        &model,
+        &[
+            ("<a/><b/><c/><d/><end/>", true),
+            ("<a/><b/><c/><d/><y>2</y><end/>", true),
+            ("<a/><b/><c/><d/><y>bad</y><end/>", false),
+            ("<a/><b/><c/><end/>", false),
+        ],
+    );
+}

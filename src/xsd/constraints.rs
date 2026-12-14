@@ -128,7 +128,7 @@ impl XsdValidator {
 
         for (ptr, (model, sequence)) in models {
             if !prefixes.contains(&ptr) {
-                self.check_particles(model.segments().iter(), sequence)?;
+                self.check_particles(model.segments().iter(), sequence, MaxOccurs::Bounded(1))?;
             }
         }
 

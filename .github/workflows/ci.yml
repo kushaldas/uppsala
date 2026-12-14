@@ -50,30 +50,22 @@ jobs:
       - name: Unit and hand-crafted tests
         run: cargo test --lib --test xml_conformance --test namespace_conformance --test xpath_conformance --test xsd_conformance --test serialization_conformance --test range_conformance --test xsd_composition --test pull_differential --test perf_regressions
 
+      - name: XSD component and validation regressions
+        run: cargo test --test xsd_assertions --test xsd_attribute_groups --test xsd_identity --test xsd_model_groups --test xsd_nil --test xsd_occurs --test xsd_structures --test xsd_union
+
       # Security regression coverage. The fail-closed assertions run by
       # default; `#[ignore]`-marked process-fatal reproducers in
       # security_audit are skipped here and run manually with `-- --ignored`.
       - name: Security regression tests
         run: cargo test --test security_regressions --test hardening_regressions --test security_audit
 
-      # W3C conformance suites — the full XML test suite (~1 208 tests) and
-      # the three XSD test suites (NIST ~19 217, MS ~1 213, Sun ~199). All
-      # fully deterministic; split into named steps so the CI log shows
-      # per-suite pass counts instead of one opaque aggregate. Each family
-      # also runs a pull-parser agreement sweep: the substring filters below
-      # match both the validation test and its *_pull_agreement counterpart,
-      # and w3c_xmlconf includes w3c_pull_event_stream_agrees_with_dom_parser.
       - name: W3C XML conformance
         run: cargo test --test w3c_xmlconf -- --nocapture
 
-      - name: W3C XSD conformance (NIST Datatypes)
-        run: cargo test --test w3c_xsts xsts_nist_datatypes -- --nocapture
-
-      - name: W3C XSD conformance (MS DataTypes)
-        run: cargo test --test w3c_xsts xsts_ms_datatypes -- --nocapture
-
-      - name: W3C XSD conformance (Sun Combined)
-        run: cargo test --test w3c_xsts xsts_sun_combined -- --nocapture
+      # Run the entire target so the runner's regression tests and all
+      # three pull/DOM comparisons are included alongside instance validation.
+      - name: W3C XSD conformance and runner checks
+        run: cargo test --test w3c_xsts
 
   # Extended corpus: security payloads, encoding matrix, and real-world
   # dialects. The corpus is assembled from a pinned libxml2 clone plus locally

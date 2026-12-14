@@ -318,3 +318,19 @@ fn temporal_keys_normalize_offsets_and_keep_local_values_distinct() {
         check(&v, &format!("<r><d>{a}</d><d>{local}</d></r>"), None);
     }
 }
+
+/// XPath promotes these numbers for equality. The identity table must
+/// continue to distinguish their primitive value spaces.
+#[test]
+fn numeric_assertion_promotion_does_not_change_uniqueness_keys() {
+    let v = schema("<xs:element name='r'><xs:complexType><xs:sequence>
+        <xs:element name='i' type='xs:int'/><xs:element name='d' type='xs:double' maxOccurs='2'/>
+        </xs:sequence><xs:assert test='i = d'/></xs:complexType>
+        <xs:unique name='k'><xs:selector xpath='i | d'/><xs:field xpath='.'/></xs:unique></xs:element>");
+    check(&v, "<r><i>1</i><d>1.0</d></r>", None);
+    check(
+        &v,
+        "<r><i>1</i><d>1.0</d><d>1E0</d></r>",
+        Some("duplicate value"),
+    );
+}

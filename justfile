@@ -49,9 +49,9 @@ test-pull:
 test-w3c-xml:
     cargo test --test w3c_xmlconf -- --nocapture
 
-# Run W3C XML Schema Test Suite - all suites (~20156 tests)
+# Run W3C XML Schema Test Suite - all selected suites (20,629 instances)
 test-w3c-xsd:
-    cargo test --test w3c_xsts -- --nocapture
+    cargo test --test w3c_xsts
 
 # Run NIST Datatypes tests (~19217 tests)
 test-nist:

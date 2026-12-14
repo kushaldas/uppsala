@@ -1083,7 +1083,7 @@ fn test_long_extension_chain_shares_inherited_wildcard_unions() {
 fn test_extension_chain_finalization_dedups_expanded_names_linearly() {
     // PR #83 review (#4901016403): finalization used to scan every inherited
     // attribute linearly for each extension in a chain (O(N^2) time). Also
-    // verify expanded-name deduplication: re-declaring an inherited attribute
+    // verify expanded-name deduplication: reusing an inherited attribute group
     // in a derived extension does not duplicate it, while same local name in a
     // different namespace is kept distinct.
     const N: usize = 2_000;
@@ -1094,16 +1094,19 @@ fn test_extension_chain_finalization_dedups_expanded_names_linearly() {
     );
     xsd.push_str(r#"<xs:attribute name="dup" type="xs:int"/>"#);
     xsd.push_str(
-        r#"<xs:complexType name="E0">
+        r#"<xs:attributeGroup name="Shared">
              <xs:attribute name="a0" type="xs:int" use="required"/>
+           </xs:attributeGroup>
+           <xs:complexType name="E0">
+             <xs:attributeGroup ref="tns:Shared"/>
              <xs:attribute name="dup" type="xs:string"/>
            </xs:complexType>"#,
     );
     for i in 1..N {
         let extra = if i == N / 2 {
-            // Re-declares `a0` (must be ignored by extension) and adds `{urn:t}dup`
+            // Reuses the original `a0` and adds `{urn:t}dup`
             // (different namespace from unqualified `dup`, so must be kept!).
-            r#"<xs:attribute name="a0" type="xs:string"/><xs:attribute ref="tns:dup"/>"#
+            r#"<xs:attributeGroup ref="tns:Shared"/><xs:attribute ref="tns:dup"/>"#
         } else {
             ""
         };
@@ -1162,8 +1165,15 @@ fn test_restriction_chain_shares_base_attributes_without_copying() {
         } else {
             ""
         };
+        // The last attribute is narrowed to xs:int in R0. Other branches
+        // retain the unrestricted simple value.
+        let ty = if i == N - 1 {
+            "anySimpleType"
+        } else {
+            "string"
+        };
         xsd.push_str(&format!(
-            r#"<xs:attribute name="a{i}" type="xs:string"{req}/>"#
+            r#"<xs:attribute name="a{i}" type="xs:{ty}"{req}/>"#
         ));
     }
     xsd.push_str("</xs:complexType>");
@@ -2146,7 +2156,7 @@ fn extensions_without_particles_inherit_mixed_content() {
     let ext = |name: &str, base: &str| {
         format!(
             r#"<xs:complexType name="{name}"><xs:complexContent><xs:extension base="{base}">
-              <xs:attribute name="a"/>
+              <xs:attribute name="attr{name}"/>
             </xs:extension></xs:complexContent></xs:complexType>
             <xs:element name="{name}" type="{name}"/>"#
         )
@@ -2174,7 +2184,7 @@ fn extensions_without_particles_inherit_mixed_content() {
     assert_instances(
         &schema,
         &[
-            ("SeqExt", "a='1'", "before<v/>after", true),
+            ("SeqExt", "attrSeqExt='1'", "before<v/>after", true),
             ("SeqExt2", "", "before<v/>after", true),
             ("AllExt", "", "before<v/>after", true),
             ("inline", "", "before<v/>after", true),

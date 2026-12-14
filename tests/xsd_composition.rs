@@ -340,14 +340,10 @@ fn cross_namespace_attribute_group_ref() {
     );
 }
 
-/// Negative: an undeclared prefix in a `ref=` attribute must no longer
-/// silently rebind to the schema's targetNamespace. Pre-fix, a typo like
-/// `ref="nobdy:foo"` would quietly resolve against the outer schema; this
-/// test pins the new fail-closed behaviour (lookup misses, particle does
-/// not match anything in the instance).
+/// An undeclared prefix must fail before a particle can bind to the
+/// wrong target namespace or a no-namespace declaration.
 #[test]
 fn undeclared_prefix_in_ref_fails_closed() {
-    let dir = mkdir_unique("undeclared-prefix");
     let schema = r#"<?xml version="1.0"?>
 <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
            xmlns:m="urn:test:m"
@@ -361,19 +357,14 @@ fn undeclared_prefix_in_ref_fails_closed() {
     </xs:complexType>
   </xs:element>
 </xs:schema>"#;
-    let schema_path = dir.join("schema.xsd");
-    fs::write(&schema_path, schema).unwrap();
-
-    // Instance that would have accidentally matched pre-fix (an element
-    // `<m:foo/>` in targetNamespace) must now NOT match, because the ref
-    // resolves to no-namespace.
-    let instance = r#"<m:p xmlns:m="urn:test:m"><m:foo/></m:p>"#;
-    let errors = validate(schema, &schema_path, instance);
-    fs::remove_dir_all(&dir).ok();
+    let error = XsdValidator::from_schema(&parse(schema).unwrap())
+        .err()
+        .expect("unbound element reference");
     assert!(
-        !errors.is_empty(),
-        "undeclared-prefix ref must fail closed; instead the particle \
-         silently matched an element in the wrong namespace"
+        error
+            .to_string()
+            .contains("Undeclared namespace prefix 'nobdy'"),
+        "{error}"
     );
 }
 
@@ -799,6 +790,7 @@ fn cannot_import_the_schemas_own_namespace() {
 fn unresolved_attribute_refs_cannot_use_the_placeholder_string_type() {
     let schema = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
                        xmlns:i="http://www.w3.org/2001/XMLSchema-instance">
+      <xs:import namespace="urn:other"/>
       <xs:attribute name="a" type="xs:int"/>
       <xs:element name="r"><xs:complexType>
         <xs:attribute xmlns="urn:other" ref="a"/>
@@ -1065,4 +1057,366 @@ fn chameleon_import_checks_use_the_effective_target_namespace() {
     .unwrap();
     assert!(XsdValidator::from_schema_with_base_path(&schema, Some(&dir)).is_err());
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// Resolve a set of sibling schemas, then check the resulting validator after
+/// removing the files. All components must have been compiled eagerly.
+fn composed(label: &str, body: &str, files: &[(&str, &str)]) -> uppsala::XmlResult<XsdValidator> {
+    let dir = mkdir_unique(label);
+    for &(file, source) in files {
+        fs::write(dir.join(file), source).unwrap();
+    }
+    let schema =
+        format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>{body}</xs:schema>");
+    let result = XsdValidator::from_schema_with_base_path(&parse(&schema).unwrap(), Some(&dir));
+    fs::remove_dir_all(dir).unwrap();
+    result
+}
+
+#[test]
+fn chameleon_attribute_wildcards_intersect_in_the_including_namespace() {
+    for (attr, qualified) in [("namespace", true), ("notNamespace", false)] {
+        let shared = format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+            <xs:attributeGroup name='A'><xs:anyAttribute {attr}='##targetNamespace' processContents='skip'/></xs:attributeGroup>
+            <xs:attributeGroup name='B'><xs:attributeGroup ref='A'/>
+                <xs:anyAttribute namespace='##local urn:t' processContents='skip'/>
+            </xs:attributeGroup></xs:schema>");
+        let outer = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' targetNamespace='urn:t' xmlns:t='urn:t'>
+            <xs:include schemaLocation='shared.xsd'/>
+            <xs:element name='r'><xs:complexType><xs:attributeGroup ref='t:B'/></xs:complexType></xs:element></xs:schema>";
+        let v = composed(
+            "group-wildcard",
+            "<xs:import namespace='urn:t' schemaLocation='outer.xsd'/>",
+            &[("outer.xsd", outer), ("shared.xsd", &shared)],
+        )
+        .unwrap();
+        for (name, valid) in [("t:x", qualified), ("x", !qualified), ("other:x", false)] {
+            let xml = format!("<t:r xmlns:t='urn:t' xmlns:other='urn:o' {name}='1'/>");
+            let errors = v.validate(&parse(&xml).unwrap());
+            assert_eq!(errors.is_empty(), valid, "{attr} {xml} {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn included_attribute_groups_see_parent_and_sibling_definitions() {
+    let inner = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+        <xs:attributeGroup name='Inner'><xs:attributeGroup ref='Outer'/><xs:attributeGroup ref='Sibling'/></xs:attributeGroup>
+        <xs:element name='r'><xs:complexType><xs:attributeGroup ref='Inner'/></xs:complexType></xs:element></xs:schema>";
+    let sibling = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+        <xs:attributeGroup name='Sibling'><xs:attribute name='b' use='required'/></xs:attributeGroup></xs:schema>";
+    let files = [("inner.xsd", inner), ("sibling.xsd", sibling)];
+    for (first, second) in [("inner", "sibling"), ("sibling", "inner")] {
+        let body = format!("<xs:include schemaLocation='{first}.xsd'/><xs:include schemaLocation='{second}.xsd'/>
+          <xs:attributeGroup name='Outer'><xs:attribute name='a' type='xs:int' use='required'/></xs:attributeGroup>");
+        let v = composed("attr-siblings", &body, &files).unwrap();
+        for (xml, valid) in [
+            ("<r a='1' b='2'/>", true),
+            ("<r a='1'/>", false),
+            ("<r b='2'/>", false),
+            ("<r a='bad' b='2'/>", false),
+        ] {
+            assert_eq!(v.validate(&parse(xml).unwrap()).is_empty(), valid, "{xml}");
+        }
+        assert!(composed(
+            "attr-missing",
+            &body.replace("name='Outer'", "name='Missing'"),
+            &files
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn chameleon_path_is_composed_once_per_effective_namespace() {
+    let shared = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+        <xs:simpleType name='T'><xs:restriction base='xs:int'/></xs:simpleType>
+        <xs:element name='r' type='T'/></xs:schema>";
+    let module = |ns| {
+        format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' targetNamespace='{ns}'>
+        <xs:include schemaLocation='shared.xsd'/><xs:include schemaLocation='./shared.xsd'/></xs:schema>")
+    };
+    let v = composed(
+        "two-targets",
+        "<xs:import namespace='urn:a' schemaLocation='a.xsd'/>
+        <xs:import namespace='urn:b' schemaLocation='b.xsd'/>",
+        &[
+            ("a.xsd", &module("urn:a")),
+            ("b.xsd", &module("urn:b")),
+            ("shared.xsd", shared),
+        ],
+    )
+    .unwrap();
+    for ns in ["urn:a", "urn:b"] {
+        for (text, valid) in [("42", true), ("bad", false)] {
+            let xml = format!("<r xmlns='{ns}'>{text}</r>");
+            let errors = v.validate(&parse(&xml).unwrap());
+            assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn redefined_model_group_uses_original_and_composed_dependencies() {
+    let base = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+        <xs:group name='G'><xs:sequence><xs:element name='a'/></xs:sequence></xs:group>
+        <xs:complexType name='T'><xs:sequence><xs:group ref='G'/></xs:sequence></xs:complexType></xs:schema>";
+    let sibling = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+        <xs:group name='H'><xs:sequence><xs:element name='b'/></xs:sequence></xs:group></xs:schema>";
+    let files = [("base.xsd", base), ("sibling.xsd", sibling)];
+    let include = "<xs:include schemaLocation='sibling.xsd'/>";
+    let redefine = "<xs:redefine schemaLocation='base.xsd'>
+        <xs:group name='G'><xs:sequence><xs:group ref='G'/><xs:group ref='H'/></xs:sequence></xs:group></xs:redefine>";
+    for directives in [
+        format!("{include}{redefine}"),
+        format!("{redefine}{include}"),
+    ] {
+        let body = format!("{directives}<xs:element name='r' type='T'/>");
+        let v = composed("redefined-group", &body, &files).unwrap();
+        for (xml, valid) in [
+            ("<r><a/><b/></r>", true),
+            ("<r><a/></r>", false),
+            ("<r><b/></r>", false),
+        ] {
+            assert_eq!(v.validate(&parse(xml).unwrap()).is_empty(), valid, "{xml}");
+        }
+        let cycle = sibling.replace("<xs:element name='b'/>", "<xs:group ref='G'/>");
+        assert!(composed(
+            "redefined-cycle",
+            &body,
+            &[("base.xsd", base), ("sibling.xsd", &cycle)]
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn redefined_attribute_group_keeps_original_and_direct_attributes() {
+    let base = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+        <xs:attributeGroup name='A'><xs:attribute name='a' use='required'/></xs:attributeGroup>
+        <xs:complexType name='T'><xs:attribute name='b' use='required'/><xs:attributeGroup ref='A'/></xs:complexType>
+        </xs:schema>";
+    let body = "<xs:redefine schemaLocation='base.xsd'><xs:attributeGroup name='A'>
+        <xs:attributeGroup ref='A'/><xs:attributeGroup ref='Other'/></xs:attributeGroup></xs:redefine>
+        <xs:attributeGroup name='Other'><xs:attribute name='c' use='required'/></xs:attributeGroup>
+        <xs:element name='r' type='T'/>";
+    let v = composed("redefined-attributes", body, &[("base.xsd", base)]).unwrap();
+    let xml = "<r a='1' b='2' c='3'/>";
+    assert!(v.validate(&parse(xml).unwrap()).is_empty());
+    for attr in ["a='1'", "b='2'", "c='3'"] {
+        let missing = xml.replace(attr, "");
+        assert!(
+            !v.validate(&parse(&missing).unwrap()).is_empty(),
+            "{missing}"
+        );
+    }
+}
+
+const ORIGINALS: &str = "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+    <xs:complexType name='T'/>
+    <xs:simpleType name='S'><xs:restriction base='xs:int'/></xs:simpleType>
+    <xs:group name='G'><xs:sequence><xs:element name='x'/></xs:sequence></xs:group>
+    <xs:attributeGroup name='A'><xs:attribute name='code'/></xs:attributeGroup>
+    </xs:schema>";
+
+fn redefine(replacement: &str) -> uppsala::XmlResult<XsdValidator> {
+    composed(
+        "replace",
+        &format!("<xs:redefine schemaLocation='base.xsd'>{replacement}</xs:redefine>"),
+        &[("base.xsd", ORIGINALS)],
+    )
+}
+
+/// Section 4.2.4 requires the original in the schema named by the directive.
+/// An unrelated module in the same namespace cannot supply that original.
+fn wrong_source(replacement: &str) {
+    redefine(replacement).unwrap();
+    let body = format!(
+        "<xs:include schemaLocation='base.xsd'/>
+        <xs:redefine schemaLocation='other.xsd'>{replacement}</xs:redefine>"
+    );
+    for (include, valid) in [
+        ("<xs:include schemaLocation='base.xsd'/>", true),
+        ("", false),
+    ] {
+        let other =
+            format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>{include}</xs:schema>");
+        let result = composed(
+            "source",
+            &body,
+            &[("base.xsd", ORIGINALS), ("other.xsd", &other)],
+        );
+        assert_eq!(result.is_ok(), valid, "{replacement} {:?}", result.err());
+    }
+}
+
+#[test]
+fn redefine_wrong_source() {
+    wrong_source(
+        "<xs:group name='G'><xs:sequence><xs:group ref='G'/>
+        <xs:element name='added'/></xs:sequence></xs:group>",
+    );
+}
+
+#[test]
+fn redefine_wrong_source_type() {
+    wrong_source("<xs:complexType name='T'><xs:complexContent><xs:extension base='T'>
+        <xs:attribute name='new' use='required'/></xs:extension></xs:complexContent></xs:complexType>");
+    wrong_source("<xs:simpleType name='S'><xs:restriction base='S'/></xs:simpleType>");
+}
+
+#[test]
+fn redefine_wrong_source_attributes() {
+    wrong_source(
+        "<xs:attributeGroup name='A'><xs:attributeGroup ref='A'/>
+        <xs:attribute name='added'/></xs:attributeGroup>",
+    );
+}
+
+#[test]
+fn redefine_missing_source() {
+    let body="<xs:redefine schemaLocation='missing.xsd'><xs:complexType name='T'>
+        <xs:complexContent><xs:extension base='T'/></xs:complexContent></xs:complexType></xs:redefine>";
+    composed("present", body, &[("missing.xsd", ORIGINALS)]).unwrap();
+    assert!(composed("missing", body, &[]).is_err());
+    let source =
+        format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>{body}</xs:schema>");
+    assert!(XsdValidator::from_schema(&parse(&source).unwrap()).is_err());
+    composed(
+        "empty",
+        "<xs:redefine schemaLocation='missing.xsd'><xs:annotation/></xs:redefine>",
+        &[],
+    )
+    .unwrap();
+}
+
+#[test]
+fn redefine_group_self_ref_bounds() {
+    for bounds in ["", " minOccurs='0'", " maxOccurs='2'"] {
+        let replacement = format!(
+            "<xs:group name='G'><xs:sequence><xs:group ref='G'{bounds}/></xs:sequence></xs:group>"
+        );
+        assert_eq!(redefine(&replacement).is_ok(), bounds.is_empty());
+    }
+    assert!(redefine(
+        "<xs:group name='G'><xs:sequence><xs:group ref='G'/>
+        <xs:group ref='G'/></xs:sequence></xs:group>"
+    )
+    .is_err());
+}
+
+#[test]
+fn redefine_attribute_group_only_one_self_ref() {
+    redefine("<xs:attributeGroup name='A'><xs:attributeGroup ref='A'/></xs:attributeGroup>")
+        .unwrap();
+    assert!(redefine(
+        "<xs:attributeGroup name='A'><xs:attributeGroup ref='A'/>
+        <xs:attributeGroup ref='A'/></xs:attributeGroup>"
+    )
+    .is_err());
+}
+
+#[test]
+fn redefine_complex_type_must_derive_from_original() {
+    redefine(
+        "<xs:complexType name='T'><xs:complexContent>
+        <xs:extension base='T'/></xs:complexContent></xs:complexType>",
+    )
+    .unwrap();
+    for invalid in [
+        "<xs:complexType name='T'><xs:attribute name='x'/></xs:complexType>",
+        "<xs:complexType name='T'><xs:complexContent><xs:extension base='xs:anyType'/></xs:complexContent></xs:complexType>",
+        "<xs:simpleType name='S'><xs:restriction base='xs:string'/></xs:simpleType>",
+    ] {
+        assert!(redefine(invalid).is_err(),"{invalid}");
+    }
+}
+
+/// A prefix binding identifies the namespace. Each referencing module
+/// must also import it, even when another document supplies its location.
+fn check_group_import(kind: &str, content: &str) {
+    let external = format!(
+        "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' targetNamespace='urn:g'>
+        <xs:{kind} name='G'>{content}</xs:{kind}></xs:schema>"
+    );
+    let top="<xs:import namespace='urn:g' schemaLocation='g.xsd'/><xs:include schemaLocation='inner.xsd'/>";
+    for import in ["<xs:import namespace='urn:g'/>", ""] {
+        let inner = format!(
+            "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' xmlns:g='urn:g'>
+          {import}<xs:element name='r'><xs:complexType><xs:{kind} ref='g:G'/>
+          </xs:complexType></xs:element></xs:schema>"
+        );
+        let result = composed("scope", top, &[("inner.xsd", &inner), ("g.xsd", &external)]);
+        assert_eq!(result.is_ok(), !import.is_empty(), "{:?}", result.err());
+    }
+}
+
+#[test]
+fn foreign_group_needs_import_in_referencing_document() {
+    check_group_import("group", "<xs:sequence><xs:element name='x'/></xs:sequence>");
+}
+
+#[test]
+fn foreign_attribute_group_needs_import_in_referencing_document() {
+    check_group_import("attributeGroup", "<xs:attribute name='x'/>");
+}
+
+#[test]
+fn import_scope_applies_to_default_groups_types_and_element_refs() {
+    let foreign =
+        "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' targetNamespace='urn:ext'>
+        <xs:attributeGroup name='A'><xs:attribute name='code' use='required'/></xs:attributeGroup>
+        <xs:simpleType name='I'><xs:restriction base='xs:int'/></xs:simpleType>
+        <xs:element name='x' type='xs:int'/></xs:schema>";
+    let top = "<xs:include schemaLocation='use.xsd'/>
+        <xs:import namespace='urn:ext' schemaLocation='decl.xsd'/>";
+    for (defaults, decl) in [
+        (
+            "defaultAttributes='e:A'",
+            "<xs:element name='r'><xs:complexType/></xs:element>",
+        ),
+        ("", "<xs:element name='r' type='e:I'/>"),
+        (
+            "",
+            "<xs:element name='r'><xs:complexType><xs:sequence>
+             <xs:element xmlns='urn:ext' ref='x'/></xs:sequence></xs:complexType></xs:element>",
+        ),
+    ] {
+        for import in ["<xs:import namespace='urn:ext'/>", ""] {
+            let source = format!(
+                "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'
+                xmlns:e='urn:ext' {defaults}>{import}{decl}</xs:schema>"
+            );
+            let result = composed(
+                "import-scope",
+                top,
+                &[("decl.xsd", foreign), ("use.xsd", &source)],
+            );
+            if import.is_empty() {
+                let err = result.err().expect("missing import");
+                assert!(err.to_string().contains("requires an import"), "{err}");
+            } else {
+                let v = result.unwrap();
+                if decl.contains("ref='x'") {
+                    for (n, valid) in [("7", true), ("bad", false)] {
+                        let xml = format!("<r><x xmlns='urn:ext'>{n}</x></r>");
+                        assert_eq!(v.validate(&parse(&xml).unwrap()).is_empty(), valid);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cached_include_still_applies_redefinition() {
+    let body = "<xs:include schemaLocation='base.xsd'/>
+        <xs:redefine schemaLocation='./base.xsd'><xs:complexType name='T'><xs:complexContent>
+          <xs:extension base='T'><xs:attribute name='required' use='required'/></xs:extension>
+        </xs:complexContent></xs:complexType></xs:redefine><xs:element name='r' type='T'/>";
+    let v = composed("cached-replacement", body, &[("base.xsd", ORIGINALS)]).unwrap();
+    assert!(v
+        .validate(&parse("<r required='yes'/>").unwrap())
+        .is_empty());
+    assert!(!v.validate(&parse("<r/>").unwrap()).is_empty());
 }

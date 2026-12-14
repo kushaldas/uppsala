@@ -52,19 +52,16 @@ jobs:
             --test serialization_conformance \
             --test range_conformance \
             --test xsd_composition \
+            --test xsd_structures \
             --test perf_regressions
 
       - name: W3C XML conformance
         run: cargo test --test w3c_xmlconf -- --nocapture
 
-      - name: W3C XSD conformance (NIST Datatypes)
-        run: cargo test --test w3c_xsts xsts_nist_datatypes -- --nocapture
-
-      - name: W3C XSD conformance (MS DataTypes)
-        run: cargo test --test w3c_xsts xsts_ms_datatypes -- --nocapture
-
-      - name: W3C XSD conformance (Sun Combined)
-        run: cargo test --test w3c_xsts xsts_sun_combined -- --nocapture
+      # Run the entire target so the runner's regression tests and all
+      # three pull/DOM comparisons are included alongside instance validation.
+      - name: W3C XSD conformance and runner checks
+        run: cargo test --test w3c_xsts
 
   # Publish to crates.io via OIDC trusted publishing. No long-lived
   # CARGO_REGISTRY_TOKEN secret is needed — `crates-io-auth-action`

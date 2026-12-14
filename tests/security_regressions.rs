@@ -799,6 +799,7 @@ fn unknown_named_xsd_type_fails_closed() {
            xmlns:o="urn:outer"
            targetNamespace="urn:outer"
            elementFormDefault="qualified">
+  <xs:import namespace="urn:inner"/>
   <xs:element name="item" type="i:Missing"/>
 </xs:schema>"#;
 

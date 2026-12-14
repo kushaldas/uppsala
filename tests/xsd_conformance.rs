@@ -1237,6 +1237,7 @@ fn xsd_rejects_foreign_children_even_with_xs_or_xsd_prefix() {
 fn xsd_resolves_type_references_by_namespace() {
     let schema = parse(
         r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema" xmlns:xs="http://example.com">
+             <s:import namespace="http://example.com"/>
              <s:element name="foreignTyped" type="xs:string"/>
            </s:schema>"#,
     )
@@ -2367,6 +2368,7 @@ fn xsd_unresolved_named_attribute_types_report_validation_error() {
     let schema = parse(
         r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema"
                       xmlns:xs="urn:foreign">
+             <s:import namespace="urn:foreign"/>
              <s:simpleType name="Min10">
                <s:restriction base="s:integer">
                  <s:minInclusive value="10"/>

@@ -189,13 +189,13 @@ where
 }
 
 type ExpandedNameKey<'t> = (Option<&'t str>, &'t str);
-type AttrUndoEntry<'t> = (ExpandedNameKey<'t>, Option<bool>);
+type AttrUndoEntry<'t> = (ExpandedNameKey<'t>, Option<&'t AttributeDecl>);
 
-/// How a run of children matching one choice alternative is consumed.
-struct ChoiceRun {
+/// How a run of children matching one particle is partitioned.
+struct ParticleRun {
     /// Children to consume.
     take: u64,
-    /// Fewest repetitions of the choice that hold them (at least 1).
+    /// Fewest repetitions of the group that hold them (at least 1).
     reps: u64,
     /// Further repetitions the same children could be split into.
     spare: u64,
@@ -288,6 +288,7 @@ pub(super) enum SubstitutionCheck {
     Affiliation,
     Member,
     Override,
+    AttributeRestriction,
 }
 
 /// Result of resolving an `xsi:type` attribute on an element.
@@ -303,6 +304,22 @@ enum XsiTypeResult<'a> {
     Named(&'a QNameKey, &'a TypeDef),
     /// The xsi:type QName could not be resolved.
     NotFound(String),
+}
+
+impl SimpleTypeDef {
+    /// New lists and unions derive from anySimpleType. Restrictions of
+    /// built-in lists retain the list type as their immediate base.
+    fn derivation_base(&self) -> &BuiltInType {
+        let builtin_list = matches!(
+            self.base,
+            BuiltInType::NMTOKENS | BuiltInType::IDREFS | BuiltInType::ENTITIES
+        );
+        if (self.is_list && !builtin_list) || self.union_members.is_some() {
+            &BuiltInType::AnySimpleType
+        } else {
+            &self.base
+        }
+    }
 }
 
 impl XsdValidator {
@@ -483,8 +500,8 @@ impl XsdValidator {
         }
 
         // Undo-logged expanded-name membership index for the current ancestor
-        // chain: `(namespace, local_name) -> required`.
-        let mut active_attrs: crate::fasthash::FastHashMap<ExpandedNameKey<'_>, bool> =
+        // chain. Keep the active use for both its origin and required flag.
+        let mut active_attrs: crate::fasthash::FastHashMap<ExpandedNameKey<'_>, &AttributeDecl> =
             crate::fasthash::FastHashMap::default();
         let mut attr_undo: Vec<AttrUndoEntry<'_>> = Vec::new();
 
@@ -522,8 +539,8 @@ impl XsdValidator {
                     while attr_undo.len() > mark {
                         let (key, prev) = attr_undo.pop().unwrap();
                         match prev {
-                            Some(req) => {
-                                active_attrs.insert(key, req);
+                            Some(previous) => {
+                                active_attrs.insert(key, previous);
                             }
                             None => {
                                 active_attrs.remove(&key);
@@ -536,12 +553,12 @@ impl XsdValidator {
                         Self::check_all_extension(ct, cache)?;
                     }
                     let mark = attr_undo.len();
-                    let cache = Arc::new(Self::derive_complex_type_cache_indexed(
+                    let cache = Arc::new(self.derive_complex_type_cache_indexed(
                         ct,
                         base.as_ref().map(|(c, k)| (*c, &**k)),
                         &mut active_attrs,
                         &mut attr_undo,
-                    ));
+                    )?);
                     let _ = ct.cache.set(Arc::clone(&cache));
                     // Resolve any inline complex types that directly derive
                     // from `ct` while `active_attrs` holds `ct`'s attributes.
@@ -550,17 +567,17 @@ impl XsdValidator {
                             if let TypeDef::Complex(ict) = &**td {
                                 Self::check_all_extension(ict, &cache)?;
                                 let imark = attr_undo.len();
-                                let icache = Arc::new(Self::derive_complex_type_cache_indexed(
+                                let icache = Arc::new(self.derive_complex_type_cache_indexed(
                                     ict,
                                     Some((ct, &*cache)),
                                     &mut active_attrs,
                                     &mut attr_undo,
-                                ));
+                                )?);
                                 while attr_undo.len() > imark {
                                     let (key, prev) = attr_undo.pop().unwrap();
                                     match prev {
-                                        Some(req) => {
-                                            active_attrs.insert(key, req);
+                                        Some(previous) => {
+                                            active_attrs.insert(key, previous);
                                         }
                                         None => {
                                             active_attrs.remove(&key);
@@ -590,17 +607,17 @@ impl XsdValidator {
         for td in inline_roots {
             if let TypeDef::Complex(ict) = &**td {
                 let imark = attr_undo.len();
-                let icache = Arc::new(Self::derive_complex_type_cache_indexed(
+                let icache = Arc::new(self.derive_complex_type_cache_indexed(
                     ict,
                     None,
                     &mut active_attrs,
                     &mut attr_undo,
-                ));
+                )?);
                 while attr_undo.len() > imark {
                     let (key, prev) = attr_undo.pop().unwrap();
                     match prev {
-                        Some(req) => {
-                            active_attrs.insert(key, req);
+                        Some(previous) => {
+                            active_attrs.insert(key, previous);
                         }
                         None => {
                             active_attrs.remove(&key);
@@ -698,15 +715,15 @@ impl XsdValidator {
         }
     }
 
-    /// Build the cache of a complex type using the DFS expanded-name
-    /// membership index `active_attrs` (O(ct.attributes.len()) time and space
-    /// for both extensions and restrictions).
+    /// The DFS index `active_attrs` needs time and space linear in local
+    /// uses. Checking replacements also walks their type derivations.
     fn derive_complex_type_cache_indexed<'t>(
+        &self,
         ct: &'t ComplexTypeDef,
         base: Option<(&'t ComplexTypeDef, &ComplexTypeCache)>,
-        active_attrs: &mut crate::fasthash::FastHashMap<ExpandedNameKey<'t>, bool>,
+        active_attrs: &mut crate::fasthash::FastHashMap<ExpandedNameKey<'t>, &'t AttributeDecl>,
         attr_undo: &mut Vec<AttrUndoEntry<'t>>,
-    ) -> ComplexTypeCache {
+    ) -> crate::error::XmlResult<ComplexTypeCache> {
         let effective_wildcard = Self::derive_effective_wildcard(ct, base);
         let effective_particles = Self::derive_effective_particles(ct, base);
 
@@ -725,7 +742,7 @@ impl XsdValidator {
                 for attr in &ct.attributes {
                     let key = (attr.namespace.as_deref(), attr.name.as_str());
                     if seen.insert(key) && !attr.prohibited {
-                        let prev = active_attrs.insert(key, attr.required);
+                        let prev = active_attrs.insert(key, attr);
                         attr_undo.push((key, prev));
                         own.push(attr.clone());
                     }
@@ -742,10 +759,22 @@ impl XsdValidator {
                         continue;
                     }
                     let key = (attr.namespace.as_deref(), attr.name.as_str());
-                    if let std::collections::hash_map::Entry::Vacant(e) = active_attrs.entry(key) {
-                        e.insert(attr.required);
-                        attr_undo.push((key, None));
-                        added.push(attr.clone());
+                    use std::collections::hash_map::Entry;
+                    match active_attrs.entry(key) {
+                        Entry::Vacant(slot) => {
+                            slot.insert(attr);
+                            attr_undo.push((key, None));
+                            added.push(attr.clone());
+                        }
+                        // A shared attribute group can reach the same use
+                        // through both the base and the extension.
+                        Entry::Occupied(slot) if Arc::ptr_eq(&slot.get().origin, &attr.origin) => {}
+                        Entry::Occupied(_) => {
+                            return Err(crate::error::XmlError::validation(format!(
+                                "Duplicate attribute use '{}' in extension",
+                                attr.name
+                            )))
+                        }
                     }
                 }
                 EffectiveAttrs::extend(base_list, added)
@@ -764,19 +793,22 @@ impl XsdValidator {
                     if !seen.insert(key) {
                         continue;
                     }
+                    if let Some(previous) = active_attrs.get(&key) {
+                        self.check_attribute_restriction(previous, attr)?;
+                    }
                     if attr.prohibited {
-                        if let Some(was_req) = active_attrs.remove(&key) {
-                            attr_undo.push((key, Some(was_req)));
+                        if let Some(previous) = active_attrs.remove(&key) {
+                            attr_undo.push((key, Some(previous)));
                             active_len -= 1;
-                            required_count -= usize::from(was_req);
+                            required_count -= usize::from(previous.required);
                             delta.push(attr.clone());
                         }
                     } else {
-                        let prev = active_attrs.insert(key, attr.required);
+                        let prev = active_attrs.insert(key, attr);
                         attr_undo.push((key, prev));
                         match prev {
-                            Some(was_req) => {
-                                required_count = required_count - usize::from(was_req)
+                            Some(previous) => {
+                                required_count = required_count - usize::from(previous.required)
                                     + usize::from(attr.required);
                             }
                             None => {
@@ -792,7 +824,7 @@ impl XsdValidator {
         };
 
         let has_required_attr = effective_attributes.has_required_attr();
-        ComplexTypeCache {
+        Ok(ComplexTypeCache {
             has_cycle: false,
             assertions: ct.effective_assertions(base.map(|(_, cache)| cache)),
             content_kind: Self::derive_content_kind(ct, base),
@@ -802,7 +834,7 @@ impl XsdValidator {
             effective_particles,
             all_min: Self::derive_all_min(ct, base),
             own_particles: OnceLock::new(),
-        }
+        })
     }
 
     /// Build the cache of a complex type from the finished cache of its
@@ -1258,6 +1290,54 @@ impl XsdValidator {
         )
     }
 
+    /// A reference's placeholder cannot establish a derivation relationship.
+    fn attribute_use_type<'a>(
+        &'a self,
+        usage: &'a AttributeDecl,
+    ) -> crate::error::XmlResult<&'a TypeRef> {
+        if !usage.is_ref {
+            return Ok(&usage.type_ref);
+        }
+        self.lookup_global_attr(usage.namespace.as_deref(), &usage.name)
+            .map(|decl| &decl.type_ref)
+            .ok_or_else(|| {
+                crate::error::XmlError::validation(format!(
+                    "Unresolved attribute '{}' in restriction",
+                    usage.name
+                ))
+            })
+    }
+
+    /// Section 3.4.6.3 clauses 3 and 4. Check the inherited use while it
+    /// is still visible, before applying this restriction's cache delta.
+    fn check_attribute_restriction(
+        &self,
+        base: &AttributeDecl,
+        attr: &AttributeDecl,
+    ) -> crate::error::XmlResult<()> {
+        if base.required && !attr.required {
+            return Err(crate::error::XmlError::validation(format!(
+                "Restriction must keep attribute '{}' required",
+                attr.name
+            )));
+        }
+        if attr.prohibited || Arc::ptr_eq(&attr.origin, &base.origin) {
+            return Ok(());
+        }
+        if !self.type_derives_from(
+            self.attribute_use_type(attr)?,
+            self.attribute_use_type(base)?,
+            None,
+            SubstitutionCheck::AttributeRestriction,
+        ) {
+            return Err(crate::error::XmlError::validation(format!(
+                "Invalid type restriction for attribute '{}'",
+                attr.name
+            )));
+        }
+        Ok(())
+    }
+
     /// Reuse the instance derivation walk for a schema-specified type.
     /// A declaration's final controls membership, block controls actual use.
     pub(super) fn type_substitutable(
@@ -1266,11 +1346,21 @@ impl XsdValidator {
         head: &ElementDecl,
         check: SubstitutionCheck,
     ) -> bool {
+        self.type_derives_from(ty, &head.type_ref, Some(head), check)
+    }
+
+    fn type_derives_from(
+        &self,
+        ty: &TypeRef,
+        selected: &TypeRef,
+        decl: Option<&ElementDecl>,
+        check: SubstitutionCheck,
+    ) -> bool {
         // A named type cannot derive from a locally declared anonymous
         // type. An inline candidate, however, can derive from a named base.
         let inline_base;
         let (ty, first_step) = if let TypeRef::Inline(td) = ty {
-            if let TypeRef::Inline(base) = &head.type_ref {
+            if let TypeRef::Inline(base) = selected {
                 return Arc::ptr_eq(td, base);
             }
             let (extension, base) = match td.as_ref() {
@@ -1279,7 +1369,7 @@ impl XsdValidator {
                     st.base_type_ref
                         .clone()
                         .map(|(ns, n)| TypeRef::Named(ns, n))
-                        .unwrap_or_else(|| TypeRef::BuiltIn(st.base.clone())),
+                        .unwrap_or_else(|| TypeRef::BuiltIn(st.derivation_base().clone())),
                 ),
                 TypeDef::Complex(ct) => (
                     ct.derived_by_extension == Some(true),
@@ -1310,7 +1400,7 @@ impl XsdValidator {
             TypeRef::BuiltIn(bt) => XsiTypeResult::BuiltIn(bt.clone()),
             TypeRef::Inline(_) => return false,
         };
-        self.check_xsi_type(&candidate, Some(head), &head.type_ref, check, first_step)
+        self.check_xsi_type(&candidate, decl, selected, check, first_step)
             .is_ok()
     }
 
@@ -1387,7 +1477,9 @@ impl XsdValidator {
         first_step: Option<bool>,
     ) -> Result<(), String> {
         let (name, mut current, mut builtin) = match override_type {
-            XsiTypeResult::BuiltIn(BuiltInType::NOTATION) => {
+            XsiTypeResult::BuiltIn(BuiltInType::NOTATION)
+                if check != SubstitutionCheck::AttributeRestriction =>
+            {
                 return Err("xs:NOTATION cannot be used as the type of an element".to_string());
             }
             XsiTypeResult::BuiltIn(bt) => (self.builtin_type_name(bt), None, bt),
@@ -1396,14 +1488,15 @@ impl XsdValidator {
             }
             XsiTypeResult::NotFound(name) => return Err(format!("xsi:type '{name}' not found")),
         };
-        // With no governing declaration there is no selected type to override.
-        let Some(decl) = decl else { return Ok(()) };
-        // §3.3.4.2 adds the target type's prohibited substitutions to
-        // whichever keywords the calling rule supplies.
-        let (mut block_ext, mut block_rst) = if check == SubstitutionCheck::Affiliation {
-            (decl.final_extension, decl.final_restriction)
-        } else {
-            (decl.block_extension, decl.block_restriction)
+        // A restricted attribute has a governing type but no element
+        // declaration. An undeclared instance element has neither.
+        let (mut block_ext, mut block_rst) = match decl {
+            Some(d) if check == SubstitutionCheck::Affiliation => {
+                (d.final_extension, d.final_restriction)
+            }
+            Some(d) => (d.block_extension, d.block_restriction),
+            None if check == SubstitutionCheck::AttributeRestriction => (true, false),
+            None => return Ok(()),
         };
         if let Some(TypeDef::Complex(ct)) = self.resolve_type(selected) {
             block_ext |= ct.block_extension;
@@ -1452,18 +1545,7 @@ impl XsdValidator {
                     ct.base_type.as_ref()
                 }
                 TypeDef::Simple(st) => {
-                    // A restriction of xs:NMTOKENS, xs:IDREFS or xs:ENTITIES
-                    // keeps that built-in list as its base. Only a list
-                    // introduced by xs:list derives from xs:anySimpleType.
-                    let builtin_list = matches!(
-                        st.base,
-                        BuiltInType::NMTOKENS | BuiltInType::IDREFS | BuiltInType::ENTITIES
-                    );
-                    builtin = if (st.is_list && !builtin_list) || st.union_members.is_some() {
-                        &BuiltInType::AnySimpleType
-                    } else {
-                        &st.base
-                    };
+                    builtin = st.derivation_base();
                     st.base_type_ref.as_ref()
                 }
             };
@@ -2571,6 +2653,7 @@ impl XsdValidator {
                     node,
                     errors,
                     state,
+                    &[],
                 ),
                 // Inherited particles are shared with the base types: walk
                 // the segments in place instead of flattening them.
@@ -2585,6 +2668,7 @@ impl XsdValidator {
                         node,
                         errors,
                         state,
+                        &[],
                     )
                 }
             };
@@ -2620,6 +2704,7 @@ impl XsdValidator {
                     node,
                     errors,
                     state,
+                    &[],
                 );
                 for &remaining in &child_elements[consumed..] {
                     if let Some((_, _, local)) = doc.element_qname_parts(remaining) {
@@ -2641,6 +2726,7 @@ impl XsdValidator {
                     node,
                     errors,
                     state,
+                    &[],
                 );
                 for &remaining in &child_elements[consumed..] {
                     if let Some((_, _, local)) = doc.element_qname_parts(remaining) {
@@ -2899,6 +2985,30 @@ impl XsdValidator {
         jobs.clear();
     }
 
+    /// Append reachable first terms. Return whether the whole suffix
+    /// can be skipped to reach a repetition or enclosing group.
+    fn collect_starts<'a>(
+        particles: impl Iterator<Item = &'a Particle>,
+        out: &mut Vec<&'a Particle>,
+    ) -> bool {
+        for p in particles {
+            super::attribution::first_terms(p, out);
+            if !Self::particle_is_nullable(p) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A reachable element or substitution member takes priority over a wildcard.
+    fn matches_explicit(&self, terms: &[&Particle], ns: Option<&str>, local: &str) -> bool {
+        terms.iter().any(|term| {
+            matches!(&term.kind, ParticleKind::Element(d)
+                if (d.name == local && d.namespace.as_deref() == ns)
+                || self.element_matches_with_substitution(local, ns, d).is_some())
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn validate_sequence(
@@ -2911,6 +3021,7 @@ impl XsdValidator {
         parent: NodeId,
         errors: &mut Vec<ValidationError>,
         state: &mut ValidationState,
+        continuation: &[&Particle],
     ) -> usize {
         self.validate_sequence_over(
             doc,
@@ -2921,6 +3032,7 @@ impl XsdValidator {
             parent,
             errors,
             state,
+            continuation,
         )
     }
 
@@ -2938,6 +3050,7 @@ impl XsdValidator {
         parent: NodeId,
         errors: &mut Vec<ValidationError>,
         state: &mut ValidationState,
+        continuation: &[&'p Particle],
     ) -> usize
     where
         I: Iterator<Item = &'p Particle> + Clone,
@@ -2952,23 +3065,97 @@ impl XsdValidator {
 
         let mut child_idx = 0;
         let mut seq_reps = 0u64;
+        let mut spare_reps = 0u64;
+        // A run can cross a repetition boundary when all other particles
+        // can be skipped. Test once per sequence, never once per child.
+        let can_split = max_reps > 1
+            && particles
+                .clone()
+                .filter(|p| !Self::particle_is_nullable(p))
+                .take(2)
+                .count()
+                == 1;
         // One job buffer for every run of this sequence, however often it
         // repeats: short runs reuse it instead of allocating their own.
         let mut jobs: Vec<(NodeId, &ElementDecl)> = Vec::new();
 
         'outer: while seq_reps < max_reps {
+            // At a repetition boundary even a required leading wildcard
+            // can be bypassed if the whole group may finish here.
+            if seq_reps.saturating_add(spare_reps) >= compositor_min && !continuation.is_empty() {
+                if let Some((ns, _, local)) = children
+                    .get(child_idx)
+                    .and_then(|&id| doc.element_qname_parts(id))
+                {
+                    if self.matches_explicit(continuation, ns, local) {
+                        break;
+                    }
+                }
+            }
             let start_idx = child_idx;
 
             let mut remaining = particles.clone();
             while let Some(particle) = remaining.next() {
+                // Preserve nested choice batching unless a run can cross
+                // a repetition boundary in this sequence.
+                let particle = if can_split {
+                    Self::unwrap_singleton(particle)
+                } else {
+                    particle
+                };
                 let mut count = 0u64;
                 let max = match particle.max_occurs {
                     MaxOccurs::Bounded(n) => n,
                     MaxOccurs::Unbounded => u64::MAX,
                 };
 
+                // A sole required term can fill several repetitions. Take
+                // the fewest needed now and retain the other feasible
+                // partitions for the minimum and continuation checks.
+                let split = can_split
+                    && particle.min_occurs > 0
+                    && max > particle.min_occurs
+                    && seq_reps + 1 < max_reps;
+                let following_terms = || {
+                    let mut starts = Vec::new();
+                    if !Self::collect_starts(remaining.clone(), &mut starts) {
+                        return starts;
+                    }
+                    if seq_reps + 1 < max_reps {
+                        Self::collect_starts(particles.clone(), &mut starts);
+                    }
+                    if (seq_reps + 1).saturating_add(spare_reps) >= compositor_min
+                        || particles.clone().all(Self::particle_is_nullable)
+                    {
+                        starts.extend_from_slice(continuation);
+                    }
+                    starts
+                };
+
                 match &particle.kind {
                     ParticleKind::Element(decl) => {
+                        let match_child = |child| {
+                            let (ns, _, local) = doc.element_qname_parts(child)?;
+                            if local == decl.name && ns == decl.namespace.as_deref() {
+                                Some(decl)
+                            } else {
+                                self.element_matches_with_substitution(local, ns, decl)
+                            }
+                        };
+                        let max = if split {
+                            let run = Self::matching_run(
+                                &children[child_idx..],
+                                particle.min_occurs,
+                                max,
+                                max_reps - seq_reps,
+                                |child| match_child(child).is_some(),
+                            );
+                            seq_reps += run.reps - 1;
+                            spare_reps = spare_reps.saturating_add(run.spare);
+                            run.take
+                        } else {
+                            max
+                        };
                         let batch = state.parallel_available
                             && max >= PARALLEL_VALIDATE_THRESHOLD as u64
                             && children.len().saturating_sub(child_idx)
@@ -2980,19 +3167,9 @@ impl XsdValidator {
                         with_validation_team(batch, |team| {
                             while child_idx < children.len() && count < max {
                                 let child = children[child_idx];
-                                let Some((ns, _, local)) = doc.element_qname_parts(child) else {
+                                let Some(matched) = match_child(child) else {
                                     break;
                                 };
-                                let matched =
-                                    if local == decl.name && ns == decl.namespace.as_deref() {
-                                        decl
-                                    } else if let Some(subst) =
-                                        self.element_matches_with_substitution(local, ns, decl)
-                                    {
-                                        subst
-                                    } else {
-                                        break;
-                                    };
                                 if batch {
                                     jobs.push((child, matched));
                                     if jobs.len() == PARALLEL_VALIDATE_MAX_BATCH {
@@ -3009,7 +3186,9 @@ impl XsdValidator {
                             self.flush_matched_batch(doc, &mut jobs, errors, state, team);
                         });
                         if count < particle.min_occurs {
-                            if seq_reps >= compositor_min && child_idx == start_idx {
+                            if seq_reps.saturating_add(spare_reps) >= compositor_min
+                                && child_idx == start_idx
+                            {
                                 break 'outer;
                             }
                             errors.push(ValidationError {
@@ -3039,12 +3218,13 @@ impl XsdValidator {
                             parent,
                             errors,
                             state,
+                            &following_terms(),
                         );
                         // A failed probe for an optional repetition belongs to the
                         // following particle. Never discard errors after a match.
                         if consumed == 0
                             && child_idx == start_idx
-                            && seq_reps >= compositor_min
+                            && seq_reps.saturating_add(spare_reps) >= compositor_min
                             && errors.len() > before
                         {
                             errors.truncate(before);
@@ -3059,24 +3239,67 @@ impl XsdValidator {
                         // §3.9.4.3 gives an eligible element precedence over
                         // a wildcard. Look through nullable intervening groups.
                         let mut starts = Vec::new();
-                        if particle.min_occurs < max {
-                            for following in remaining.clone() {
-                                super::attribution::first_terms(following, &mut starts);
-                                if !Self::particle_is_nullable(following) {
-                                    break;
-                                }
+                        let max = if split {
+                            let mut suffix = Vec::new();
+                            let mut prefix = Vec::new();
+                            Self::collect_starts(remaining.clone(), &mut suffix);
+                            Self::collect_starts(particles.clone(), &mut prefix);
+                            let left = max_reps - seq_reps;
+                            let mut matched = 0u64;
+                            let run = Self::matching_run(
+                                &children[child_idx..],
+                                particle.min_occurs,
+                                max,
+                                left,
+                                |child| {
+                                    let Some((ns, _, local)) = doc.element_qname_parts(child)
+                                    else {
+                                        return false;
+                                    };
+                                    if !wildcard_allows_namespace(namespace_constraint, ns) {
+                                        return false;
+                                    }
+                                    if let Some((fewest, most)) =
+                                        Self::partitions(matched, particle.min_occurs, max, left)
+                                    {
+                                        if matched > 0
+                                            && (self.matches_explicit(&suffix, ns, local)
+                                                || fewest < left
+                                                    && self.matches_explicit(&prefix, ns, local)
+                                                || (seq_reps + most).saturating_add(spare_reps)
+                                                    >= compositor_min
+                                                    && self.matches_explicit(
+                                                        continuation,
+                                                        ns,
+                                                        local,
+                                                    ))
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                    matched += 1;
+                                    true
+                                },
+                            );
+                            seq_reps += run.reps - 1;
+                            spare_reps = spare_reps.saturating_add(run.spare);
+                            run.take
+                        } else {
+                            if particle.min_occurs < max {
+                                starts = following_terms();
                             }
-                        }
+                            max
+                        };
                         while child_idx < children.len() && count < max {
                             let child = children[child_idx];
                             let Some((elem_ns, _, local)) = doc.element_qname_parts(child) else {
                                 break;
                             };
-                            if count >= particle.min_occurs && starts.iter().any(|term| {
-                                matches!(&term.kind, ParticleKind::Element(d)
-                                    if (d.name == local && d.namespace.as_deref() == elem_ns)
-                                    || self.element_matches_with_substitution(local, elem_ns, d).is_some())
-                            }) { break; }
+                            if count >= particle.min_occurs
+                                && self.matches_explicit(&starts, elem_ns, local)
+                            {
+                                break;
+                            }
                             if wildcard_allows_namespace(namespace_constraint, elem_ns) {
                                 self.validate_wildcard_element(
                                     doc,
@@ -3092,7 +3315,9 @@ impl XsdValidator {
                             }
                         }
                         if count < particle.min_occurs {
-                            if seq_reps >= compositor_min && child_idx == start_idx {
+                            if seq_reps.saturating_add(spare_reps) >= compositor_min
+                                && child_idx == start_idx
+                            {
                                 break 'outer;
                             }
                             errors.push(ValidationError {
@@ -3122,7 +3347,9 @@ impl XsdValidator {
 
         // Empty repetitions can satisfy the remainder without looping up to
         // minOccurs, even when the last child was just consumed.
-        if seq_reps < compositor_min && !particles.clone().all(Self::particle_is_nullable) {
+        if seq_reps.saturating_add(spare_reps) < compositor_min
+            && !particles.clone().all(Self::particle_is_nullable)
+        {
             errors.push(ValidationError {
                 message: format!(
                     "Sequence must occur at least {} time(s), found {}",
@@ -3137,6 +3364,20 @@ impl XsdValidator {
         child_idx
     }
 
+    /// A 1..1 wrapper with one member contributes no extra choice of
+    /// partition. Keep the member's own bounds, including any gaps.
+    fn unwrap_singleton(mut p: &Particle) -> &Particle {
+        while matches!((p.min_occurs, p.max_occurs), (1, MaxOccurs::Bounded(1))) {
+            match &p.kind {
+                ParticleKind::Sequence(ps) | ParticleKind::Choice(ps) if ps.len() == 1 => {
+                    p = &ps[0]
+                }
+                _ => break,
+            }
+        }
+        p
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn validate_choice(
         &self,
@@ -3148,6 +3389,7 @@ impl XsdValidator {
         parent: NodeId,
         errors: &mut Vec<ValidationError>,
         state: &mut ValidationState,
+        continuation: &[&Particle],
     ) -> usize {
         let max_reps = match compositor_max {
             MaxOccurs::Bounded(n) => *n,
@@ -3175,6 +3417,7 @@ impl XsdValidator {
                 parent,
                 errors,
                 state,
+                continuation,
                 team,
             )
         })
@@ -3191,6 +3434,7 @@ impl XsdValidator {
         parent: NodeId,
         errors: &mut Vec<ValidationError>,
         state: &mut ValidationState,
+        continuation: &[&Particle],
         team: &mut ValidationTeam<'_, 'env>,
     ) -> usize {
         if !state.enter(doc, parent, errors) {
@@ -3238,6 +3482,7 @@ impl XsdValidator {
         // still be met.
         let mut spare_reps = 0u64;
 
+        let nullable = Self::choice_is_nullable(particles);
         while choice_reps < max_reps && child_idx < children.len() {
             let current_child = children[child_idx];
             let Some((elem_ns, _, elem_local)) = doc.element_qname_parts(current_child) else {
@@ -3246,11 +3491,20 @@ impl XsdValidator {
 
             let mut matched_any = false;
 
+            let can_finish =
+                |reps: u64| reps.saturating_add(spare_reps) >= compositor_min || nullable;
             let selected = preferred(elem_ns, elem_local);
+            if selected.is_none()
+                && can_finish(choice_reps)
+                && self.matches_explicit(continuation, elem_ns, elem_local)
+            {
+                break;
+            }
             for (index, p) in particles.iter().enumerate() {
                 if selected.is_some_and(|i| i != index) {
                     continue;
                 }
+                let p = Self::unwrap_singleton(p);
                 if matches!(p.max_occurs, MaxOccurs::Bounded(0)) {
                     continue;
                 }
@@ -3276,7 +3530,7 @@ impl XsdValidator {
                                     self.element_matches_with_substitution(clocal, cns, decl)
                                 }
                             };
-                            let run = Self::choice_run(
+                            let run = Self::matching_run(
                                 &children[child_idx..],
                                 p.min_occurs,
                                 max,
@@ -3322,49 +3576,39 @@ impl XsdValidator {
                             break;
                         }
                     }
-                    ParticleKind::Sequence(sub_particles) => {
-                        let sub_min = p.min_occurs;
-                        let sub_max = &p.max_occurs;
+                    ParticleKind::Sequence(sub_particles) | ParticleKind::Choice(sub_particles) => {
                         let before_errors = errors.len();
-                        let consumed = self.validate_sequence(
+                        let validate = match p.kind {
+                            ParticleKind::Sequence(_) => Self::validate_sequence,
+                            _ => Self::validate_choice,
+                        };
+                        let mut following = Vec::new();
+                        if choice_reps + 1 < max_reps {
+                            for alternative in particles {
+                                super::attribution::first_terms(alternative, &mut following);
+                            }
+                        }
+                        if can_finish(choice_reps + 1) {
+                            following.extend_from_slice(continuation);
+                        }
+                        let consumed = validate(
+                            self,
                             doc,
                             &children[child_idx..],
                             sub_particles,
-                            sub_min,
-                            sub_max,
+                            p.min_occurs,
+                            &p.max_occurs,
                             parent,
                             errors,
                             state,
+                            &following,
                         );
                         if consumed > 0 {
                             child_idx += consumed;
                             matched_any = true;
                             break;
-                        } else if errors.len() > before_errors {
-                            errors.truncate(before_errors);
                         }
-                    }
-                    ParticleKind::Choice(sub_particles) => {
-                        let sub_min = p.min_occurs;
-                        let sub_max = &p.max_occurs;
-                        let before_errors = errors.len();
-                        let consumed = self.validate_choice(
-                            doc,
-                            &children[child_idx..],
-                            sub_particles,
-                            sub_min,
-                            sub_max,
-                            parent,
-                            errors,
-                            state,
-                        );
-                        if consumed > 0 {
-                            child_idx += consumed;
-                            matched_any = true;
-                            break;
-                        } else if errors.len() > before_errors {
-                            errors.truncate(before_errors);
-                        }
+                        errors.truncate(before_errors);
                     }
                     ParticleKind::Any {
                         namespace_constraint,
@@ -3377,7 +3621,7 @@ impl XsdValidator {
                             };
                             let remaining = max_reps - choice_reps;
                             let mut matched = 0u64;
-                            let run = Self::choice_run(
+                            let run = Self::matching_run(
                                 &children[child_idx..],
                                 p.min_occurs,
                                 max,
@@ -3387,16 +3631,22 @@ impl XsdValidator {
                                     else {
                                         return false;
                                     };
-                                    // cvc-accept (§3.9.4.3). The next element
-                                    // can compete only if the wildcard run so
-                                    // far can end and another choice can begin.
-                                    let reps = matched.div_ceil(max);
-                                    if !wildcard_allows_namespace(namespace_constraint, ns)
-                                        || (reps < remaining
-                                            && matched >= reps.saturating_mul(p.min_occurs)
-                                            && preferred(ns, local).is_some())
-                                    {
+                                    if !wildcard_allows_namespace(namespace_constraint, ns) {
                                         return false;
+                                    }
+                                    // A run may fit in one repetition and also
+                                    // be splittable across several. The fewest
+                                    // determines whether a new branch can start.
+                                    // The most determines whether we can exit.
+                                    if let Some((fewest, most)) =
+                                        Self::partitions(matched, p.min_occurs, max, remaining)
+                                    {
+                                        if fewest < remaining && preferred(ns, local).is_some()
+                                            || can_finish(choice_reps + most)
+                                                && self.matches_explicit(continuation, ns, local)
+                                        {
+                                            return false;
+                                        }
                                     }
                                     matched += 1;
                                     true
@@ -3445,9 +3695,7 @@ impl XsdValidator {
             CHOICE_JOB_CAPACITY.with(|c| c.set(jobs.capacity()));
         }
         self.flush_matched_batch(doc, &mut jobs, errors, state, team);
-        if choice_reps.saturating_add(spare_reps) < compositor_min
-            && !Self::choice_is_nullable(particles)
-        {
+        if choice_reps.saturating_add(spare_reps) < compositor_min && !nullable {
             let (node, message) = match children.get(child_idx) {
                 Some(&child) => {
                     let local = doc
@@ -3473,21 +3721,29 @@ impl XsdValidator {
         child_idx
     }
 
-    /// Decide how much of the run of `children` matching one choice
-    /// alternative (occurring `min..=max` times) to consume when `remaining`
-    /// repetitions of the choice are left.
+    /// A wildcard may yield only at a feasible partition boundary.
+    /// The shortest partition leaves room for further repetitions, while
+    /// the longest determines whether the enclosing minimum can be met.
+    fn partitions(count: u64, min: u64, max: u64, remaining: u64) -> Option<(u64, u64)> {
+        let fewest = count.div_ceil(max);
+        let most = count.checked_div(min).unwrap_or(remaining).min(remaining);
+        (fewest <= most).then_some((fewest, most))
+    }
+
+    /// Decide how much of a matching run can fit in the remaining group
+    /// repetitions without committing to a single partition (§3.9.4.3).
     ///
     /// `k` repetitions hold between `k * min` and `k * max` children, so the
     /// longest prefix that some `k <= remaining` can hold is taken, as the
     /// fewest repetitions that hold it. A run shorter than `min` is taken
     /// whole as one repetition for the caller to report.
-    fn choice_run(
+    fn matching_run(
         children: &[NodeId],
         min: u64,
         max: u64,
         remaining: u64,
         mut matches: impl FnMut(NodeId) -> bool,
-    ) -> ChoiceRun {
+    ) -> ParticleRun {
         let limit = remaining.saturating_mul(max);
         let mut run = 0u64;
         for &child in children {
@@ -3508,7 +3764,7 @@ impl XsdValidator {
             Some(most) => most.min(remaining),
             None => remaining,
         };
-        ChoiceRun {
+        ParticleRun {
             take,
             reps,
             spare: most.saturating_sub(reps),

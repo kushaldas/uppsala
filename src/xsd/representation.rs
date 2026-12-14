@@ -15,27 +15,32 @@ use crate::writer::{is_valid_xml_ncname, is_valid_xml_qname};
 use super::{is_xs_element, SchemaAttributes, XSI_NAMESPACE, XS_NAMESPACE};
 
 /// Check the document in source order without recursing on schema depth.
-/// Return whether the document defines or references model groups.
 /// Annotation payloads are application data even when they contain XSD examples.
 pub(super) fn check_document(
     doc: &Document,
     root: NodeId,
     inherited_target: Option<&str>,
-) -> XmlResult<bool> {
-    let mut has_groups = false;
+) -> XmlResult<()> {
     let schema = doc.element(root).unwrap();
     // Chameleon inclusion assigns the effective namespace before
     // checking import and local declaration constraints (§4.2.3).
-    let target = schema
-        .schema_attribute("targetNamespace")
-        .or(inherited_target);
+    let declared = schema.schema_attribute("targetNamespace");
+    let target = declared.or(inherited_target);
+    let chameleon = inherited_target.filter(|_| declared.is_none());
+    // Section 3.17.6.2 checks the document *using* a component QName.
+    // Other modules may supply locations, but cannot grant import scope.
+    let imports: HashSet<_> = doc
+        .children_iter(root)
+        .filter_map(|id| doc.element(id))
+        .filter(|e| is_xs_element(e) && e.name.local_name == "import")
+        .map(|e| e.schema_attribute("namespace"))
+        .collect();
     let mut names = HashSet::new();
     let mut ids = HashSet::new();
     let mut pending = vec![(root, "")];
     while let Some((node, parent)) = pending.pop() {
         let elem = doc.element(node).unwrap();
         let kind = elem.name.local_name.as_ref();
-        has_groups |= kind == "group";
         let attr = |name| elem.schema_attribute(name);
         let global = matches!(parent, "schema" | "redefine" | "override");
         let error = |why: &str| {
@@ -101,6 +106,32 @@ pub(super) fn check_document(
             if !valid {
                 return Err(error(&format!("invalid {key} value '{value}'")));
             }
+            if matches!(
+                key,
+                "type"
+                    | "base"
+                    | "ref"
+                    | "refer"
+                    | "itemType"
+                    | "memberTypes"
+                    | "substitutionGroup"
+                    | "defaultAttributes"
+            ) {
+                for qname in value.split_ascii_whitespace() {
+                    let (ns, _) = super::parser::resolve_qname(doc, node, qname, key)?;
+                    // Unqualified component references in a chameleon source
+                    // acquire the including namespace before resolution.
+                    let ns = ns.as_deref().or(chameleon);
+                    if ns != target
+                        && !matches!(ns, Some(XS_NAMESPACE | XSI_NAMESPACE))
+                        && !imports.contains(&ns)
+                    {
+                        return Err(error(&format!(
+                            "reference '{qname}' requires an import in this schema document"
+                        )));
+                    }
+                }
+            }
         }
 
         if matches!(kind, "appinfo" | "documentation") {
@@ -152,6 +183,9 @@ pub(super) fn check_document(
             || count("defaultOpenContent") > 1
         {
             return Err(error("duplicate child component"));
+        }
+        if parent == "redefine" && matches!(kind, "group" | "attributeGroup") {
+            check_self_references(doc, node, kind, target)?;
         }
         if matches!(kind, "group" | "attributeGroup") && !global && attr("ref").is_none() {
             return Err(error("missing group ref"));
@@ -384,7 +418,7 @@ pub(super) fn check_document(
             return Err(error("unsupported notQName exclusions"));
         }
     }
-    Ok(has_groups)
+    Ok(())
 }
 
 /// src-element 4.3 and src-attribute 6.3 allow a different namespace
@@ -594,4 +628,52 @@ fn child_rank(parent: &str, kind: &str, child: &str, global: bool) -> Option<u8>
         "keyref" | "key" | "unique" if child == "field" => Some(2),
         _ => None,
     }
+}
+
+/// Count references before dropping disabled particles or deduplicating
+/// attribute uses. Local element types start a different scope (§4.2.4).
+fn check_self_references(
+    doc: &Document,
+    node: NodeId,
+    kind: &str,
+    target: Option<&str>,
+) -> XmlResult<()> {
+    let Some(name) = doc.element(node).and_then(|e| e.schema_attribute("name")) else {
+        return Err(XmlError::validation("Missing redefined group name"));
+    };
+    let target = target.map(str::to_owned);
+    let mut pending = vec![node];
+    let mut found = false;
+    while let Some(parent) = pending.pop() {
+        for child in doc.children_iter(parent) {
+            let Some(e) = doc.element(child).filter(|e| is_xs_element(e)) else {
+                continue;
+            };
+            if matches!(e.name.local_name.as_ref(), "sequence" | "choice" | "all") {
+                pending.push(child);
+            }
+            if e.name.local_name != kind {
+                continue;
+            }
+            let Some(reference) = e.schema_attribute("ref") else {
+                continue;
+            };
+            let (ns, local) = super::parser::resolve_component_ref(doc, child, reference, &target)?;
+            if ns != target || local != name {
+                continue;
+            }
+            if found
+                || !matches!(
+                    super::parser::occurrence_bounds(e)?,
+                    (1, super::types::MaxOccurs::Bounded(1))
+                )
+            {
+                return Err(XmlError::validation(format!(
+                    "Redefined {kind} '{name}' permits only one self-reference with occurrence bounds 1..1"
+                )));
+            }
+            found = true;
+        }
+    }
+    Ok(())
 }

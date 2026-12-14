@@ -13,7 +13,7 @@
 //! | `parse_any_attribute` | `<xs:anyAttribute>` → `AttributeWildcard` |
 //! | `parse_attribute_group_def` | `<xs:attributeGroup>` definition |
 //! | `parse_model_group_def` | `<xs:group>` definition (sequence/choice/all) |
-//! | `strip_prefix` | Removes namespace prefix from a QName string |
+//! | `resolve_component_ref` | Resolves element, attribute and group references |
 //! | `parse_particles` | Children of a compositor → `Vec<Particle>` |
 //! | `parse_attribute_decl` | `<xs:attribute>` → `AttributeDecl` |
 //! | `parse_simple_type` | `<xs:simpleType>` → `TypeDef::Simple` (with facets, list detection) |
@@ -383,8 +383,8 @@ pub(super) fn resolve_qname(
 }
 
 /// An unprefixed reference in a chameleon document acquires the
-/// including namespace together with the group declaration (§4.2.3).
-pub(super) fn resolve_group_name(
+/// including namespace together with its declaration (§4.2.3).
+pub(super) fn resolve_component_ref(
     doc: &Document,
     node: NodeId,
     name: &str,
@@ -592,15 +592,38 @@ pub(super) fn parse_complex_type(
     let mut content = ContentModel::Empty;
     let mut attributes = Vec::new();
     let mut attribute_wildcard: Option<AttributeWildcard> = None;
+    let mut local_wildcard = None;
     let mut base_type: Option<(Option<String>, String)> = None;
     let mut derived_by_extension: Option<bool> = None;
     let mut extends_any_type = false;
     let mut simple_facets = Vec::new();
-    let mut group_ref = None;
-    let mut attribute_group_refs: Vec<(Option<String>, String)> = Vec::new();
+    // Explicit, inherited and default groups all use the same QName
+    // resolution and wildcard intersection in this source document.
+    let mut attribute_group_refs = std::collections::HashSet::new();
+    let mut add_group = |id,
+                         name: &str,
+                         attributes: &mut Vec<AttributeDecl>,
+                         wildcard: &mut Option<AttributeWildcard>|
+     -> XmlResult<()> {
+        let key = resolve_component_ref(doc, id, name, schema_target_ns)?;
+        let group = attribute_groups.get(&key).ok_or_else(|| {
+            XmlError::validation(format!("Unresolved attributeGroup reference '{name}'"))
+        })?;
+        if attribute_group_refs.insert(key) {
+            attributes.extend(group.attributes.iter().cloned());
+            if let Some(wc) = &group.wildcard {
+                if let Some(current) = wildcard {
+                    current.intersect_with(wc);
+                } else {
+                    *wildcard = Some(wc.clone());
+                }
+            }
+        }
+        Ok(())
+    };
 
     // Both direct models and derivations use the same reference bounds.
-    let mut parse_model =
+    let parse_model =
         |id, elem: &crate::dom::Element, content: &mut ContentModel| -> XmlResult<()> {
             let (min_occurs, max_occurs) = occurrence_bounds(elem)?;
             // Zero/zero contributes no particle (§§3.7.2, 3.8.2). In an
@@ -611,7 +634,7 @@ pub(super) fn parse_complex_type(
             if elem.name.local_name == "group" {
                 if let Some(name) = elem.schema_attribute("ref") {
                     let reference = ModelGroupRef {
-                        key: resolve_group_name(doc, id, name, schema_target_ns)?,
+                        key: resolve_component_ref(doc, id, name, schema_target_ns)?,
                         min_occurs,
                         max_occurs,
                     };
@@ -619,7 +642,6 @@ pub(super) fn parse_complex_type(
                         XmlError::validation(format!("Unresolved model group '{name}'"))
                     })?;
                     *content = reference.instantiate(group)?;
-                    group_ref = Some(reference);
                 }
             } else {
                 let particles = parse_particles(
@@ -657,31 +679,11 @@ pub(super) fn parse_complex_type(
                     attributes.push(parse_attribute_decl(doc, child, target_ns)?);
                 }
                 "anyAttribute" => {
-                    let new_wc = parse_any_attribute(child_elem, target_ns);
-                    // Intersect with existing wildcard if present
-                    attribute_wildcard = match attribute_wildcard {
-                        Some(existing_wc) => existing_wc.intersect(&new_wc),
-                        None => Some(new_wc),
-                    };
+                    local_wildcard = Some(parse_any_attribute(child_elem, target_ns));
                 }
                 "attributeGroup" => {
-                    // Resolve attributeGroup ref
-                    if let Some(ref_name) = child_elem.schema_attribute("ref") {
-                        let local_name = strip_prefix(ref_name);
-                        let ref_ns = resolve_ref_namespace(doc, child, ref_name, target_ns);
-                        let key = (ref_ns, local_name.to_string());
-                        // Track the unresolved reference for potential re-resolution after redefine
-                        attribute_group_refs.push(key.clone());
-                        if let Some(ag) = attribute_groups.get(&key) {
-                            attributes.extend(ag.attributes.iter().cloned());
-                            // Merge wildcard: intersect if both have one
-                            if let Some(ref ag_wc) = ag.wildcard {
-                                attribute_wildcard = match attribute_wildcard {
-                                    Some(existing_wc) => existing_wc.intersect(ag_wc),
-                                    None => Some(ag_wc.clone()),
-                                };
-                            }
-                        }
+                    if let Some(name) = child_elem.schema_attribute("ref") {
+                        add_group(child, name, &mut attributes, &mut attribute_wildcard)?;
                     }
                 }
                 "simpleContent" | "complexContent" => {
@@ -732,7 +734,6 @@ pub(super) fn parse_complex_type(
                                         }
                                     }
                                     // Parse attributes and anyAttribute within extension/restriction
-                                    let mut local_wildcard: Option<AttributeWildcard> = None;
                                     for gc_child in doc.children(grandchild) {
                                         if let Some(NodeKind::Element(gc_child_elem)) =
                                             doc.node_kind(gc_child)
@@ -768,45 +769,17 @@ pub(super) fn parse_complex_type(
                                                     if let Some(ref_name) =
                                                         gc_child_elem.schema_attribute("ref")
                                                     {
-                                                        let ag_local = strip_prefix(ref_name);
-                                                        let ag_ns = resolve_ref_namespace(
-                                                            doc, gc_child, ref_name, target_ns,
-                                                        );
-                                                        let key = (ag_ns, ag_local.to_string());
-                                                        if let Some(ag) = attribute_groups.get(&key)
-                                                        {
-                                                            attributes.extend(
-                                                                ag.attributes.iter().cloned(),
-                                                            );
-                                                            if let Some(ref ag_wc) = ag.wildcard {
-                                                                local_wildcard =
-                                                                    match local_wildcard {
-                                                                        Some(existing_wc) => {
-                                                                            existing_wc
-                                                                                .intersect(ag_wc)
-                                                                        }
-                                                                        None => Some(ag_wc.clone()),
-                                                                    };
-                                                            }
-                                                        }
+                                                        add_group(
+                                                            gc_child,
+                                                            ref_name,
+                                                            &mut attributes,
+                                                            &mut attribute_wildcard,
+                                                        )?;
                                                     }
                                                 }
                                                 _ => {}
                                             }
                                         }
-                                    }
-                                    // For extension: wildcard is union of base + derived
-                                    // For restriction: wildcard from derived overrides base
-                                    // (Base wildcard will be resolved during validation
-                                    //  since we don't have access to all types yet)
-                                    if is_extension {
-                                        // Store the derived wildcard; base wildcard merge
-                                        // happens during validation via type resolution
-                                        attribute_wildcard = local_wildcard;
-                                    } else {
-                                        // Restriction: derived wildcard (if present) replaces base
-                                        // If no wildcard in restriction, it means no wildcard
-                                        attribute_wildcard = local_wildcard;
                                     }
                                 }
                                 _ => {}
@@ -830,22 +803,18 @@ pub(super) fn parse_complex_type(
                 .element(root)
                 .and_then(|e| e.schema_attribute("defaultAttributes"))
             {
-                let key = resolve_qname(doc, root, name, "defaultAttributes")?;
-                let group = attribute_groups.get(&key).ok_or_else(|| {
-                    XmlError::validation(format!("Unknown default attribute group '{name}'"))
-                })?;
-                if !attribute_group_refs.contains(&key) {
-                    attribute_group_refs.push(key);
-                    attributes.extend(group.attributes.iter().cloned());
-                    if let Some(wc) = &group.wildcard {
-                        attribute_wildcard = match attribute_wildcard {
-                            Some(current) => current.intersect(wc),
-                            None => Some(wc.clone()),
-                        };
-                    }
-                }
+                add_group(root, name, &mut attributes, &mut attribute_wildcard)?;
             }
         }
+    }
+
+    // Compute the complete wildcard before union with the base in the
+    // extension cache. Direct types and both derivation forms follow §3.4.2.5.
+    if let Some(mut local) = local_wildcard {
+        if let Some(groups) = &attribute_wildcard {
+            local.intersect_with(groups);
+        }
+        attribute_wildcard = Some(local);
     }
 
     let final_set = elem
@@ -877,8 +846,6 @@ pub(super) fn parse_complex_type(
         derived_by_extension,
         block_extension: block_ext,
         block_restriction: block_rst,
-        group_ref,
-        attribute_group_refs,
         cache: std::sync::OnceLock::new(),
     }))
 }
@@ -948,14 +915,13 @@ pub(super) fn parse_any_attribute(
 
 /// Parse a top-level `<xs:attributeGroup>` definition.
 ///
-/// Collects attribute declarations, nested attributeGroup references, and
-/// an optional `anyAttribute` wildcard.
+/// Parse only local declarations. Nested references are resolved in the
+/// dependency graph after all modules have supplied their declarations.
 pub(super) fn parse_attribute_group_def(
     doc: &Document,
     node: NodeId,
     target_ns: &Option<String>,
     global_attributes: &HashMap<(Option<String>, String), AttributeDecl>,
-    attribute_groups: &HashMap<(Option<String>, String), AttributeGroupDef>,
 ) -> XmlResult<AttributeGroupDef> {
     let mut attributes = Vec::new();
     let mut wildcard: Option<AttributeWildcard> = None;
@@ -976,23 +942,6 @@ pub(super) fn parse_attribute_group_def(
                         }
                     }
                     attributes.push(attr);
-                }
-                "attributeGroup" => {
-                    // Resolve attributeGroup ref (used in redefine self-references)
-                    if let Some(ref_name) = child_elem.schema_attribute("ref") {
-                        let local_name = strip_prefix(ref_name);
-                        let ref_ns = resolve_ref_namespace(doc, child, ref_name, target_ns);
-                        let key = (ref_ns, local_name.to_string());
-                        if let Some(ag) = attribute_groups.get(&key) {
-                            attributes.extend(ag.attributes.iter().cloned());
-                            if let Some(ref ag_wc) = ag.wildcard {
-                                wildcard = match wildcard {
-                                    Some(existing_wc) => existing_wc.intersect(ag_wc),
-                                    None => Some(ag_wc.clone()),
-                                };
-                            }
-                        }
-                    }
                 }
                 "anyAttribute" => {
                     wildcard = Some(parse_any_attribute(child_elem, target_ns));
@@ -1067,40 +1016,6 @@ pub(super) fn parse_model_group_def(
     Ok(ModelGroupDef { content })
 }
 
-/// Strip namespace prefix from a QName (e.g., `"xs:string"` → `"string"`).
-pub(super) fn strip_prefix(qname: &str) -> &str {
-    match qname.find(':') {
-        Some(pos) => &qname[pos + 1..],
-        None => qname,
-    }
-}
-
-/// Resolve the namespace URI for a QName `ref=` attribute at an XSD node.
-///
-/// For prefixed refs (e.g. `"b:foo"`) the prefix is resolved against the
-/// in-scope namespace declarations on the `ref`-bearing node — typically the
-/// foreign namespace introduced via `xs:import`. For unprefixed refs the
-/// fallback namespace (usually the schema's `targetNamespace`) is returned.
-///
-/// Used by element references. Attribute and model group references are resolved
-/// as QNames by `resolve_qname`, including their in-scope default namespace.
-pub(super) fn resolve_ref_namespace(
-    doc: &Document,
-    node: NodeId,
-    ref_name: &str,
-    fallback_ns: &Option<String>,
-) -> Option<String> {
-    match ref_name.find(':') {
-        Some(colon_idx) => {
-            let prefix = &ref_name[..colon_idx];
-            build_resolver_for_node(doc, node)
-                .resolve(prefix)
-                .map(|uri| uri.to_string())
-        }
-        None => fallback_ns.clone(),
-    }
-}
-
 /// Parse the children of a compositor (`sequence`, `choice`, `all`) into a
 /// vector of `Particle` values.
 ///
@@ -1153,18 +1068,12 @@ fn parse_particles(
                 "element" => {
                     // Check if this is an element reference (<element ref="..."/>)
                     if let Some(ref_name) = child_elem.schema_attribute("ref") {
-                        let local_name = strip_prefix(ref_name);
-                        // Prefixed refs resolve via the in-scope namespace
-                        // declarations on the `<xs:element>` node (typically
-                        // a foreign namespace introduced via xs:import);
-                        // unprefixed refs fall back to the schema's target
-                        // namespace. Routed through the same helper as every
-                        // other `ref=` site in this module.
-                        let ref_ns = resolve_ref_namespace(doc, child, ref_name, schema_target_ns);
+                        let (ref_ns, local_name) =
+                            resolve_component_ref(doc, child, ref_name, schema_target_ns)?;
                         particles.push(Particle {
                             kind: ParticleKind::Element(ElementDecl {
                                 origin: std::sync::Arc::new(()),
-                                name: local_name.to_string(),
+                                name: local_name,
                                 namespace: ref_ns,
                                 type_ref: TypeRef::BuiltIn(BuiltInType::AnyType),
                                 alternatives: Vec::new(),
@@ -1239,7 +1148,7 @@ fn parse_particles(
                 }
                 "group" => {
                     if let Some(ref_name) = child_elem.schema_attribute("ref") {
-                        let key = resolve_group_name(doc, child, ref_name, schema_target_ns)?;
+                        let key = resolve_component_ref(doc, child, ref_name, schema_target_ns)?;
                         let mg = model_groups.get(&key).ok_or_else(|| {
                             XmlError::validation(format!("Unresolved model group '{ref_name}'"))
                         })?;
@@ -1344,7 +1253,7 @@ pub(super) fn parse_attribute_decl(
         };
         (n.to_string(), namespace, false, qualified)
     } else if let Some(ref_name) = elem.schema_attribute("ref") {
-        let (ns, name) = resolve_qname(doc, node, ref_name, "ref")?;
+        let (ns, name) = resolve_component_ref(doc, node, ref_name, schema_target_ns)?;
         (name, ns, true, false)
     } else {
         return Err(XmlError::validation(
@@ -1367,7 +1276,7 @@ pub(super) fn parse_attribute_decl(
                 }
             }
         }
-        found_inline.unwrap_or(TypeRef::BuiltIn(BuiltInType::String))
+        found_inline.unwrap_or(TypeRef::BuiltIn(BuiltInType::AnySimpleType))
     };
 
     let required = elem.schema_attribute("use") == Some("required");

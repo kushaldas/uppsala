@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. [ADR 0027](0027-xsts-instance-expectations.md) updates the runner and counts.
 
 ## Context
 
