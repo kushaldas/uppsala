@@ -1481,8 +1481,8 @@ fn imported_group_members_keep_the_authors_namespace() {
     check_group_owners(false);
 }
 
+// PR 83 r4909865248
 #[test]
-#[ignore = "PR 83 r4909865248: chameleon fixup rewrites imported group members"]
-fn review_open_chameleon_group_members_keep_the_authors_namespace() {
+fn review_chameleon_group_members_keep_the_authors_namespace() {
     check_group_owners(true);
 }

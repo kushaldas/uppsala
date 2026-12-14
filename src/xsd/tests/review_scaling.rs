@@ -117,9 +117,9 @@ fn substitution_chain_still_reaches_a_distant_member() {
     affiliations(Shape::Chain, 32, true);
 }
 
+// PR 83 r4909866034
 #[test]
-#[ignore = "PR 83 r4909866034: unused substitution chains materialize transitive memberships"]
-fn review_open_unused_substitution_chains_have_linear_storage() {
+fn review_unused_substitution_chains_have_linear_storage() {
     let samples = SIZES.map(|n| affiliations(Shape::Chain, n, false));
     // With no consumer, storing one direct adjacency per edge is sufficient.
     // Allow a second entry per edge for a reverse index.

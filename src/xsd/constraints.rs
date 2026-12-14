@@ -182,7 +182,7 @@ impl XsdValidator {
             };
             let ty = &global.unwrap_or(attr).type_ref;
             self.check_default(doc, root, &attr.name, ty, value, true)?;
-            context_defaults |= self.id_type(ty, self.resolve_type(ty)).is_some();
+            context_defaults |= self.id_kind(ty, self.resolve_type(ty)).is_some();
 
             // au-props-correct 3. A use cannot replace a fixed declaration
             // with a default or a different value. Both QNames use schema bindings.
@@ -295,9 +295,11 @@ impl XsdValidator {
         let Some(cache) = self.cached_type(ct) else {
             return false;
         };
-        if cache.content_kind != ContentKind::Mixed {
-            return false;
-        }
+        cache.content_kind == ContentKind::Mixed && Self::content_emptiable(ct, cache)
+    }
+
+    /// Check the effective particle, including inherited extension segments.
+    pub(super) fn content_emptiable(ct: &ComplexTypeDef, cache: &ComplexTypeCache) -> bool {
         if let Some(merged) = &cache.effective_particles {
             return cache.all_min == Some(0)
                 || merged.segments().iter().all(Self::particle_is_nullable);
@@ -308,7 +310,9 @@ impl XsdValidator {
                 *min == 0 || ps.iter().all(Self::particle_is_nullable)
             }
             ContentModel::Empty | ContentModel::Any => true,
-            ContentModel::SimpleContent(_) => false,
+            // A compositor-free extension of anyType inherits its
+            // optional wildcard. True simple content cannot become empty.
+            ContentModel::SimpleContent(_) => cache.content_kind == ContentKind::Mixed,
         }
     }
 }
@@ -368,23 +372,42 @@ impl XsdValidator {
             }
         }
 
+        Ok(())
+    }
+
+    /// Only a particle referencing a global head can consume substitutions.
+    /// Keep direct affiliations for all declarations and expand the reverse
+    /// graph once per referenced head, independent of the number of paths.
+    pub(super) fn index_substitution_members(
+        &mut self,
+        heads: std::collections::HashSet<QNameKey>,
+    ) {
+        self.substitution_groups.clear();
+        if heads.is_empty() {
+            return;
+        }
+        let mut direct = std::collections::HashMap::<_, Vec<_>>::new();
         for (key, decl) in &self.elements {
-            if decl.substitution_heads.is_empty() {
-                continue;
-            }
-            let mut seen = HashSet::new();
-            let mut heads: Vec<_> = decl.substitution_heads.iter().collect();
-            while let Some(head) = heads.pop() {
-                if seen.insert(head) {
-                    self.substitution_groups
-                        .entry(head.clone())
-                        .or_default()
-                        .push(key.clone());
-                    heads.extend(self.elements[head].substitution_heads.iter());
-                }
+            for head in &decl.substitution_heads {
+                direct.entry(head).or_default().push(key);
             }
         }
-        Ok(())
+        for head in heads {
+            let Some(children) = direct.get(&head) else {
+                continue;
+            };
+            let mut work = children.clone();
+            let mut seen = std::collections::HashSet::new();
+            while let Some(key) = work.pop() {
+                if seen.insert(key) {
+                    if let Some(next) = direct.get(key) {
+                        work.extend(next);
+                    }
+                }
+            }
+            self.substitution_groups
+                .insert(head, seen.into_iter().cloned().collect());
+        }
     }
 
     /// The affiliation graph includes even heads which block substitution.

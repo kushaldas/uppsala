@@ -580,3 +580,32 @@ fn repeated_wildcards_split_before_optional_or_enclosing_elements() {
         ],
     );
 }
+
+/// §3.4.2.3.3(2.1) examines literal children. A non-disabled group
+/// reference supplies a particle even when its model has no members.
+/// Joining all to a sequence would violate §3.8.6.2.
+#[test]
+fn empty_group_reference_preserves_its_compositor_and_bounds() {
+    for min in [0, 1] {
+        let base=format!("<xs:complexType name='B'><xs:all minOccurs='{min}'><xs:element name='a'/></xs:all></xs:complexType>
+        <xs:group name='S'><xs:sequence/></xs:group><xs:group name='A'><xs:all/></xs:group>");
+        let extend = |body: &str| {
+            format!("{base}{}", root(&format!("<xs:complexContent><xs:extension base='B'>{body}</xs:extension></xs:complexContent>")))
+        };
+        let cases = [("", min == 0), ("<a/>", true), ("<a/><a/>", false)];
+        check(&extend("<xs:sequence/>"), &cases);
+        check(
+            &extend("<xs:group ref='S' minOccurs='0' maxOccurs='0'/>"),
+            &cases,
+        );
+        reject(&extend("<xs:group ref='S'/>"));
+        check(
+            &extend(&format!("<xs:group ref='A' minOccurs='{min}'/>")),
+            &cases,
+        );
+        reject(&extend(&format!(
+            "<xs:group ref='A' minOccurs='{}'/>",
+            1 - min
+        )));
+    }
+}

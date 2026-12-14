@@ -44,6 +44,44 @@ pub(crate) fn wildcard_allows_namespace(
     }
 }
 
+/// A base extension accepts a union of constraints. For a finite
+/// restriction test every name. For a cofinite one the base must have a
+/// cofinite arm, and only its exclusions and the absent namespace need
+/// individual checks against the other arms (§3.10.6).
+pub(super) fn restricts(
+    derived: &super::types::AttributeWildcard,
+    base: &super::types::EffectiveWildcard,
+) -> bool {
+    use super::types::ProcessContents::{Lax, Skip, Strict};
+    if matches!(
+        (&base.process_contents, &derived.process_contents),
+        (Strict, Lax | Skip) | (Lax, Skip)
+    ) {
+        return false;
+    }
+    let ns = &derived.namespace_constraint;
+    if let Some(names) = finite_namespaces(ns) {
+        return names.iter().all(|n| base.allows_namespace(n.as_deref()));
+    }
+    if wildcard_allows_namespace(ns, None) && !base.allows_namespace(None) {
+        return false;
+    }
+    let covered = |uri: &String| {
+        !wildcard_allows_namespace(ns, Some(uri)) || base.allows_namespace(Some(uri))
+    };
+    for part in base.constraints.segments().iter() {
+        match part {
+            NamespaceConstraint::Any | NamespaceConstraint::NotLocal => return true,
+            NamespaceConstraint::Other(excluded) => return excluded.as_ref().is_none_or(covered),
+            NamespaceConstraint::Not(excluded) | NamespaceConstraint::AnyExcept(excluded) => {
+                return excluded.iter().all(covered)
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Compute the intersection of two namespace constraints.
 ///
 /// Returns `None` if the intersection is empty (no namespace allowed by both).

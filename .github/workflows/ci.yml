@@ -62,6 +62,12 @@ jobs:
       - name: Security regression tests
         run: cargo test --test security_regressions --test hardening_regressions --test security_audit
 
+      - name: Namespace and XSLT regressions
+        run: cargo test --test implicit_xml_namespace --test xslt_conformance --test xslt_namespace_review --test xslt_parameters
+
+      - name: Documentation tests
+        run: cargo test --doc
+
       - name: W3C XML conformance
         run: cargo test --test w3c_xmlconf -- --nocapture
 

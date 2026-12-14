@@ -91,6 +91,8 @@ pub(super) struct TypeAlternative {
 /// constraints belong to the containing [`Particle`].
 #[derive(Debug, Clone)]
 pub(crate) struct ElementDecl {
+    /// Expanded group members already carry their author's QName bindings.
+    pub(super) from_group: bool,
     /// Cloning a group preserves the component's identity (§3.17.6.1).
     pub(super) origin: Arc<()>,
     pub(super) name: String,
@@ -255,6 +257,8 @@ impl AttributeWildcard {
 /// that can be referenced by name from complex type definitions.
 #[derive(Debug, Clone)]
 pub(crate) struct AttributeGroupDef {
+    /// Direct edges only. Consumers materialize the reachable uses once.
+    pub(super) references: Vec<QNameKey>,
     pub(super) attributes: Vec<AttributeDecl>,
     pub(super) wildcard: Option<AttributeWildcard>,
 }
@@ -877,6 +881,9 @@ pub(crate) struct ComplexTypeDef {
     /// instance substitution blocking (§3.4.6).
     pub(super) final_extension: bool,
     pub(super) final_restriction: bool,
+    /// The parser can also store a compositor-free complex extension as
+    /// SimpleContent. Keep the explicit XML form for base checks (§3.4.2).
+    pub(super) explicit_simple_content: bool,
     pub(super) extends_any_type: bool,
     pub(super) simple_facets: Vec<Facet>,
     /// Block constraint: blocks xsi:type substitution by these derivation methods.
@@ -943,6 +950,8 @@ pub(crate) enum MaxOccurs {
 /// Used in complex type definitions and attribute group definitions.
 #[derive(Debug, Clone)]
 pub(crate) struct AttributeDecl {
+    /// Expanded group members already carry their author's QName bindings.
+    pub(super) from_group: bool,
     /// Cloning a group preserves the component's identity (§3.17.6.1).
     pub(super) origin: Arc<()>,
     pub(super) name: String,
@@ -1075,7 +1084,8 @@ pub(crate) enum Facet {
     MinLength(usize),
     MaxLength(usize),
     Length(usize),
-    Pattern(String),
+    /// Alternatives within one restriction step (Datatypes §4.3.4).
+    Pattern(Vec<String>),
     Enumeration(Vec<ValueConstraint>),
     MinInclusive(String),
     MaxInclusive(String),
@@ -1100,4 +1110,47 @@ pub(crate) enum WhiteSpaceHandling {
     Preserve,
     Replace,
     Collapse,
+}
+
+/// Built-in declarations from XSD 1.1 Part 1 §3.2.7. Explicit references
+/// need the same type at schema construction, assessment and atomization.
+pub(super) fn xsi_attribute(name: &str) -> Option<&'static AttributeDecl> {
+    use BuiltInType::{AnyURI, Boolean, QName};
+    static DECLS: std::sync::LazyLock<[AttributeDecl; 4]> = std::sync::LazyLock::new(|| {
+        let locations = TypeRef::Inline(Arc::new(TypeDef::Simple(SimpleTypeDef {
+            name: None,
+            base: BuiltInType::AnySimpleType,
+            facets: vec![],
+            is_list: true,
+            item_type: Some(AnyURI),
+            contains_list: true,
+            union_members: None,
+            final_union: false,
+            final_list: false,
+            final_restriction: false,
+            inline_item: None,
+            base_type_ref: None,
+            item_type_ref: None,
+        })));
+        [
+            ("type", TypeRef::BuiltIn(QName)),
+            ("nil", TypeRef::BuiltIn(Boolean)),
+            ("noNamespaceSchemaLocation", TypeRef::BuiltIn(AnyURI)),
+            ("schemaLocation", locations),
+        ]
+        .map(|(name, type_ref)| AttributeDecl {
+            origin: Arc::new(()),
+            name: name.into(),
+            namespace: Some(super::XSI_NAMESPACE.into()),
+            type_ref,
+            required: false,
+            inheritable: None,
+            value_constraint: None,
+            prohibited: false,
+            qualified: true,
+            is_ref: false,
+            from_group: false,
+        })
+    });
+    DECLS.iter().find(|attr| attr.name == name)
 }

@@ -516,6 +516,9 @@ pub(super) fn chameleon_fixup_attribute_decls(
     target_ns: &Option<String>,
 ) {
     for attr in attributes {
+        if attr.from_group {
+            continue;
+        }
         if (attr.is_ref || attr.qualified) && attr.namespace.is_none() {
             attr.namespace = target_ns.clone();
         }
@@ -550,7 +553,9 @@ fn chameleon_fixup_particles(particles: &mut [Particle], target_ns: &Option<Stri
     for particle in particles {
         match &mut particle.kind {
             ParticleKind::Element(ref mut decl) => {
-                chameleon_fixup_element_decl(decl, target_ns);
+                if !decl.from_group {
+                    chameleon_fixup_element_decl(decl, target_ns);
+                }
             }
             ParticleKind::Sequence(ref mut sub) | ParticleKind::Choice(ref mut sub) => {
                 chameleon_fixup_particles(sub, target_ns);

@@ -800,3 +800,29 @@ fn xpath_with_namespace_prefix() {
     assert_eq!(nodes.len(), 1);
     assert_eq!(doc.text_content_deep(nodes[0]), "hello");
 }
+
+/// XPath 1.0 §3.4 compares sets existentially except for whole-set
+/// conversion to a boolean. Negation and inequality can disagree.
+#[test]
+fn equality_and_inequality_quantify_over_the_same_node_pairs() {
+    let xml = "<r><a>1</a><a>2</a><b>1</b></r>";
+    for expr in [
+        "a = b",
+        "a != b",
+        "1 != a",
+        "a != '1'",
+        "absent = false()",
+        "a = true()",
+    ] {
+        assert!(parse_and_eval(xml, expr).to_boolean(), "{expr}");
+    }
+    for expr in [
+        "absent != '1'",
+        "1 != absent",
+        "not(a = b)",
+        "a != true()",
+        "absent != false()",
+    ] {
+        assert!(!parse_and_eval(xml, expr).to_boolean(), "{expr}");
+    }
+}

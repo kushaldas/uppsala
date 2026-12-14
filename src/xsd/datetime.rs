@@ -12,8 +12,6 @@
 //! - `xs:gDay` (`---DD[timezone]`)
 //!
 //! Timezone is always optional and can be `Z`, `+hh:mm`, or `-hh:mm`.
-//! Also provides a `normalize_datetime_tz` function for normalizing timezone
-//! representations for enumeration comparison.
 
 /// Borrow the integer components so neither validation nor comparison
 /// imposes a machine-integer limit on the size of a duration.
@@ -55,11 +53,15 @@ fn parse_duration(s: &str) -> Option<Duration<'_>> {
             if let Some((mut number, tail)) = rest.split_once(unit) {
                 if unit == 'S' {
                     if let Some((whole, decimal)) = number.split_once('.') {
-                        if !digits(decimal) {
+                        // XSD 1.1 Datatypes §3.3.6.2 permits .5 and 1.
+                        // At least one digit must occur across the two parts.
+                        if (whole.is_empty() && decimal.is_empty())
+                            || !decimal.bytes().all(|b| b.is_ascii_digit())
+                        {
                             return None;
                         }
                         fraction = decimal.trim_end_matches('0');
-                        number = whole;
+                        number = if whole.is_empty() { "0" } else { whole };
                     }
                 }
                 if !digits(number) {
@@ -318,48 +320,6 @@ pub(crate) fn is_valid_gday(s: &str) -> bool {
     } else {
         false
     }
-}
-
-/// Normalize timezone representations in date/time strings so that
-/// `Z`, `+00:00`, and `-00:00` are treated as equivalent for enumeration
-/// comparison. Also normalizes trailing fractional-zero seconds (e.g.
-/// `.000` is removed) so that `2001-01-01T00:00:00.000Z` equals
-/// `2001-01-01T00:00:00Z`.
-pub(crate) fn normalize_datetime_tz(s: &str) -> String {
-    let mut val = String::from(s);
-    // Normalize timezone: replace +00:00 or -00:00 with Z
-    if val.ends_with("+00:00") || val.ends_with("-00:00") {
-        let end = val.len() - 6;
-        val.truncate(end);
-        val.push('Z');
-    }
-    // Normalize trailing fractional zeros in seconds: e.g. .000 before Z or tz
-    // Find the seconds fractional part and strip trailing zeros
-    // Pattern: ...ss.000Z or ...ss.000+hh:mm or ...ss.000
-    // We look for the fractional seconds part
-    if let Some(dot_pos) = val.rfind('.') {
-        // Determine where the fractional part ends (before Z or timezone or end)
-        let after_dot = &val[dot_pos + 1..];
-        let frac_end = after_dot
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(after_dot.len());
-        let frac = &after_dot[..frac_end];
-        let trimmed_frac = frac.trim_end_matches('0');
-        if trimmed_frac.is_empty() {
-            // Remove the dot and fractional part entirely
-            let suffix = &after_dot[frac_end..];
-            let mut new = val[..dot_pos].to_string();
-            new.push_str(suffix);
-            val = new;
-        } else if trimmed_frac.len() < frac.len() {
-            let suffix = &after_dot[frac_end..];
-            let mut new = val[..dot_pos + 1].to_string();
-            new.push_str(trimmed_frac);
-            new.push_str(suffix);
-            val = new;
-        }
-    }
-    val
 }
 
 /// Validate dateTime format: `YYYY-MM-DDThh:mm:ss[.sss][Z|(+|-)hh:mm]`

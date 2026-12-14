@@ -1,15 +1,13 @@
-//! Small independent oracles for recurring PR 83 failures. Keep confirmed
-//! defects as strict, opt-in reproductions until the corresponding fix.
-//! Run them with `just review-open`. Never assert a known wrong verdict.
+//! Independent oracles and regression tests for PR 83.
 
 mod common;
 
 use common::parse;
 use std::collections::BTreeSet;
-use uppsala::{ValidationError, XmlResult, XmlWriteOptions, XsdValidator};
+use uppsala::{ValidationError, XmlError, XmlResult, XmlWriteOptions, XsdValidator, XSI_NAMESPACE};
 
 fn schema(body: &str) -> String {
-    format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>{body}</xs:schema>")
+    format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' xmlns:xsi='{XSI_NAMESPACE}'>{body}</xs:schema>")
 }
 
 fn build(body: &str) -> XmlResult<XsdValidator> {
@@ -342,12 +340,11 @@ fn integer_enumeration_checks_schema_and_instance_values() {
     );
 }
 
-// Open review findings. Each test states the target behavior. Remove the
-// ignore when fixing the corresponding rule, keeping the passing controls.
+// Keep negative witnesses alongside the positive controls above.
 
+// PR 83 r4909865353
 #[test]
-#[ignore = "PR 83 r4909865353: complexContent requires a complex base"]
-fn review_open_complex_base_kind() {
+fn review_complex_base_kind() {
     let mut accepted = vec![];
     for base in ["xs:int", "I", "B"] {
         let result = build(&format!(
@@ -365,9 +362,9 @@ fn review_open_complex_base_kind() {
     assert!(accepted.is_empty(), "simple bases accepted: {accepted:?}");
 }
 
+// PR 83 r4909865713
 #[test]
-#[ignore = "PR 83 r4909865713: adding an attribute needs a compatible base wildcard"]
-fn review_open_restriction_adds_attribute() {
+fn review_restriction_adds_attribute() {
     let attr = "<xs:attribute name='code'/>";
     let control = restriction(
         "<xs:anyAttribute namespace='##local' processContents='skip'/>",
@@ -384,9 +381,9 @@ fn review_open_restriction_adds_attribute() {
     }
 }
 
+// PR 83 r4909865760
 #[test]
-#[ignore = "PR 83 r4909865760: restrictions must preserve wildcard scope and assessment"]
-fn review_open_restriction_widens_wildcard() {
+fn review_restriction_widens_wildcard() {
     let wildcard =
         |ns, mode| format!("<xs:anyAttribute namespace='{ns}' processContents='{mode}'/>");
     let mut accepted = vec![];
@@ -406,9 +403,9 @@ fn review_open_restriction_widens_wildcard() {
     );
 }
 
+// PR 83 r4909865812
 #[test]
-#[ignore = "PR 83 r4909865812: restrictions must preserve effective fixed values"]
-fn review_open_restriction_changes_fixed_value() {
+fn review_restriction_changes_fixed_value() {
     let mut accepted = vec![];
     for global in [false, true] {
         for fixed in ["fixed='2'", ""] {
@@ -424,18 +421,18 @@ fn review_open_restriction_changes_fixed_value() {
     );
 }
 
+// PR 83 r4909865866
 #[test]
-#[ignore = "PR 83 r4909865866: an attribute-only extension must assess known children"]
-fn review_open_any_type_extension_assesses_children() {
+fn review_any_type_extension_assesses_children() {
     let v = lax_children(true);
     let result = errors(&v, "<r code='1'><known>bad</known></r>");
     assert_eq!(result.len(), 1, "expected one child type error: {result:?}");
     assert!(result[0].message.contains("bad"), "{result:?}");
 }
 
+// PR 83 r4909865906
 #[test]
-#[ignore = "PR 83 r4909865906: selected IDREF members need bindings"]
-fn review_open_selected_union_idref() {
+fn review_selected_union_idref() {
     let v = union_ref("xs:IDREF xs:string");
     let mut missed = vec![];
     for xml in ["<r/>", "<r to='ghost'/>"] {
@@ -484,9 +481,9 @@ fn review_open_selected_union_idref() {
     );
 }
 
+// PR 83 r4909865952
 #[test]
-#[ignore = "PR 83 r4909865952: node-to-literal inequality is existential"]
-fn review_open_literal_comparison_truth_table() {
+fn review_literal_comparison_truth_table() {
     let mut wrong = vec![];
     for op in ["=", "!="] {
         for expr in [format!("a {op} 'x'"), format!("'x' {op} a")] {
@@ -522,9 +519,9 @@ fn review_open_literal_comparison_truth_table() {
     assert!(wrong.is_empty(), "wrong literal comparisons: {wrong:?}");
 }
 
+// PR 83 r4909865998
 #[test]
-#[ignore = "PR 83 r4909865998: integer enumeration uses value equality"]
-fn review_open_equivalent_integer_spellings() {
+fn review_equivalent_integer_spellings() {
     let control = enumeration("1").unwrap();
     let mut rejected = vec![];
     for spelling in ["01", "+1", "001"] {
@@ -545,4 +542,383 @@ fn review_open_equivalent_integer_spellings() {
         }
     }
     assert!(rejected.is_empty(), "integer 1 rejected: {rejected:?}");
+}
+
+fn instance(v: &XsdValidator, xml: &str, expected_error: Option<&str>) {
+    let errors = v.validate(&parse(xml).expect("well-formed instance fixture"));
+    let ok = match expected_error {
+        None => errors.is_empty(),
+        Some(token) => errors
+            .iter()
+            .any(|e| e.message.to_lowercase().contains(token)),
+    };
+    assert!(ok, "{xml} expected {expected_error:?}, got {errors:?}");
+}
+
+fn invalid_schema(body: &str, tokens: &[&str]) {
+    match build(body) {
+        Err(XmlError::Validation(e)) => assert!(
+            tokens.iter().any(|t| e.message.to_lowercase().contains(t)),
+            "check diagnostic {e:?}"
+        ),
+        Err(e) => panic!("unexpected error {e:?}"),
+        Ok(_) => panic!("incorrectly compiled {body}"),
+    }
+}
+
+// PR 83 r4910658480
+#[test]
+fn review_incomparable() {
+    for expr in ["@a != @b", "not(@b = @a)"] {
+        let schema = |ty: &str| {
+            format!(
+                "<xs:element name='r'><xs:complexType>
+        <xs:attribute name='a' type='xs:boolean'/><xs:attribute name='b' type='xs:{ty}'/>
+        <xs:assert test='{expr}'/></xs:complexType></xs:element>"
+            )
+        };
+        let v = build(&schema("boolean")).unwrap();
+        instance(&v, "<r a='true' b='false'/>", None);
+        instance(&v, "<r a='true' b='1'/>", Some("assert"));
+        instance(
+            &build(&schema("string")).unwrap(),
+            "<r a='true' b='hi'/>",
+            Some("xpty0004"),
+        );
+    }
+}
+
+// PR 83 r4910658533
+#[test]
+fn review_nilled() {
+    for expr in ["a = b", "b = a", "a != b", "b != a"] {
+        for ty in ["string", "anyType"] {
+            let v = build(&format!("<xs:element name='r'><xs:complexType><xs:sequence>
+            <xs:element name='a' type='xs:string' nillable='true'/><xs:element name='b' type='xs:{ty}'/>
+            </xs:sequence><xs:assert test='{expr}'/></xs:complexType></xs:element>")).unwrap();
+            instance(
+                &v,
+                "<r><a/><b/></r>",
+                expr.contains('!').then_some("assert"),
+            );
+            instance(
+                &v,
+                &format!("<r xmlns:xsi='{XSI_NAMESPACE}'><a xsi:nil='true'/><b/></r>"),
+                Some("assert"),
+            );
+        }
+    }
+}
+
+// PR 83 r4910658646
+#[test]
+fn review_qname() {
+    let v = build(
+        "<xs:simpleType name='T'><xs:restriction base='xs:QName'>
+        <xs:enumeration xmlns:p='urn:a' value='p:x'/></xs:restriction></xs:simpleType>
+        <xs:element name='r' type='T'/>",
+    )
+    .unwrap();
+    instance(&v, "<r xmlns:p='urn:a'>p:x</r>", None);
+    instance(&v, "<r xmlns:p='urn:b'>p:x</r>", Some("allowed"));
+    instance(&v, "<r xmlns:q='urn:a'>q:x</r>", None);
+}
+
+// PR 83 r4910658706
+#[test]
+fn review_duration() {
+    for (fixed, valid) in [("PT0.5S", "PT.5S"), ("PT1S", "PT1.S"), ("PT60S", "PT1M0.S")] {
+        let v = build(&format!(
+            "<xs:element name='r' type='xs:duration' fixed='{fixed}'/>"
+        ))
+        .unwrap();
+        instance(&v, &format!("<r>{fixed}</r>"), None);
+        instance(&v, "<r>PT.S</r>", Some("duration"));
+        instance(&v, &format!("<r>{valid}</r>"), None);
+    }
+}
+
+// PR 83 r4910658767
+#[test]
+fn review_empty_restriction() {
+    for min in [0, 1] {
+        let base = format!(
+            "<xs:complexType name='B'><xs:sequence><xs:element name='x' minOccurs='{min}'/>
+        </xs:sequence></xs:complexType><xs:element name='b' type='B'/>"
+        );
+        instance(
+            &build(&base).unwrap(),
+            "<b/>",
+            (min == 1).then_some("occurrence"),
+        );
+        let both = format!(
+            "{base}<xs:element name='d'><xs:complexType><xs:complexContent>
+        <xs:restriction base='B'/></xs:complexContent></xs:complexType></xs:element>"
+        );
+        if min == 0 {
+            instance(&build(&both).unwrap(), "<d/>", None);
+        } else {
+            invalid_schema(&both, &["empt", "restrict"]);
+        }
+    }
+}
+
+// PR 83 r4910658836
+#[test]
+fn review_extension_kind() {
+    let schema = |kind: &str| {
+        format!("<xs:complexType name='B'><xs:sequence><xs:element name='x'/>
+        </xs:sequence></xs:complexType><xs:element name='d'><xs:complexType><xs:{kind}>
+        <xs:extension base='B'><xs:attribute name='c'/></xs:extension></xs:{kind}></xs:complexType></xs:element>")
+    };
+    instance(
+        &build(&schema("complexContent")).unwrap(),
+        "<d c='ok'><x/></d>",
+        None,
+    );
+    invalid_schema(&schema("simpleContent"), &["simple", "extension"]);
+}
+
+// PR 83 r4910658892
+#[test]
+fn review_supplied_text() {
+    for vc in ["default", "fixed"] {
+        for alternative in [false, true] {
+            let (select, attr) = if alternative {
+                (
+                    "<xs:alternative test='true()' type='Empty'/>",
+                    String::new(),
+                )
+            } else {
+                ("", format!("xmlns:xsi='{XSI_NAMESPACE}' xsi:type='Empty'"))
+            };
+            let v = build(&format!("<xs:complexType name='Empty'/><xs:element name='r' type='xs:anyType' {vc}='abc'>{select}</xs:element>")).unwrap();
+            instance(&v, &format!("<r {attr}>abc</r>"), Some("empty"));
+            instance(&v, &format!("<r {attr}/>"), Some("empty"));
+        }
+    }
+}
+
+// PR 83 r4910658936
+#[test]
+fn review_pattern_steps() {
+    for ty in ["T", "V"] {
+        let v = build(&format!(
+            "<xs:simpleType name='T'><xs:restriction base='xs:string'>
+        <xs:pattern value='red'/><xs:pattern value='blue'/></xs:restriction></xs:simpleType>
+        <xs:simpleType name='U'><xs:union memberTypes='T xs:int'/></xs:simpleType>
+        <xs:simpleType name='V'><xs:union memberTypes='U xs:boolean'/></xs:simpleType>
+        <xs:element name='r' type='{ty}'/>"
+        ))
+        .unwrap();
+        instance(
+            &v,
+            "<r>green</r>",
+            Some(if ty == "T" { "pattern" } else { "union" }),
+        );
+        instance(&v, "<r>red</r>", None);
+        instance(&v, "<r>blue</r>", None);
+    }
+    let v = build("<xs:simpleType name='A'><xs:restriction base='xs:string'><xs:pattern value='r.*'/></xs:restriction></xs:simpleType>
+    <xs:simpleType name='B'><xs:restriction base='A'><xs:pattern value='.*d'/></xs:restriction></xs:simpleType>
+    <xs:element name='r' type='B'/>").unwrap();
+    instance(&v, "<r>red</r>", None);
+    for xml in ["<r>rug</r>", "<r>bed</r>"] {
+        instance(&v, xml, Some("pattern"));
+    }
+}
+
+// PR 83 r4910658973
+#[test]
+fn review_builtin_xsi() {
+    let v = build(
+        "<xs:element name='r'><xs:complexType>
+        <xs:attribute ref='xsi:schemaLocation' fixed='urn:a a.xsd'/></xs:complexType></xs:element>",
+    )
+    .unwrap();
+    let xml = |pair: &str| format!("<r xmlns:xsi='{XSI_NAMESPACE}' xsi:schemaLocation='{pair}'/>");
+    instance(&v, &xml("urn:a a.xsd"), None);
+    instance(&v, &xml("urn:a b.xsd"), Some("fixed"));
+    instance(&v, &xml("urn:a   a.xsd"), None);
+}
+
+#[test]
+fn review_inherited_empty_restriction() {
+    for min in [0, 1] {
+        let schema = format!("<xs:group name='G'><xs:choice><xs:element name='x'/></xs:choice></xs:group>
+          <xs:complexType name='A'><xs:group ref='G' minOccurs='{min}'/></xs:complexType>
+          <xs:complexType name='B'><xs:complexContent><xs:extension base='A'/></xs:complexContent></xs:complexType>
+          <xs:complexType name='D'><xs:complexContent><xs:restriction base='B'/></xs:complexContent></xs:complexType>
+          <xs:element name='r' type='D'/>");
+        if min == 0 {
+            instance(&build(&schema).unwrap(), "<r/>", None);
+        } else {
+            invalid_schema(&schema, &["emptiable"]);
+        }
+    }
+}
+
+#[test]
+fn review_restricted_exclusions_and_processing() {
+    let wc = |constraint: &str| format!("<xs:anyAttribute {constraint} processContents='skip'/>");
+    let base = wc("notNamespace='urn:a ##local'");
+    for (constraint, valid) in [
+        ("notNamespace='urn:a urn:b ##local'", true),
+        ("notNamespace='urn:a'", false),
+        ("notNamespace='##local'", false),
+        ("namespace='urn:a'", false),
+        ("namespace='urn:b'", true),
+    ] {
+        assert_eq!(
+            restriction(&base, &wc(constraint)).is_ok(),
+            valid,
+            "{constraint}"
+        );
+    }
+    let schema = |extra: &str| {
+        format!("<xs:complexType name='A'>{base}</xs:complexType>
+      <xs:complexType name='B'><xs:complexContent><xs:extension base='A'>{extra}</xs:extension></xs:complexContent></xs:complexType>
+      <xs:complexType name='D'><xs:complexContent><xs:restriction base='B'>{}</xs:restriction></xs:complexContent></xs:complexType>
+      <xs:element name='d' type='D'/>",wc("namespace='##any'"))
+    };
+    invalid_schema(&schema(&wc("namespace='urn:a'")), &["wildcard"]);
+    let v = build(&schema(&wc("namespace='urn:a ##local'"))).unwrap();
+    instance(&v, "<d xmlns:p='urn:a' p:x='1' y='2'/>", None);
+    let attr = "<xs:attribute name='code' type='xs:int'/>";
+    assert!(restriction("<xs:anyAttribute processContents='strict'/>", attr).is_err());
+    assert!(restriction("<xs:anyAttribute processContents='lax'/>", attr).is_ok());
+}
+
+#[test]
+fn review_fixed_qnames_keep_each_declarations_bindings() {
+    for (uri, valid) in [("urn:a", true), ("urn:b", false)] {
+        let schema = format!(
+            "<xs:complexType name='B'>
+          <xs:attribute xmlns:p='urn:a' name='k' type='xs:QName' fixed='p:x'/></xs:complexType>
+          <xs:complexType name='D'><xs:complexContent><xs:restriction base='B'>
+          <xs:attribute xmlns:q='{uri}' name='k' type='xs:QName' fixed='q:x'/>
+          </xs:restriction></xs:complexContent></xs:complexType><xs:element name='d' type='D'/>"
+        );
+        if valid {
+            let v = build(&schema).unwrap();
+            instance(&v, "<d xmlns:z='urn:a' k='z:x'/>", None);
+            instance(&v, "<d xmlns:z='urn:b' k='z:x'/>", Some("fixed"));
+        } else {
+            invalid_schema(&schema, &["fixed"]);
+        }
+    }
+}
+
+#[test]
+fn review_supplied_text_retains_other_errors() {
+    let v = build(
+        "<xs:complexType name='T'><xs:sequence><xs:element name='x'/></xs:sequence>
+        <xs:attribute name='code' use='required'/></xs:complexType>
+        <xs:element name='r' type='xs:anyType' default='abc'/>",
+    )
+    .unwrap();
+    let xml = format!("<r xmlns:xsi='{XSI_NAMESPACE}' xsi:type='T'/>");
+    let result = errors(&v, &xml);
+    for expected in ["code", "element-only", "occurrence"] {
+        assert!(
+            result.iter().any(|e| e.message.contains(expected)),
+            "{result:?}"
+        );
+    }
+    instance(&v, "<r/>", None);
+}
+
+#[test]
+fn review_list_enumeration_compares_items_and_preserves_string_spaces() {
+    let v = build("<xs:simpleType name='Numbers'><xs:list itemType='xs:int'/></xs:simpleType>
+        <xs:simpleType name='Pair'><xs:restriction base='Numbers'><xs:enumeration value='01 2'/></xs:restriction></xs:simpleType>
+        <xs:element name='r' type='Pair' default='1 02'/>
+        <xs:element name='s'><xs:simpleType><xs:restriction base='xs:string'>
+        <xs:enumeration value=' x '/></xs:restriction></xs:simpleType></xs:element>").unwrap();
+    instance(&v, "<r>+1   002</r>", None);
+    instance(&v, "<r>2 1</r>", Some("allowed"));
+    instance(&v, "<s> x </s>", None);
+    instance(&v, "<s>x</s>", Some("allowed"));
+}
+
+#[test]
+fn review_restricted_union_patterns_inside_another_union() {
+    let v = build(
+        "<xs:simpleType name='U'><xs:union memberTypes='xs:string xs:int'/></xs:simpleType>
+        <xs:simpleType name='Colors'><xs:restriction base='U'>
+          <xs:pattern value='red'/><xs:pattern value='blue'/>
+        </xs:restriction></xs:simpleType>
+        <xs:simpleType name='T'><xs:union memberTypes='Colors xs:boolean'/></xs:simpleType>
+        <xs:element name='r' type='T'/>",
+    )
+    .unwrap();
+    for value in ["red", "blue", "true"] {
+        instance(&v, &format!("<r>{value}</r>"), None);
+    }
+    instance(&v, "<r>green</r>", Some("union"));
+}
+
+#[test]
+fn review_union_selection_discards_failed_id_candidates() {
+    let v = build("<xs:simpleType name='K'><xs:restriction base='xs:ID'><xs:pattern value='key'/></xs:restriction></xs:simpleType>
+        <xs:simpleType name='U'><xs:union memberTypes='K xs:string'/></xs:simpleType>
+        <xs:element name='r'><xs:complexType><xs:attribute name='code' type='U'/>
+        <xs:attribute name='to' type='xs:IDREF'/></xs:complexType></xs:element>").unwrap();
+    instance(&v, "<r code='key' to='key'/>", None);
+    instance(&v, "<r code='other' to='other'/>", Some("no matching id"));
+}
+
+#[test]
+fn review_inherited_enumerations_preserve_the_base_value_space() {
+    let v = build("<xs:simpleType name='B'><xs:restriction base='xs:string'>
+          <xs:enumeration value=' x '/><xs:enumeration value='y'/>
+        </xs:restriction></xs:simpleType>
+        <xs:simpleType name='D'><xs:restriction base='B'><xs:whiteSpace value='collapse'/></xs:restriction></xs:simpleType>
+        <xs:element name='r' type='D'/>").unwrap();
+    instance(&v, "<r> y </r>", None);
+    instance(&v, "<r> x </r>", Some("allowed"));
+}
+
+#[test]
+fn review_restricting_an_extension_of_any_type_to_empty() {
+    let v = build("<xs:complexType name='B'><xs:complexContent><xs:extension base='xs:anyType'>
+          <xs:attribute name='code'/></xs:extension></xs:complexContent></xs:complexType>
+        <xs:complexType name='D'><xs:complexContent><xs:restriction base='B'/></xs:complexContent></xs:complexType>
+        <xs:element name='r' type='D'/>").unwrap();
+    instance(&v, "<r/>", None);
+    instance(&v, "<r><x/></r>", Some("empty"));
+}
+
+#[test]
+fn review_rejected_union_element_cannot_supply_an_id() {
+    let v = build("<xs:simpleType name='U'><xs:union memberTypes='xs:ID xs:string'/></xs:simpleType>
+        <xs:simpleType name='K'><xs:restriction base='U'><xs:pattern value='key'/></xs:restriction></xs:simpleType>
+        <xs:element name='r'><xs:complexType><xs:sequence><xs:element name='k' type='K'/></xs:sequence>
+        <xs:attribute name='to' type='xs:IDREF'/></xs:complexType></xs:element>").unwrap();
+    instance(&v, "<r to='key'><k>key</k></r>", None);
+    let result = errors(&v, "<r to='other'><k>other</k></r>");
+    for expected in ["pattern", "no matching ID binding"] {
+        assert!(
+            result.iter().any(|e| e.message.contains(expected)),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn review_explicit_xsi_references_use_builtin_types_at_construction() {
+    for (name, valid, invalid) in [
+        ("nil", "true", "maybe"),
+        ("type", "xs:int", "unbound:int"),
+        ("noNamespaceSchemaLocation", "file.xsd", "bad uri"),
+    ] {
+        let body = |value: &str| {
+            format!(
+                "<xs:element name='r'><xs:complexType>
+            <xs:attribute ref='xsi:{name}' fixed='{value}'/></xs:complexType></xs:element>"
+            )
+        };
+        build(&body(valid)).unwrap();
+        invalid_schema(&body(invalid), &["constraint"]);
+    }
 }

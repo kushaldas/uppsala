@@ -212,7 +212,7 @@ fn test_simple_content_value_cycle_guard_handles_independent_and_inline_links() 
             )));
         }
         // Recompute the cache for the modified declaration.
-        validator.finalize_validation_caches().unwrap();
+        validator.finalize_validation_caches(&schema).unwrap();
         assert!(
             !complex_cache(&validator, "A").has_cycle,
             "inline={inline}: the base-type cycle check must not fire first"
@@ -374,35 +374,15 @@ fn test_explicit_xsi_and_qualified_attribute_declarations_enforced() {
                xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
       <xs:element name="root">
         <xs:complexType>
-          <xs:attribute ref="xsi:schemaLocation" use="required"/>
+          <xs:attribute ref="xsi:schemaLocation" use="required" fixed="urn:test a.xsd"/>
         </xs:complexType>
       </xs:element>
     </xs:schema>"#;
     let schema_xsi = parse(xsd_xsi).unwrap();
-    let mut val_xsi = XsdValidator::from_schema(&schema_xsi).unwrap();
-    // Register global xsi:schemaLocation as xs:int to prove explicit ref is validated.
-    val_xsi.global_attributes.insert(
-        (
-            Some(super::XSI_NAMESPACE.to_string()),
-            "schemaLocation".to_string(),
-        ),
-        super::types::AttributeDecl {
-            origin: std::sync::Arc::new(()),
-            name: "schemaLocation".to_string(),
-            namespace: Some(super::XSI_NAMESPACE.to_string()),
-            type_ref: super::types::TypeRef::BuiltIn(super::types::BuiltInType::Int),
-            required: false,
-            inheritable: None,
-            prohibited: false,
-            value_constraint: None,
-            qualified: true,
-            is_ref: false,
-        },
-    );
-    val_xsi.finalize_validation_caches().unwrap();
-
+    let val_xsi = XsdValidator::from_schema(&schema_xsi).unwrap();
+    assert!(!val_xsi.validate(&parse("<root/>").unwrap()).is_empty());
     let ok_xsi = parse(
-        r#"<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="123"/>"#,
+        r#"<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="urn:test   a.xsd"/>"#,
     )
     .unwrap();
     assert!(
@@ -410,7 +390,7 @@ fn test_explicit_xsi_and_qualified_attribute_declarations_enforced() {
         "present required xsi:schemaLocation must satisfy use='required'"
     );
     let bad_xsi =
-        parse(r#"<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="nope"/>"#)
+        parse(r#"<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="urn:test b.xsd"/>"#)
             .unwrap();
     assert!(
         !val_xsi.validate(&bad_xsi).is_empty(),
@@ -1718,7 +1698,7 @@ fn xsi_type_uses_the_indexed_definition_and_exact_namespace() {
     // Simulate an imported schema with a different type of the same name.
     let other = (Some("urn:other".to_string()), key.1.clone());
     validator.types.insert(other, validator.types[&key].clone());
-    validator.finalize_validation_caches().unwrap();
+    validator.finalize_validation_caches(&schema).unwrap();
     assert_eq!(validator.types_by_local["Record"].len(), 2);
     for (name, valid) in [
         ("Record", true),
@@ -2601,7 +2581,7 @@ fn fixed_durations_compare_months_and_seconds_exactly() {
             ("minute", "", "PT1M", true),
             ("minute", "", "-PT1M", false),
             ("minute", "", "P1M", false),
-            ("minute", "", "PT1M0.S", false),
+            ("minute", "", "PT1M0.S", true),
             ("minute", "", "PT1M0.0.0S", false),
             ("minute", "", "PT1M0H", false),
             ("month", "", "P30D", false),

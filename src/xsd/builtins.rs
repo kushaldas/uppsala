@@ -15,7 +15,6 @@ use crate::xsd_regex::XsdRegex;
 use super::datetime::{
     durations_equal, is_valid_date, is_valid_datetime, is_valid_duration, is_valid_gday,
     is_valid_gmonth, is_valid_gmonthday, is_valid_gyear, is_valid_gyearmonth, is_valid_time,
-    normalize_datetime_tz,
 };
 use super::decimal::compare_values;
 use super::types::{BuiltInType, Facet, ValueConstraint, WhiteSpaceHandling};
@@ -1214,39 +1213,8 @@ pub(crate) fn validate_list_facet(
                 });
             }
         }
-        Facet::Enumeration(values) => {
-            // For list enumerations, the entire space-collapsed value must match
-            let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !values.iter().any(|v| v.text == collapsed) {
-                errors.push(ValidationError {
-                    message: format!(
-                        "'{}' is not one of the allowed values: {:?}",
-                        collapsed,
-                        values.iter().map(|v| &v.text).collect::<Vec<_>>()
-                    ),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        Facet::Pattern(pattern) => {
-            // Pattern facets on lists apply to the whole collapsed space-separated value
-            match XsdRegex::compile(pattern) {
-                Ok(re) if !re.is_match(text) => {
-                    errors.push(ValidationError {
-                        message: format!("Value '{}' does not match pattern '{}'", text, pattern),
-                        line: Some(doc.node_line(node)),
-                        column: Some(doc.node_column(node)),
-                    });
-                }
-                Ok(_) => {}
-                Err(e) => errors.push(ValidationError {
-                    message: format!("Pattern facet '{}' could not be compiled: {}", pattern, e),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                }),
-            }
-        }
+        Facet::Enumeration(_) => unreachable!("enumerations need the schema's typed value context"),
+        Facet::Pattern(patterns) => validate_patterns(text, patterns, doc, node, errors),
         Facet::WhiteSpace(_) => {}
         _ => {
             // Other facets (min/max inclusive/exclusive, digits) don't apply to lists
@@ -1337,33 +1305,7 @@ pub(super) fn validate_facet(
                 }
             }
         }
-        Facet::Enumeration(values) => {
-            let text_normalized = if is_temporal_type(base_type) {
-                normalize_datetime_tz(text.trim())
-            } else {
-                text.trim().to_string()
-            };
-            let match_found = values.iter().any(|v| {
-                let v = &v.text;
-                let v_normalized = if is_temporal_type(base_type) {
-                    normalize_datetime_tz(v.trim())
-                } else {
-                    v.trim().to_string()
-                };
-                v_normalized == text_normalized
-            });
-            if !match_found {
-                errors.push(ValidationError {
-                    message: format!(
-                        "'{}' is not one of the allowed values: {:?}",
-                        text,
-                        values.iter().map(|v| &v.text).collect::<Vec<_>>()
-                    ),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
+        Facet::Enumeration(_) => unreachable!("enumerations need the schema's typed value context"),
         Facet::MinInclusive(min) => match compare_facet_values(text.trim(), min, base_type) {
             Some(Ordering::Less) => {
                 errors.push(ValidationError {
@@ -1446,23 +1388,44 @@ pub(super) fn validate_facet(
                 }
             }
         }
-        Facet::Pattern(pattern) => match XsdRegex::compile(pattern) {
-            Ok(re) if !re.is_match(text) => {
-                errors.push(ValidationError {
-                    message: format!("Value '{}' does not match pattern '{}'", text, pattern),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-            Ok(_) => {}
-            Err(e) => errors.push(ValidationError {
-                message: format!("Pattern facet '{}' could not be compiled: {}", pattern, e),
-                line: Some(doc.node_line(node)),
-                column: Some(doc.node_column(node)),
-            }),
-        },
+        Facet::Pattern(patterns) => validate_patterns(text, patterns, doc, node, errors),
         Facet::WhiteSpace(_) => {
             // White space normalization is applied during parsing
         }
+    }
+}
+
+/// Siblings are alternatives. Each inherited restriction retains its own
+/// pattern set and must independently succeed.
+fn validate_patterns(
+    text: &str,
+    patterns: &[String],
+    doc: &Document,
+    node: NodeId,
+    errors: &mut Vec<ValidationError>,
+) {
+    let mut matched = false;
+    for pattern in patterns {
+        match XsdRegex::compile(pattern) {
+            Ok(re) => matched |= re.is_match(text),
+            Err(e) => {
+                errors.push(ValidationError {
+                    message: format!("Pattern facet '{pattern}' could not be compiled: {e}"),
+                    line: Some(doc.node_line(node)),
+                    column: Some(doc.node_column(node)),
+                });
+                return;
+            }
+        }
+    }
+    if !matched {
+        errors.push(ValidationError {
+            message: format!(
+                "Value '{text}' does not match pattern '{}'",
+                patterns.join(" | ")
+            ),
+            line: Some(doc.node_line(node)),
+            column: Some(doc.node_column(node)),
+        });
     }
 }

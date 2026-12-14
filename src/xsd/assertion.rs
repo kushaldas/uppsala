@@ -72,7 +72,7 @@ impl ComplexTypeDef {
 
 /// XPath general comparisons promote each numeric pair independently.
 /// Identity constraints retain their own equality and hashing rules.
-fn xpath_atomic_equal(left: &AtomicKey, right: &AtomicKey) -> bool {
+fn xpath_atomic_equal(left: &AtomicKey, right: &AtomicKey) -> XmlResult<bool> {
     // Float keys already contain the value rounded to single precision.
     fn numeric(key: &AtomicKey) -> Option<(BuiltInType, &str)> {
         use std::mem::discriminant;
@@ -88,15 +88,35 @@ fn xpath_atomic_equal(left: &AtomicKey, right: &AtomicKey) -> bool {
         }
     }
     let (Some((a, x)), Some((b, y))) = (numeric(left), numeric(right)) else {
-        return left == right;
+        use AtomicKey::*;
+        let compatible = match (left, right) {
+            (Text(_), Text(_)) | (Boolean(_), Boolean(_)) => true,
+            (Name(x, ..), Name(y, ..)) => x == y,
+            (Other(x, _), Other(y, _))
+            | (Temporal(x, _), Temporal(y, _))
+            | (Temporal(x, _), Other(y, _))
+            | (Other(x, _), Temporal(y, _)) => x == y,
+            // XPath promotes anyURI to string.
+            (Text(a), Other(t, b)) | (Other(t, b), Text(a))
+                if *t == std::mem::discriminant(&BuiltInType::AnyURI) =>
+            {
+                return Ok(a == b)
+            }
+            _ => false,
+        };
+        return if compatible {
+            Ok(left == right)
+        } else {
+            Err(XmlError::xpath("XPTY0004: incomparable assessed values"))
+        };
     };
-    match (a, b) {
+    Ok(match (a, b) {
         (BuiltInType::Decimal, BuiltInType::Decimal) => x == y,
         (BuiltInType::Double, _) | (_, BuiltInType::Double) => {
             matches!((x.parse::<f64>(), y.parse::<f64>()), (Ok(a), Ok(b)) if a == b)
         }
         _ => matches!((x.parse::<f32>(), y.parse::<f32>()), (Ok(a), Ok(b)) if a == b),
-    }
+    })
 }
 
 impl XsdValidator {
@@ -203,13 +223,25 @@ impl XsdValidator {
                 }
             }
         }
-        let compare = |a, b, unequal| {
-            let left = values.get(&a)?;
-            let right = values.get(&b)?;
-            Some(
-                left.iter()
-                    .any(|l| right.iter().any(|r| unequal != xpath_atomic_equal(l, r))),
-            )
+        let compare = |a, b: Option<NodeId>, unequal| {
+            let left = values.get(&a);
+            let right = b.and_then(|id| values.get(&id));
+            // An empty atomized sequence has no pairs even if the other
+            // operand is untyped and would normally trigger fallback.
+            if left.is_some_and(Vec::is_empty) || right.is_some_and(Vec::is_empty) {
+                return Ok(Some(false));
+            }
+            let (Some(left), Some(right)) = (left, right) else {
+                return Ok(None);
+            };
+            for l in left {
+                for r in right {
+                    if unequal != xpath_atomic_equal(l, r)? {
+                        return Ok(Some(true));
+                    }
+                }
+            }
+            Ok(Some(false))
         };
         for test in tests.segments().iter() {
             let message =

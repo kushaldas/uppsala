@@ -10,18 +10,13 @@ use super::parser::{parse_attribute_group_def, resolve_component_ref};
 use super::types::{AttributeGroupDef, AttributeWildcard, QNameKey, XsdValidator};
 use super::{is_xs_element, SchemaAttributes};
 
-struct Definition {
-    local: AttributeGroupDef,
-    references: Vec<QNameKey>,
-}
-
 /// Collect local declarations before expanding any references. This also
 /// makes groups available to model groups appearing earlier in the document.
 pub(super) fn build_attribute_groups(
     sources: &[SchemaSource<'_>],
     validator: &mut XsdValidator,
 ) -> XmlResult<()> {
-    let mut definitions = HashMap::new();
+    let mut definitions: HashMap<QNameKey, AttributeGroupDef> = HashMap::new();
     let mut order = Vec::new();
     for source in sources {
         let doc = source.doc;
@@ -81,7 +76,12 @@ pub(super) fn build_attribute_groups(
                     &source.target,
                 );
             }
-            definitions.insert(key, Definition { local, references });
+            local.references = references;
+            local.attributes.retain(|a| !a.prohibited);
+            for attr in &mut local.attributes {
+                attr.from_group = true;
+            }
+            definitions.insert(key, local);
         }
     }
 
@@ -120,12 +120,45 @@ pub(super) fn build_attribute_groups(
         }
     }
 
+    // ag-props-correct clause 2 applies even to unused groups. Only
+    // names declared more than once can collide. Walk reverse paths for
+    // those names, checking each ancestor once per name. The same use
+    // reaching an ancestor through two paths is still one component.
+    let mut owners = HashMap::<_, Vec<_>>::new();
+    for (key, def) in &definitions {
+        for attr in &def.attributes {
+            owners
+                .entry((&attr.namespace, &attr.name))
+                .or_default()
+                .push(key);
+        }
+    }
+    for ((_, name), uses) in owners {
+        if uses.len() < 2 {
+            continue;
+        }
+        let mut reached = HashMap::new();
+        for (index, owner) in uses.into_iter().enumerate() {
+            let mut work = vec![owner];
+            while let Some(key) = work.pop() {
+                match reached.insert(key, index) {
+                    Some(old) if old != index => {
+                        return Err(XmlError::validation(format!(
+                            "Duplicate attribute use '{name}' in attributeGroup '{}'",
+                            key.1
+                        )))
+                    }
+                    Some(_) => continue,
+                    None => work.extend(reverse.get(key).into_iter().flatten().copied()),
+                }
+            }
+        }
+    }
+
     // Finish whole components in dependency order. A vertex inside
     // a cycle may have finished earlier than an outgoing dependency.
     for root in component_order.into_iter().rev() {
-        let mut attributes = Vec::new();
         let mut wildcard: Option<AttributeWildcard> = None;
-        let mut names = HashMap::new();
         let mut visited = HashSet::new();
         let mut pending = vec![root];
         while let Some(key) = pending.pop() {
@@ -137,33 +170,13 @@ pub(super) fn build_attribute_groups(
             let group = if component.get(key) == component.get(root) {
                 let def = &definitions[key];
                 pending.extend(def.references.iter().rev());
-                &def.local
+                def
             } else {
                 validator.attribute_groups.get(key).ok_or_else(|| {
                     XmlError::validation(format!("Unresolved attributeGroup reference '{}'", key.1))
                 })?
             };
 
-            // Diamond paths revisit the same component and are ignored
-            // above. Distinct uses of the same expanded name violate
-            // ag-props-correct clause 2.
-            for attr in &group.attributes {
-                if attr.prohibited {
-                    continue;
-                }
-                if let Some(previous) = names.insert((&attr.namespace, &attr.name), &attr.origin) {
-                    // An imported group may already contain the same use
-                    // through a second branch of this dependency graph.
-                    if std::sync::Arc::ptr_eq(previous, &attr.origin) {
-                        continue;
-                    }
-                    return Err(XmlError::validation(format!(
-                        "Duplicate attribute use '{}' in attributeGroup '{}'",
-                        attr.name, root.1
-                    )));
-                }
-                attributes.push(attr.clone());
-            }
             if let Some(next) = &group.wildcard {
                 // §3.6.2.2 retains processContents from the local wildcard
                 // or the first referenced wildcard, in document order.
@@ -174,10 +187,12 @@ pub(super) fn build_attribute_groups(
                 }
             }
         }
+        let local = &definitions[root];
         validator.attribute_groups.insert(
             root.clone(),
             AttributeGroupDef {
-                attributes,
+                attributes: local.attributes.clone(),
+                references: local.references.clone(),
                 wildcard,
             },
         );
@@ -208,4 +223,55 @@ fn acyclic_attribute_groups_visit_each_dependency_once() {
     XsdValidator::from_schema(&crate::parse(&xml).unwrap()).unwrap();
     // Count work, independent of host CPU load.
     assert_eq!(GROUP_VISITS.with(|n| n.get()), N + (N - 1));
+}
+
+#[test]
+fn review_attribute_group_chains_store_only_local_uses() {
+    let mut measurements = Vec::new();
+    for n in [32, 64, 128] {
+        let mut body = String::new();
+        for i in 0..n {
+            body.push_str(&format!("<xs:attributeGroup name='g{i}'>"));
+            if i > 0 {
+                body.push_str(&format!("<xs:attributeGroup ref='g{}'/>", i - 1));
+            }
+            body.push_str(&format!(
+                "<xs:attribute name='a{i}' type='xs:int'/></xs:attributeGroup>"
+            ));
+        }
+        body.push_str(&format!(
+            "<xs:element name='r'><xs:complexType>
+                <xs:attributeGroup ref='g{}'/>
+            </xs:complexType></xs:element>",
+            n - 1
+        ));
+        GROUP_VISITS.with(|v| v.set(0));
+        let schema =
+            format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>{body}</xs:schema>");
+        let v = XsdValidator::from_schema(&crate::parse(&schema).unwrap()).unwrap();
+        let visits = GROUP_VISITS.with(|v| v.get());
+        assert_eq!(v.attribute_groups.len(), n);
+        let good = format!("<r a0='1' a{}='2'/>", n - 1);
+        assert!(v.validate(&crate::parse(&good).unwrap()).is_empty());
+        assert!(!v
+            .validate(&crate::parse("<r a0='bad'/>").unwrap())
+            .is_empty());
+        let stored = v
+            .attribute_groups
+            .values()
+            .map(|g| g.attributes.len())
+            .sum::<usize>();
+        println!("groups={n} visits={visits} group_use_entries={stored}");
+        let edges = v
+            .attribute_groups
+            .values()
+            .map(|g| g.references.len())
+            .sum::<usize>();
+        assert_eq!((edges, stored), (n - 1, n));
+        measurements.push((n, visits));
+    }
+    assert!(
+        measurements.iter().all(|&(n, v)| v == 2 * n - 1),
+        "{measurements:?}"
+    );
 }

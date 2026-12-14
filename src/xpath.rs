@@ -1926,8 +1926,11 @@ fn parse_axis_name(name: &str) -> XmlResult<Axis> {
 // ─── XPath Evaluator ───────────────────────────────────
 
 /// Schema assertions may supply assessed values for node comparisons.
-/// Other XPath callers keep the XPath 1.0 string-value rules.
-pub(crate) type NodeComparison<'a> = dyn Fn(NodeId, NodeId, bool) -> Option<bool> + 'a;
+/// A missing second node denotes a scalar operand. Return None to use
+/// lexical comparison, including for unassessed nodes. Errors must survive
+/// negation and other expressions surrounding the comparison.
+pub(crate) type NodeComparison<'a> =
+    dyn Fn(NodeId, Option<NodeId>, bool) -> XmlResult<Option<bool>> + 'a;
 
 struct EvalContext<'a, 'b> {
     compare_nodes: Option<&'a NodeComparison<'a>>,
@@ -2021,21 +2024,7 @@ fn evaluate_expr(expr: &Expr, ctx: &EvalContext) -> XmlResult<XPathValue> {
             let r = evaluate_expr(right, ctx)?;
             charge_comparison(&l, &r, ctx)?;
             let unequal = matches!(expr, Expr::NotEq(..));
-            if let (Some(compare), XPathValue::NodeSet(ls), XPathValue::NodeSet(rs)) =
-                (ctx.compare_nodes, &l, &r)
-            {
-                // Both general comparisons are existential, including !=.
-                return Ok(XPathValue::Boolean(ls.iter().any(|&a| {
-                    rs.iter().any(|&b| {
-                        compare(a, b, unequal).unwrap_or_else(|| {
-                            unequal
-                                != (string_value_of_node(ctx.doc, a)
-                                    == string_value_of_node(ctx.doc, b))
-                        })
-                    })
-                })));
-            }
-            Ok(XPathValue::Boolean(unequal != xpath_equal(&l, &r, ctx.doc)))
+            Ok(XPathValue::Boolean(xpath_compare(&l, &r, unequal, ctx)?))
         }
         Expr::Lt(left, right) => {
             let l = evaluate_expr(left, ctx)?.to_number(ctx.doc);
@@ -2133,59 +2122,63 @@ fn charge_comparison(left: &XPathValue, right: &XPathValue, ctx: &EvalContext) -
 }
 
 /// XPath equality comparison (handles node-set vs string/number/boolean).
-fn xpath_equal(left: &XPathValue, right: &XPathValue, doc: &Document<'_>) -> bool {
-    match (left, right) {
-        (XPathValue::NodeSet(ls), XPathValue::NodeSet(rs)) => {
-            for &l in ls {
-                let lv = string_value_of_node(doc, l);
-                for &r in rs {
-                    let rv = string_value_of_node(doc, r);
-                    if lv == rv {
-                        return true;
+fn xpath_compare(
+    left: &XPathValue,
+    right: &XPathValue,
+    unequal: bool,
+    ctx: &EvalContext<'_, '_>,
+) -> XmlResult<bool> {
+    use XPathValue::*;
+    let doc = ctx.doc;
+    // Both = and != are existential. Negating the final result loses
+    // empty sets and sets containing both equal and unequal pairs.
+    let equal = match (left, right) {
+        (NodeSet(ls), NodeSet(rs)) => {
+            for &a in ls {
+                let mut lexical = None;
+                for &b in rs {
+                    let typed = match ctx.compare_nodes {
+                        Some(compare) => compare(a, Some(b), unequal)?,
+                        None => None,
+                    };
+                    if typed.unwrap_or_else(|| {
+                        let lhs = lexical.get_or_insert_with(|| string_value_of_node(doc, a));
+                        unequal != (*lhs == string_value_of_node(doc, b))
+                    }) {
+                        return Ok(true);
                     }
                 }
             }
-            false
+            return Ok(false);
         }
-        (XPathValue::NodeSet(ns), other) | (other, XPathValue::NodeSet(ns)) => match other {
-            XPathValue::Boolean(b) => {
-                let ns_bool = !ns.is_empty();
-                ns_bool == *b
-            }
-            XPathValue::Number(n) => {
-                for &node in ns {
-                    let sv = string_value_of_node(doc, node);
-                    if let Ok(nv) = sv.trim().parse::<f64>() {
-                        if (nv - n).abs() < f64::EPSILON {
-                            return true;
+        // XPath 1.0 converts the entire node set to a boolean.
+        (Boolean(_), _) | (_, Boolean(_)) => left.to_boolean() == right.to_boolean(),
+        (NodeSet(ns), other) | (other, NodeSet(ns)) => {
+            for &a in ns {
+                if let Some(compare) = ctx.compare_nodes {
+                    if let Some(matched) = compare(a, None, unequal)? {
+                        if matched {
+                            return Ok(true);
                         }
+                        continue;
                     }
                 }
-                false
-            }
-            XPathValue::String(s) => {
-                for &node in ns {
-                    let sv = string_value_of_node(doc, node);
-                    if sv == *s {
-                        return true;
-                    }
+                let value = string_value_of_node(doc, a);
+                let equal = match other {
+                    Number(n) => value.trim().parse::<f64>() == Ok(*n),
+                    String(s) => value == *s,
+                    _ => unreachable!(),
+                };
+                if equal != unequal {
+                    return Ok(true);
                 }
-                false
             }
-            _ => false,
-        },
-        (XPathValue::Boolean(a), XPathValue::Boolean(b)) => a == b,
-        (XPathValue::Number(a), XPathValue::Number(b)) => (a - b).abs() < f64::EPSILON,
-        (XPathValue::String(a), XPathValue::String(b)) => a == b,
-        (XPathValue::Boolean(_), _) | (_, XPathValue::Boolean(_)) => {
-            left.to_boolean() == right.to_boolean()
+            return Ok(false);
         }
-        (XPathValue::Number(_), _) | (_, XPathValue::Number(_)) => {
-            let a = left.to_number(doc);
-            let b = right.to_number(doc);
-            (a - b).abs() < f64::EPSILON
-        }
-    }
+        (String(a), String(b)) => a == b,
+        _ => left.to_number(doc) == right.to_number(doc),
+    };
+    Ok(unequal != equal)
 }
 
 /// Is `step` the `descendant-or-self::node()` step the parser injects for

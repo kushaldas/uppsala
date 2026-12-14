@@ -9,11 +9,11 @@ test:
 # Run independent correctness properties, composition and storage checks
 test-review:
     cargo test --test review_properties --test xsd_composition
-    cargo test --lib review_scaling -- --nocapture
+    cargo test --lib review_ -- --nocapture
 
-# Strict reproductions of known PR 83 failures. Expect a nonzero exit until fixed.
+# Re-run the former open cases as regular regressions.
 review-open:
-    cargo test --no-fail-fast --lib --test review_properties --test xsd_composition review_open_ -- --ignored --nocapture
+    cargo test --no-fail-fast --lib --test review_properties --test xsd_composition review_ -- --nocapture
 
 # Run focused parser/scanner/namespace tests
 test-core:

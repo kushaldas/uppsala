@@ -428,7 +428,7 @@ impl XsdValidator {
         // Precompute per-complex-type inheritance caches and zero-alloc
         // local-name lookup indices once for the compiled schema.
         validator.resolve_substitution_groups()?;
-        validator.finalize_validation_caches()?;
+        validator.finalize_validation_caches(schema_doc)?;
         validator.check_substitutions()?;
         validator.check_components(schema_doc, schema_elem)?;
 

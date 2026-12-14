@@ -10,7 +10,7 @@ use super::builder::SchemaSource;
 use crate::error::{XmlError, XmlResult};
 
 use super::parser::{occurrence_bounds, parse_model_group_def, resolve_component_ref};
-use super::types::{MaxOccurs, XsdValidator};
+use super::types::{ContentModel, MaxOccurs, ParticleKind, XsdValidator};
 use super::{is_xs_element, SchemaAttributes};
 
 /// Bound total copies across all modules in this model group graph.
@@ -171,6 +171,23 @@ pub(super) fn build_model_groups(
         )?;
         if source.chameleon {
             super::composition::chameleon_fixup_content_model(&mut group.content, &source.target);
+        }
+        // Freeze bindings after this author's own chameleon mapping. Even
+        // a missing namespace can name an imported, no-namespace type.
+        if let ContentModel::Sequence(ps, ..)
+        | ContentModel::Choice(ps, ..)
+        | ContentModel::All(ps, ..) = &mut group.content
+        {
+            let mut work = vec![ps];
+            while let Some(particles) = work.pop() {
+                for p in particles {
+                    match &mut p.kind {
+                        ParticleKind::Element(e) => e.from_group = true,
+                        ParticleKind::Sequence(sub) | ParticleKind::Choice(sub) => work.push(sub),
+                        ParticleKind::Any { .. } => {}
+                    }
+                }
+            }
         }
         validator.model_groups.insert(key.clone(), group);
     }

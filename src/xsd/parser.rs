@@ -201,6 +201,7 @@ pub(super) fn parse_element_decl(
         && matches!(type_ref, TypeRef::BuiltIn(BuiltInType::AnyType));
 
     Ok(ElementDecl {
+        from_group: false,
         origin: std::sync::Arc::new(()),
         name,
         namespace: effective_ns,
@@ -595,11 +596,13 @@ pub(super) fn parse_complex_type(
     let mut local_wildcard = None;
     let mut base_type: Option<(Option<String>, String)> = None;
     let mut derived_by_extension: Option<bool> = None;
+    let mut explicit_simple_content = false;
     let mut extends_any_type = false;
     let mut simple_facets = Vec::new();
     // Explicit, inherited and default groups all use the same QName
     // resolution and wildcard intersection in this source document.
     let mut attribute_group_refs = std::collections::HashSet::new();
+    let mut expanded_groups = std::collections::HashSet::new();
     let mut add_group = |id,
                          name: &str,
                          attributes: &mut Vec<AttributeDecl>,
@@ -610,7 +613,21 @@ pub(super) fn parse_complex_type(
             XmlError::validation(format!("Unresolved attributeGroup reference '{name}'"))
         })?;
         if attribute_group_refs.insert(key) {
-            attributes.extend(group.attributes.iter().cloned());
+            // The wildcard is already resolved for this entry point.
+            // Expand local uses once per consumer, including cycles and diamonds.
+            let mut work = vec![group];
+            while let Some(current) = work.pop() {
+                if expanded_groups.insert(std::ptr::from_ref(current)) {
+                    attributes.extend(current.attributes.iter().cloned());
+                    work.extend(
+                        current
+                            .references
+                            .iter()
+                            .rev()
+                            .map(|k| &attribute_groups[k]),
+                    );
+                }
+            }
             if let Some(wc) = &group.wildcard {
                 if let Some(current) = wildcard {
                     current.intersect_with(wc);
@@ -687,7 +704,8 @@ pub(super) fn parse_complex_type(
                     }
                 }
                 "simpleContent" | "complexContent" => {
-                    if child_elem.name.local_name == "complexContent" {
+                    explicit_simple_content = child_elem.name.local_name == "simpleContent";
+                    if !explicit_simple_content {
                         if let Some(value) = child_elem.schema_attribute("mixed") {
                             mixed = is_true(value);
                         }
@@ -706,6 +724,21 @@ pub(super) fn parse_complex_type(
                                         // Track base type for block checking
                                         let base_ref =
                                             resolve_type_name(doc, grandchild, base, "base")?;
+                                        if let TypeRef::BuiltIn(bt) = &base_ref {
+                                            if !explicit_simple_content
+                                                && !matches!(bt, BuiltInType::AnyType)
+                                            {
+                                                return Err(XmlError::validation(
+                                                    "complexContent requires a complex base type",
+                                                ));
+                                            }
+                                            if explicit_simple_content
+                                                && is_extension
+                                                && matches!(bt, BuiltInType::AnyType)
+                                            {
+                                                return Err(XmlError::validation("simpleContent extension requires a simple value base"));
+                                            }
+                                        }
                                         if let TypeRef::Named(ns, ln) = &base_ref {
                                             base_type = Some((ns.clone(), ln.clone()));
                                         }
@@ -833,6 +866,7 @@ pub(super) fn parse_complex_type(
     Ok(TypeDef::Complex(ComplexTypeDef {
         final_extension: prohibits("extension"),
         final_restriction: prohibits("restriction"),
+        explicit_simple_content,
         extends_any_type,
         simple_facets,
         name,
@@ -952,6 +986,7 @@ pub(super) fn parse_attribute_group_def(
     }
 
     Ok(AttributeGroupDef {
+        references: Vec::new(),
         attributes,
         wildcard,
     })
@@ -1072,6 +1107,7 @@ fn parse_particles(
                             resolve_component_ref(doc, child, ref_name, schema_target_ns)?;
                         particles.push(Particle {
                             kind: ParticleKind::Element(ElementDecl {
+                                from_group: false,
                                 origin: std::sync::Arc::new(()),
                                 name: local_name,
                                 namespace: ref_ns,
@@ -1283,6 +1319,7 @@ pub(super) fn parse_attribute_decl(
     let prohibited = elem.schema_attribute("use") == Some("prohibited");
 
     Ok(AttributeDecl {
+        from_group: false,
         origin: std::sync::Arc::new(()),
         name,
         namespace,
@@ -1447,6 +1484,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                 // `<enumeration>` elements merge with each other without
                 // merging into an inherited `Facet::Enumeration`.
                 let mut own_facets = Vec::new();
+                let mut patterns = Vec::new();
                 for facet_child in doc.children(child) {
                     if let Some(NodeKind::Element(facet_elem)) = doc.node_kind(facet_child) {
                         if !is_xs_element(facet_elem) {
@@ -1479,7 +1517,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                                 }
                             }
                             "pattern" => {
-                                own_facets.push(Facet::Pattern(value));
+                                patterns.push(value);
                             }
                             "enumeration" => {
                                 let value = schema_value(doc, facet_child, &value, false);
@@ -1508,7 +1546,9 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                                 }
                             }
                             "whiteSpace" => {
-                                own_facets.push(Facet::WhiteSpace(match value.as_str() {
+                                // Place this step's whitespace rule after any
+                                // inline base and before its own enumerations.
+                                facets.push(Facet::WhiteSpace(match value.as_str() {
                                     "preserve" => WhiteSpaceHandling::Preserve,
                                     "replace" => WhiteSpaceHandling::Replace,
                                     "collapse" => WhiteSpaceHandling::Collapse,
@@ -1518,6 +1558,9 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                             _ => {}
                         }
                     }
+                }
+                if !patterns.is_empty() {
+                    own_facets.push(Facet::Pattern(patterns));
                 }
                 facets.extend(own_facets);
             }

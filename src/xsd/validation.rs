@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use crate::dom::{Document, NodeId, NodeKindTag};
-use crate::error::ValidationError;
+use crate::error::{ValidationError, XmlError};
 use crate::namespace::build_resolver_for_node;
 
 use super::builtins::{
@@ -325,7 +325,10 @@ impl SimpleTypeDef {
 impl XsdValidator {
     /// Precompute per-`ComplexTypeDef` inheritance caches and zero-allocation
     /// local-name lookup indices once at the end of schema construction.
-    pub(super) fn finalize_validation_caches(&mut self) -> crate::error::XmlResult<()> {
+    pub(super) fn finalize_validation_caches(
+        &mut self,
+        schema: &Document,
+    ) -> crate::error::XmlResult<()> {
         // Phase 1: (re)build the cache of every named complex type, base types
         // first. Each complex type has at most one complex base type, so the
         // inheritance graph is a forest of rooted trees plus (in invalid
@@ -345,6 +348,7 @@ impl XsdValidator {
         // index is active.
         let mut inline_caches = std::mem::take(&mut self.inline_caches);
         inline_caches.clear();
+        let mut referenced_heads = HashSet::new();
         let mut discovered_inlines: Vec<Arc<TypeDef>> = Vec::new();
         {
             let mut seen_inline: HashSet<usize> = HashSet::new();
@@ -376,6 +380,12 @@ impl XsdValidator {
                                 for p in slice {
                                     match &p.kind {
                                         ParticleKind::Element(decl) => {
+                                            if decl.is_ref {
+                                                referenced_heads.insert((
+                                                    decl.namespace.clone(),
+                                                    decl.name.clone(),
+                                                ));
+                                            }
                                             tr_worklist.push(&decl.type_ref);
                                             tr_worklist.extend(
                                                 decl.alternatives.iter().map(|alt| &alt.ty),
@@ -431,6 +441,10 @@ impl XsdValidator {
                         for p in slice {
                             match &p.kind {
                                 ParticleKind::Element(decl) => {
+                                    if decl.is_ref {
+                                        referenced_heads
+                                            .insert((decl.namespace.clone(), decl.name.clone()));
+                                    }
                                     for ty in std::iter::once(&decl.type_ref)
                                         .chain(decl.alternatives.iter().map(|alt| &alt.ty))
                                     {
@@ -554,6 +568,7 @@ impl XsdValidator {
                     }
                     let mark = attr_undo.len();
                     let cache = Arc::new(self.derive_complex_type_cache_indexed(
+                        schema,
                         ct,
                         base.as_ref().map(|(c, k)| (*c, &**k)),
                         &mut active_attrs,
@@ -568,6 +583,7 @@ impl XsdValidator {
                                 Self::check_all_extension(ict, &cache)?;
                                 let imark = attr_undo.len();
                                 let icache = Arc::new(self.derive_complex_type_cache_indexed(
+                                    schema,
                                     ict,
                                     Some((ct, &*cache)),
                                     &mut active_attrs,
@@ -608,6 +624,7 @@ impl XsdValidator {
             if let TypeDef::Complex(ict) = &**td {
                 let imark = attr_undo.len();
                 let icache = Arc::new(self.derive_complex_type_cache_indexed(
+                    schema,
                     ict,
                     None,
                     &mut active_attrs,
@@ -654,6 +671,7 @@ impl XsdValidator {
         self.elements_by_local = index_names(&self.elements);
         self.types_by_local = index_names(&self.types);
         self.global_attrs_by_local = index_names(&self.global_attributes);
+        self.index_substitution_members(referenced_heads);
         self.subst_by_local = index_names(&self.substitution_groups);
         Ok(())
     }
@@ -719,11 +737,44 @@ impl XsdValidator {
     /// uses. Checking replacements also walks their type derivations.
     fn derive_complex_type_cache_indexed<'t>(
         &self,
+        schema: &Document,
         ct: &'t ComplexTypeDef,
         base: Option<(&'t ComplexTypeDef, &ComplexTypeCache)>,
         active_attrs: &mut crate::fasthash::FastHashMap<ExpandedNameKey<'t>, &'t AttributeDecl>,
         attr_undo: &mut Vec<AttrUndoEntry<'t>>,
     ) -> crate::error::XmlResult<ComplexTypeCache> {
+        if let Some((parent, cache)) = base {
+            if ct.explicit_simple_content
+                && ct.derived_by_extension == Some(true)
+                && cache.content_kind != ContentKind::Simple
+            {
+                return Err(XmlError::validation(
+                    "simpleContent extension requires a base with simple content",
+                ));
+            }
+            if ct.derived_by_extension == Some(false) {
+                if matches!(ct.content, ContentModel::Empty)
+                    && !Self::content_emptiable(parent, cache)
+                {
+                    return Err(XmlError::validation(
+                        "Empty restriction requires an emptiable base content model",
+                    ));
+                }
+                if let Some(wc) = &ct.attribute_wildcard {
+                    if !cache
+                        .effective_wildcard
+                        .as_deref()
+                        .is_some_and(|base| super::wildcard::restricts(wc, base))
+                    {
+                        return Err(XmlError::validation("Attribute wildcard restriction widens namespaces or weakens processContents"));
+                    }
+                }
+            }
+        } else if !ct.explicit_simple_content && ct.base_type.is_some() {
+            return Err(XmlError::validation(
+                "complexContent requires a complex base type",
+            ));
+        }
         let effective_wildcard = Self::derive_effective_wildcard(ct, base);
         let effective_particles = Self::derive_effective_particles(ct, base);
 
@@ -794,7 +845,30 @@ impl XsdValidator {
                         continue;
                     }
                     if let Some(previous) = active_attrs.get(&key) {
-                        self.check_attribute_restriction(previous, attr)?;
+                        self.check_attribute_restriction(schema, previous, attr)?;
+                    } else if !attr.prohibited {
+                        // A new name must have been accepted by the base. A
+                        // non-skip wildcard assesses any known declaration.
+                        let wc = base_cache
+                            .effective_wildcard
+                            .as_deref()
+                            .filter(|w| w.allows_namespace(key.0))
+                            .ok_or_else(|| {
+                                XmlError::validation(format!(
+                                    "No base wildcard allows attribute '{}' in restriction",
+                                    attr.name
+                                ))
+                            })?;
+                        if wc.process_contents != ProcessContents::Skip {
+                            if let Some(global) = self.lookup_global_attr(key.0, key.1) {
+                                self.check_attribute_restriction(schema, global, attr)?;
+                            } else if wc.process_contents == ProcessContents::Strict {
+                                return Err(XmlError::validation(format!(
+                                    "Strict base wildcard requires a declaration for '{}'",
+                                    attr.name
+                                )));
+                            }
+                        }
                     }
                     if attr.prohibited {
                         if let Some(previous) = active_attrs.remove(&key) {
@@ -948,7 +1022,7 @@ impl XsdValidator {
             }
         }
         match ct.content {
-            _ if ct.mixed => ContentKind::Mixed,
+            _ if ct.mixed || ct.extends_any_type => ContentKind::Mixed,
             ContentModel::Empty => ContentKind::Empty,
             ContentModel::SimpleContent(_) => ContentKind::Simple,
             ContentModel::Any => ContentKind::Mixed,
@@ -1125,6 +1199,9 @@ impl XsdValidator {
         ns: Option<&str>,
         local: &str,
     ) -> Option<&AttributeDecl> {
+        if ns == Some(XSI_NAMESPACE) {
+            return xsi_attribute(local);
+        }
         Self::lookup_indexed(
             &self.global_attributes,
             &self.global_attrs_by_local,
@@ -1291,15 +1368,14 @@ impl XsdValidator {
     }
 
     /// A reference's placeholder cannot establish a derivation relationship.
-    fn attribute_use_type<'a>(
+    fn attribute_declaration<'a>(
         &'a self,
         usage: &'a AttributeDecl,
-    ) -> crate::error::XmlResult<&'a TypeRef> {
+    ) -> crate::error::XmlResult<&'a AttributeDecl> {
         if !usage.is_ref {
-            return Ok(&usage.type_ref);
+            return Ok(usage);
         }
         self.lookup_global_attr(usage.namespace.as_deref(), &usage.name)
-            .map(|decl| &decl.type_ref)
             .ok_or_else(|| {
                 crate::error::XmlError::validation(format!(
                     "Unresolved attribute '{}' in restriction",
@@ -1312,6 +1388,7 @@ impl XsdValidator {
     /// is still visible, before applying this restriction's cache delta.
     fn check_attribute_restriction(
         &self,
+        schema: &Document,
         base: &AttributeDecl,
         attr: &AttributeDecl,
     ) -> crate::error::XmlResult<()> {
@@ -1324,9 +1401,11 @@ impl XsdValidator {
         if attr.prohibited || Arc::ptr_eq(&attr.origin, &base.origin) {
             return Ok(());
         }
+        let inherited = self.attribute_declaration(base)?;
+        let replacement = self.attribute_declaration(attr)?;
         if !self.type_derives_from(
-            self.attribute_use_type(attr)?,
-            self.attribute_use_type(base)?,
+            &replacement.type_ref,
+            &inherited.type_ref,
             None,
             SubstitutionCheck::AttributeRestriction,
         ) {
@@ -1334,6 +1413,55 @@ impl XsdValidator {
                 "Invalid type restriction for attribute '{}'",
                 attr.name
             )));
+        }
+        if base.inheritable.or(inherited.inheritable).unwrap_or(false)
+            != attr
+                .inheritable
+                .or(replacement.inheritable)
+                .unwrap_or(false)
+        {
+            return Err(XmlError::validation(format!(
+                "Restriction changes inheritable on '{}'",
+                attr.name
+            )));
+        }
+        // §3.4.6.4(5.2) compares effective constraints, using each
+        // literal's own namespace bindings even across imported schemas.
+        if let Some(fixed) = base
+            .value_constraint
+            .as_deref()
+            .or(inherited.value_constraint.as_deref())
+            .filter(|v| v.is_fixed)
+        {
+            let changed = || {
+                XmlError::validation(format!(
+                    "Restriction must preserve fixed value of '{}'",
+                    attr.name
+                ))
+            };
+            let value = attr
+                .value_constraint
+                .as_deref()
+                .or(replacement.value_constraint.as_deref())
+                .filter(|v| v.is_fixed)
+                .ok_or_else(changed)?;
+            let typed = |ty: &TypeRef, v: &ValueConstraint| {
+                let kind = self.simple_value_kind(ty, self.resolve_type(ty))?;
+                self.typed_value(
+                    schema,
+                    ValueContext {
+                        node: schema.root(),
+                        fixed: Some(v),
+                        item: 0,
+                    },
+                    &v.text,
+                    &kind,
+                )
+            };
+            let expected = typed(&inherited.type_ref, fixed).ok_or_else(changed)?;
+            if typed(&replacement.type_ref, value) != Some(expected) {
+                return Err(changed());
+            }
         }
         Ok(())
     }
@@ -1878,26 +2006,7 @@ impl XsdValidator {
             None => self.resolve_type(type_ref),
         };
 
-        if !nilled {
-            if let Some(id_type) = self.id_type(type_ref, type_def) {
-                // IDs in simple element content bind the containing element
-                // (the parent), just as IDs in attributes bind their owner.
-                let parent = doc
-                    .parent(node)
-                    .filter(|p| doc.element_qname_parts(*p).is_some());
-                with_element_value(doc, node, supplied, |text, _| {
-                    // A validation-root ID contributes a token but has no
-                    // parent element to bind (section 3.3.4.5, example X).
-                    let ty = if parent.is_some() {
-                        &id_type
-                    } else {
-                        &BuiltInType::IDREF
-                    };
-                    state.ids.record(parent.unwrap_or(node), ty, text);
-                });
-            }
-        }
-
+        let before_assessment = errors.len();
         let inherited_start = state.inherited.len();
         // Assertions and identity fields both require the assessed values
         // of the current element and its descendants. Retain the outermost
@@ -2079,6 +2188,21 @@ impl XsdValidator {
             }
         }
 
+        // Do not let a selected member create a binding when an outer
+        // restriction (or another validity check) rejected the element.
+        if !nilled && errors.len() == before_assessment {
+            if let Some(kind) = self.id_kind(type_ref, type_def) {
+                // Element IDs bind their parent. A validation-root ID
+                // contributes a token but has no owner (§3.3.4.5).
+                let owner = doc
+                    .parent(node)
+                    .filter(|p| doc.element_qname_parts(*p).is_some());
+                with_element_value(doc, node, supplied, |text, ctx| {
+                    self.record_ids(&kind, text, doc, ctx, owner, &mut state.ids);
+                });
+            }
+        }
+
         // Evaluate identity constraints declared on this element
         if let Some(scope) = &mut state.identity {
             self.evaluate_identity_constraints(
@@ -2109,32 +2233,9 @@ impl XsdValidator {
         for _ in 0..=self.types.len() + 1 {
             match type_def {
                 Some(TypeDef::Simple(st)) => {
-                    let mut ws = if st.is_list {
-                        WhiteSpaceHandling::Collapse
-                    } else {
-                        whitespace_for_type(&st.base)
-                    };
-                    let mut layer = st;
-                    for _ in 0..=self.types.len() {
-                        for facet in &layer.facets {
-                            if let Facet::WhiteSpace(facet_ws) = facet {
-                                ws = ws.max(*facet_ws);
-                            }
-                        }
-                        match layer.base_type_ref.as_ref().map(|key| self.types.get(key)) {
-                            Some(Some(TypeDef::Simple(base))) => layer = base,
-                            _ => break,
-                        }
-                    }
-                    let item = st
-                        .is_list
-                        .then(|| st.item_type.clone().unwrap_or(BuiltInType::String));
-                    return Some(SimpleValueKind {
-                        base: st.base.clone(),
-                        ws: ws.max(content_ws),
-                        item,
-                        union: self.union_members(st).cloned(),
-                    });
+                    let mut kind = self.simple_kind(st);
+                    kind.ws = kind.ws.max(content_ws);
+                    return Some(kind);
                 }
                 Some(TypeDef::Complex(ct)) => {
                     let ContentModel::SimpleContent(inner) = &ct.content else {
@@ -2546,8 +2647,19 @@ impl XsdValidator {
                     return;
                 }
                 let ty = &global.unwrap_or(attr).type_ref;
-                if let Some(id_type) = self.id_type(ty, self.resolve_type(ty)) {
-                    state.ids.record(node, &id_type, &value.text);
+                if let Some(kind) = self.id_kind(ty, self.resolve_type(ty)) {
+                    self.record_ids(
+                        &kind,
+                        &value.text,
+                        doc,
+                        ValueContext {
+                            node,
+                            fixed: Some(value),
+                            item: 0,
+                        },
+                        Some(node),
+                        &mut state.ids,
+                    );
                 }
                 if attr
                     .inheritable
@@ -2586,7 +2698,9 @@ impl XsdValidator {
         let empty = cache.content_kind == ContentKind::Empty;
         let check_text = empty || cache.content_kind == ContentKind::ElementOnly;
         let mut child_elements: Vec<NodeId> = Vec::new();
-        let mut bad_text_node: Option<NodeId> = None;
+        // A supplied value must be valid for the governing type (§3.3.4.3).
+        // Keep checking particles and attributes after reporting the text.
+        let mut bad_text_node = supplied.filter(|_| check_text).map(|_| node);
         for child in doc.children_iter(node) {
             match doc.node_kind_tag_of(child) {
                 Some(NodeKindTag::Element) => child_elements.push(child),
@@ -2760,6 +2874,17 @@ impl XsdValidator {
                 let failure = loop {
                     if let TypeRef::BuiltIn(bt) = current {
                         if matches!(bt, BuiltInType::AnyType) {
+                            // Attributes were assessed by the effective cache.
+                            // The inherited anyType particle is still lax.
+                            for &child in &child_elements {
+                                self.validate_wildcard_element(
+                                    doc,
+                                    child,
+                                    &ProcessContents::Lax,
+                                    errors,
+                                    state,
+                                );
+                            }
                             break None;
                         }
                         if !child_elements.is_empty() {
@@ -4089,35 +4214,72 @@ impl XsdValidator {
         None
     }
 
-    /// §3.16.4 compares enumeration members in the selected value
-    /// spaces. The order of member types matters for ambiguous literals.
-    fn union_enumeration(
+    fn simple_kind(&self, st: &SimpleTypeDef) -> SimpleValueKind {
+        let mut ws = if st.is_list {
+            WhiteSpaceHandling::Collapse
+        } else {
+            whitespace_for_type(&st.base)
+        };
+        let mut layer = st;
+        for _ in 0..=self.types.len() {
+            for facet in &layer.facets {
+                if let Facet::WhiteSpace(facet_ws) = facet {
+                    ws = ws.max(*facet_ws);
+                }
+            }
+            match layer.base_type_ref.as_ref().map(|key| self.types.get(key)) {
+                Some(Some(TypeDef::Simple(base))) => layer = base,
+                _ => break,
+            }
+        }
+        self.kind_with_whitespace(st, ws)
+    }
+
+    fn kind_with_whitespace(&self, st: &SimpleTypeDef, ws: WhiteSpaceHandling) -> SimpleValueKind {
+        let item = st
+            .is_list
+            .then(|| st.item_type.clone().unwrap_or(BuiltInType::String));
+        SimpleValueKind {
+            base: st.base.clone(),
+            ws,
+            item,
+            union: self.union_members(st).cloned(),
+        }
+    }
+
+    /// The candidate already has the most-derived whitespace normalization.
+    /// Each enumeration literal belongs to its own restriction step. Carry
+    /// that step's whitespace mode forward once, including inline bases.
+    fn check_atomic_facets<'a>(
         &self,
         text: &str,
-        facet: &Facet,
-        st: &SimpleTypeDef,
+        base: &BuiltInType,
+        layers: impl IntoIterator<Item = &'a SimpleTypeDef>,
         doc: &Document,
         context: ValueContext<'_>,
         errors: &mut Vec<ValidationError>,
-    ) -> bool {
-        let Facet::Enumeration(values) = facet else {
-            return false;
-        };
-        let Some(members) = self.union_members(st) else {
-            return false;
-        };
-        let kind = SimpleValueKind {
-            base: st.base.clone(),
-            ws: if st.is_list {
-                WhiteSpaceHandling::Collapse
-            } else {
-                WhiteSpaceHandling::Preserve
-            },
-            item: st.item_type.clone(),
-            union: Some(Arc::clone(members)),
-        };
-        self.check_enumeration(text, values, &kind, doc, context, errors);
-        true
+    ) {
+        let mut ws = whitespace_for_type(base);
+        for layer in layers {
+            for facet in &layer.facets {
+                match facet {
+                    Facet::WhiteSpace(mode) => ws = ws.max(*mode),
+                    Facet::Enumeration(values) => {
+                        let kind = self.kind_with_whitespace(layer, ws);
+                        self.check_enumeration(text, values, &kind, doc, context, errors);
+                    }
+                    _ => validate_facet(
+                        text,
+                        facet,
+                        base,
+                        doc,
+                        context,
+                        errors,
+                        self.enforce_qname_length_facets,
+                    ),
+                }
+            }
+        }
     }
 
     fn check_enumeration(
@@ -4181,17 +4343,7 @@ impl XsdValidator {
             let normalized = apply_whitespace_normalization(text, &ws_mode);
             let text: &str = normalized.as_ref();
             validate_builtin_value(text, &st.base, doc, context, errors, self.lenient);
-            for facet in &st.facets {
-                validate_facet(
-                    text,
-                    facet,
-                    &st.base,
-                    doc,
-                    context,
-                    errors,
-                    self.enforce_qname_length_facets,
-                );
-            }
+            self.check_atomic_facets(text, &st.base, [st], doc, context, errors);
             return;
         }
 
@@ -4288,34 +4440,26 @@ impl XsdValidator {
                     } else {
                         validate_builtin_value(item, item_bt, doc, context, errors, self.lenient);
                     }
-                    // Validate facets inherited from named itemType chains
-                    for item_layer in &item_ref_chain {
-                        for facet in &item_layer.facets {
-                            if self.union_enumeration(item, facet, item_layer, doc, context, errors)
-                            {
-                                continue;
-                            }
-                            validate_facet(
-                                item,
-                                facet,
-                                item_bt,
-                                doc,
-                                context,
-                                errors,
-                                self.enforce_qname_length_facets,
-                            );
-                        }
-                    }
+                    self.check_atomic_facets(
+                        item,
+                        item_bt,
+                        item_ref_chain.iter().copied(),
+                        doc,
+                        context,
+                        errors,
+                    );
                 }
             }
 
             // Validate list-level facets (length counts items, not chars)
             for layer in chain.iter().rev() {
                 for facet in &layer.facets {
-                    if self.union_enumeration(text, facet, st, doc, context, errors) {
-                        continue;
+                    if let Facet::Enumeration(values) = facet {
+                        let kind = self.kind_with_whitespace(layer, WhiteSpaceHandling::Collapse);
+                        self.check_enumeration(text, values, &kind, doc, context, errors);
+                    } else {
+                        validate_list_facet(&items, facet, text, doc, context.node, errors);
                     }
-                    validate_list_facet(&items, facet, text, doc, context.node, errors);
                 }
             }
         } else {
@@ -4325,50 +4469,82 @@ impl XsdValidator {
                 validate_builtin_value(text, &st.base, doc, context, errors, self.lenient);
             }
 
-            // Validate facets in base-to-derived order
-            for layer in chain.iter().rev() {
-                for facet in &layer.facets {
-                    if self.union_enumeration(text, facet, st, doc, context, errors) {
-                        continue;
-                    }
-                    validate_facet(
-                        text,
-                        facet,
-                        &st.base,
-                        doc,
-                        context,
-                        errors,
-                        self.enforce_qname_length_facets,
-                    );
-                }
-            }
+            self.check_atomic_facets(
+                text,
+                &st.base,
+                chain.into_iter().rev(),
+                doc,
+                context,
+                errors,
+            );
         }
     }
 
-    /// Identify ID-bearing values without walking facet chains for other types.
-    pub(super) fn id_type(&self, ty: &TypeRef, def: Option<&TypeDef>) -> Option<BuiltInType> {
-        let base = match def {
-            Some(TypeDef::Simple(st)) => st.item_type.as_ref().unwrap_or(&st.base),
-            Some(TypeDef::Complex(ct)) if matches!(ct.content, ContentModel::SimpleContent(_)) => {
-                let kind = self.simple_value_kind(ty, def)?;
-                let base = kind.item.unwrap_or(kind.base);
-                return matches!(
-                    base,
-                    BuiltInType::ID | BuiltInType::IDREF | BuiltInType::IDREFS
-                )
-                .then_some(base);
+    /// Avoid walking ordinary facet chains unless member selection
+    /// can produce an ID or a reference.
+    pub(super) fn id_kind(&self, ty: &TypeRef, def: Option<&TypeDef>) -> Option<SimpleValueKind> {
+        use BuiltInType::{ID, IDREF, IDREFS};
+        match def {
+            Some(TypeDef::Simple(st))
+                if st.union_members.is_none()
+                    && !matches!(
+                        st.item_type.as_ref().unwrap_or(&st.base),
+                        ID | IDREF | IDREFS
+                    ) =>
+            {
+                return None
             }
-            None => match ty {
-                TypeRef::BuiltIn(bt) => bt,
-                _ => return None,
-            },
-            _ => return None,
+            None if !matches!(ty, TypeRef::BuiltIn(ID | IDREF | IDREFS)) => return None,
+            _ => {}
+        }
+        let kind = self.simple_value_kind(ty, def)?;
+        (kind.union.is_some()
+            || matches!(
+                kind.item.as_ref().unwrap_or(&kind.base),
+                ID | IDREF | IDREFS
+            ))
+        .then_some(kind)
+    }
+
+    /// Only the first successful union member contributes bindings. A list
+    /// selects separately for each item. validate_union flattens nested
+    /// unions, and list items cannot themselves contain lists (§3.16.6.2).
+    fn record_ids(
+        &self,
+        kind: &SimpleValueKind,
+        text: &str,
+        doc: &Document,
+        ctx: ValueContext<'_>,
+        owner: Option<NodeId>,
+        ids: &mut IdBindings,
+    ) {
+        let Some(members) = &kind.union else {
+            let ty = kind.item.as_ref().unwrap_or(&kind.base);
+            ids.record(
+                owner.unwrap_or(ctx.node),
+                if owner.is_some() {
+                    ty
+                } else {
+                    &BuiltInType::IDREF
+                },
+                text,
+            );
+            return;
         };
-        matches!(
-            base,
-            BuiltInType::ID | BuiltInType::IDREF | BuiltInType::IDREFS
-        )
-        .then(|| base.clone())
+        let mut selected = |token: &str, context| {
+            if let Some(ty) = self.validate_union(token, members, doc, context, &mut Vec::new()) {
+                if let Some(selected) = self.id_kind(ty, self.resolve_type(ty)) {
+                    self.record_ids(&selected, token, doc, context, owner, ids);
+                }
+            }
+        };
+        if kind.item.is_some() {
+            for (item, token) in text.split_ascii_whitespace().enumerate() {
+                selected(token, ValueContext { item, ..ctx });
+            }
+        } else {
+            selected(text, ctx);
+        }
     }
 
     /// Check both the global declaration (cvc-attribute 4) and any
@@ -4387,12 +4563,8 @@ impl XsdValidator {
         } else {
             None
         };
-        // A placeholder for an unresolved ref carries no usable type. The four
-        // built-in XSI declarations exist independently of the schema table.
-        if attr.is_ref
-            && global.is_none()
-            && !Self::exempt_attribute(attr.namespace.as_deref(), None, &attr.name)
-        {
+        // A placeholder for an unresolved ref carries no usable type.
+        if attr.is_ref && global.is_none() {
             let display = attr
                 .namespace
                 .as_ref()
@@ -4410,8 +4582,19 @@ impl XsdValidator {
         if errors.len() != before {
             return;
         }
-        if let Some(id_type) = self.id_type(ty, self.resolve_type(ty)) {
-            state.ids.record(node, &id_type, value);
+        if let Some(kind) = self.id_kind(ty, self.resolve_type(ty)) {
+            self.record_ids(
+                &kind,
+                value,
+                doc,
+                ValueContext {
+                    node,
+                    fixed: None,
+                    item: 0,
+                },
+                Some(node),
+                &mut state.ids,
+            );
         }
         if attr
             .inheritable
