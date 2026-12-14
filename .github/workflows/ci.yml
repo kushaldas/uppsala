@@ -50,6 +50,9 @@ jobs:
       - name: Unit and hand-crafted tests
         run: cargo test --lib --test xml_conformance --test namespace_conformance --test xpath_conformance --test xsd_conformance --test serialization_conformance --test range_conformance --test xsd_composition --test pull_differential --test perf_regressions
 
+      - name: Correctness property tests
+        run: cargo test --test review_properties
+
       - name: XSD component and validation regressions
         run: cargo test --test xsd_assertions --test xsd_attribute_groups --test xsd_identity --test xsd_model_groups --test xsd_nil --test xsd_occurs --test xsd_structures --test xsd_union
 

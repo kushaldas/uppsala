@@ -6,6 +6,15 @@ default:
 test:
     cargo test
 
+# Run independent correctness properties, composition and storage checks
+test-review:
+    cargo test --test review_properties --test xsd_composition
+    cargo test --lib review_scaling -- --nocapture
+
+# Strict reproductions of known PR 83 failures. Expect a nonzero exit until fixed.
+review-open:
+    cargo test --no-fail-fast --lib --test review_properties --test xsd_composition review_open_ -- --ignored --nocapture
+
 # Run focused parser/scanner/namespace tests
 test-core:
     cargo check

@@ -1420,3 +1420,69 @@ fn cached_include_still_applies_redefinition() {
         .is_empty());
     assert!(!v.validate(&parse("<r/>").unwrap()).is_empty());
 }
+
+/// A group authored by the parent can legitimately refer to a type
+/// imported from no namespace. A chameleon consumer cannot retarget it.
+fn chameleon_group_owners(wrapped: bool) -> XsdValidator {
+    let dir = mkdir_unique("group-owners");
+    fs::write(
+        dir.join("plain.xsd"),
+        "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+        <xs:simpleType name='Num'><xs:restriction base='xs:int'/></xs:simpleType>
+        </xs:schema>",
+    )
+    .unwrap();
+    let consumers = "<xs:group name='Outer'><xs:sequence><xs:group ref='G'/></xs:sequence></xs:group>
+        <xs:complexType name='T'><xs:group ref='Outer'/><xs:attributeGroup ref='A'/></xs:complexType>";
+    let local = if wrapped { "" } else { consumers };
+    // Parent references need a prefix. A no-target included document uses
+    // unprefixed local references before acquiring its effective target.
+    let local = local.replace("ref='", "ref='t:");
+    let include = if wrapped { consumers } else { "" };
+    fs::write(
+        dir.join("cham.xsd"),
+        format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>{include}</xs:schema>"),
+    )
+    .unwrap();
+    let source = format!(
+        "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'
+        targetNamespace='urn:t' xmlns:t='urn:t'>
+        <xs:import schemaLocation='plain.xsd'/><xs:include schemaLocation='cham.xsd'/>
+        <xs:simpleType name='Num'><xs:restriction base='xs:string'/></xs:simpleType>
+        <xs:group name='G'><xs:sequence><xs:element name='x' type='Num'/></xs:sequence></xs:group>
+        <xs:attributeGroup name='A'><xs:attribute name='code' type='Num'/></xs:attributeGroup>
+        {local}<xs:element name='r' type='t:T'/></xs:schema>"
+    );
+    let validator = XsdValidator::from_schema_with_base_path(&parse(&source).unwrap(), Some(&dir));
+    fs::remove_dir_all(dir).unwrap();
+    validator.unwrap()
+}
+
+fn check_group_owners(wrapped: bool) {
+    let v = chameleon_group_owners(wrapped);
+    let mut missed = vec![];
+    for (code, x) in [("1", "2"), ("bad", "2"), ("1", "bad")] {
+        let xml = format!("<t:r xmlns:t='urn:t' code='{code}'><x>{x}</x></t:r>");
+        let errors = v.validate(&parse(&xml).unwrap());
+        if code == "1" && x == "2" {
+            assert!(errors.is_empty(), "{errors:?}");
+        } else if errors.is_empty() {
+            missed.push(xml);
+        } else {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].message.contains("bad"), "{errors:?}");
+        }
+    }
+    assert!(missed.is_empty(), "wrong Num type selected for {missed:?}");
+}
+
+#[test]
+fn imported_group_members_keep_the_authors_namespace() {
+    check_group_owners(false);
+}
+
+#[test]
+#[ignore = "PR 83 r4909865248: chameleon fixup rewrites imported group members"]
+fn review_open_chameleon_group_members_keep_the_authors_namespace() {
+    check_group_owners(true);
+}

@@ -52,6 +52,7 @@ jobs:
             --test serialization_conformance \
             --test range_conformance \
             --test xsd_composition \
+            --test review_properties \
             --test xsd_structures \
             --test perf_regressions
 
