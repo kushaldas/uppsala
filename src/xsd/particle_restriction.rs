@@ -156,7 +156,11 @@ impl Default for Positions {
 
 impl Positions {
     fn contains(self, index: u128) -> bool {
-        self.first <= index && index <= self.last
+        self.first <= index
+            && index <= self.last
+            // Saturation loses the residue. An unknown stride likewise
+            // cannot rule out a base binding inside its range.
+            && (index == u128::MAX || self.step <= 1 || (index - self.first).is_multiple_of(self.step))
     }
 
     fn shift_by(&mut self, prefix: Range) {
@@ -182,14 +186,14 @@ impl Positions {
             return;
         }
         let single = self.first == self.last;
-        let orig_width = self.last.saturating_sub(self.first).saturating_add(1);
+        let span = self.last - self.first;
         self.last = self.last.saturating_add(shift);
         if term.min == term.max {
             if single {
                 self.step = term.min;
-            } else if self.step == 1 && orig_width >= term.min {
-                self.step = 1;
-            } else {
+            } else if span.checked_add(self.step) != Some(term.min) {
+                // Nested repetitions preserve the stride only if the next
+                // copy starts exactly one step after the previous copy.
                 self.step = 0;
             }
         } else if self.step == 1 && term.contiguous && term.min <= 1 {
@@ -218,22 +222,61 @@ impl Positions {
         (aligned <= self.last).then_some(aligned)
     }
 
-    /// Check `first` and every reachable offset at or after each transition
-    /// point where a base candidate expires or a shadow begins.
-    fn check(self, points: impl Iterator<Item = u128>, mut test: impl FnMut(u128) -> bool) -> bool {
-        if !test(self.first) {
-            return false;
-        }
+    /// Partition at changes to the active ranges. Within each part a
+    /// fixed-width repetition can still leave holes between its endpoints.
+    fn check(
+        self,
+        candidates: impl Iterator<Item = Self>,
+        mut test: impl FnMut(u128) -> bool,
+    ) -> bool {
         if self.first == self.last {
-            return true;
+            return test(self.first);
         }
         if self.step == 0 {
-            return test(self.last);
+            return test(self.first) && test(self.last);
         }
-        points
-            .filter(|&c| self.first < c && c <= self.last)
-            .filter_map(|c| self.next_at_or_after(c))
-            .all(&mut test)
+        let end = self.last.saturating_add(1);
+        let mut boundaries = vec![self.first, end];
+        let mut strides = Vec::new();
+        for p in candidates {
+            if p.last < self.first || p.first >= end {
+                continue;
+            }
+            if p.first > self.first {
+                boundaries.push(p.first);
+            }
+            if p.last < self.last {
+                boundaries.push(p.last + 1);
+            }
+            if p.step > 1 && !self.step.is_multiple_of(p.step) {
+                strides.push(p.step);
+            }
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        for pair in boundaries.windows(2) {
+            let Some(start) = self.next_at_or_after(pair[0]) else {
+                break;
+            };
+            // For a common stride, k candidates cover at most k residues.
+            // Check one cycle or k+1 offsets, whichever comes first. With
+            // unrelated strides this remains a necessary condition, without
+            // expanding an arbitrarily large combined period.
+            let mut i = start;
+            for _ in 0..=strides.len() {
+                if i >= pair[1] {
+                    break;
+                }
+                if !test(i) {
+                    return false;
+                }
+                i = i.saturating_add(self.step);
+                if strides.iter().all(|&step| (i - start).is_multiple_of(step)) {
+                    break;
+                }
+            }
+        }
+        self.last != u128::MAX || self.next_at_or_after(self.last).is_none_or(test)
     }
 }
 
@@ -724,21 +767,18 @@ impl<'a> Projection<'a> {
                 }
             }
             for &(positions, child) in &elements.bindings {
-                let points = base
-                    .iter()
-                    .filter_map(|(p, _)| p.last.checked_add(1))
-                    .chain(
-                        self.wildcards
-                            .iter()
-                            .filter_map(|wc| wc.positions.last.checked_add(1)),
-                    )
-                    .chain(self.wildcards.iter().flat_map(|wc| {
-                        wc.shadows
-                            .iter()
-                            .filter(move |s| s.name == name)
-                            .map(|s| s.positions.first)
-                    }));
-                if !positions.check(points, |i| {
+                let candidates =
+                    base.iter()
+                        .map(|(p, _)| *p)
+                        .chain(self.wildcards.iter().flat_map(|wc| {
+                            std::iter::once(wc.positions).chain(
+                                wc.shadows
+                                    .iter()
+                                    .filter(move |s| s.name == name)
+                                    .map(|s| s.positions),
+                            )
+                        }));
+                if !positions.check(candidates, |i| {
                     base.iter()
                         .any(|(p, d)| p.contains(i) && validator.element_subsumes(schema, d, child))
                         || self.wildcards.iter().any(|wc| {
@@ -761,21 +801,14 @@ impl<'a> Projection<'a> {
         }
 
         for wc in &derived.wildcards {
-            let points = self
+            let candidates = self
                 .wildcards
                 .iter()
-                .filter_map(|b| b.positions.last.checked_add(1))
-                .chain(
-                    self.wildcards
-                        .iter()
-                        .flat_map(|b| b.shadows.iter().map(|s| s.positions.first)),
-                )
-                .chain(
-                    wc.shadows
-                        .iter()
-                        .filter_map(|s| s.positions.last.checked_add(1)),
-                );
-            if !wc.positions.check(points, |i| {
+                .flat_map(|b| {
+                    std::iter::once(b.positions).chain(b.shadows.iter().map(|s| s.positions))
+                })
+                .chain(wc.shadows.iter().map(|s| s.positions));
+            if !wc.positions.check(candidates, |i| {
                 let covering: Vec<&Wildcard<'a>> = self
                     .wildcards
                     .iter()
