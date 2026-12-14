@@ -15,6 +15,9 @@ use crate::writer::{is_valid_xml_ncname, is_valid_xml_qname};
 use super::{is_xs_element, SchemaAttributes, XSI_NAMESPACE, XS_NAMESPACE};
 
 /// Check the document in source order without recursing on schema depth.
+///
+/// Validate the spelling of component references in each source document
+/// before resolving names against its namespace bindings and imports.
 /// Annotation payloads are application data even when they contain XSD examples.
 pub(super) fn check_document(
     doc: &Document,
@@ -75,7 +78,12 @@ pub(super) fn check_document(
                 }
                 "use" => matches!(value, "optional" | "required" | "prohibited"),
                 "processContents" => matches!(value, "strict" | "lax" | "skip"),
-                "type" | "base" | "ref" | "refer" | "itemType" => is_valid_xml_qname(value),
+                // Check the whole value before the token loop shared with
+                // QName lists. Group lookup can be skipped entirely when
+                // every complex type sets defaultAttributesApply to false.
+                "type" | "base" | "ref" | "refer" | "itemType" | "defaultAttributes" => {
+                    is_valid_xml_qname(value)
+                }
                 "targetNamespace" => !value.is_empty(),
                 "mode" => {
                     matches!(value, "interleave" | "suffix")
