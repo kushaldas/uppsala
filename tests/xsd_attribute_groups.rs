@@ -181,6 +181,41 @@ fn extension_intersects_group_and_local_wildcards() {
 }
 
 #[test]
+fn default_attributes_requires_one_qname_even_when_unused() {
+    let build = |value: &str, body: &str| {
+        let xml = format!(
+            "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'
+                defaultAttributes='{value}'>{body}</xs:schema>"
+        );
+        XsdValidator::from_schema(&parse(&xml).unwrap())
+    };
+    for body in [
+        "",
+        "<xs:complexType name='T' defaultAttributesApply='false'/>",
+        "<xs:complexType name='T'/>",
+    ] {
+        for value in ["A B", "", " &#x9; ", "A&#xA;B", "1A", "p:1A"] {
+            let Err(uppsala::XmlError::Validation(err)) = build(value, body) else {
+                panic!("expected a schema error for defaultAttributes='{value}' with {body}");
+            };
+            assert!(
+                err.message.contains("invalid defaultAttributes value"),
+                "{err:?}"
+            );
+        }
+    }
+
+    let v = build(
+        " &#x9;A&#xD; ",
+        "<xs:attributeGroup name='A'><xs:attribute name='code' use='required'/></xs:attributeGroup>
+         <xs:element name='r'><xs:complexType/></xs:element>",
+    )
+    .unwrap();
+    check(&v, "<r code='ok'/>", true);
+    check(&v, "<r/>", false);
+}
+
+#[test]
 fn default_group_and_local_wildcard_use_the_same_intersection_in_derivations() {
     for content in [
         "<xs:anyAttribute processContents='skip'/>",

@@ -129,6 +129,16 @@ impl XsdValidator {
     /// // A default must be valid even when no instance uses it (§3.3.6.2).
     /// assert!(XsdValidator::from_schema(&schema).is_err());
     /// ```
+    ///
+    /// The schema's `defaultAttributes` attribute must contain a single QName
+    /// even when no complex type uses the attribute group (§3.17.2).
+    ///
+    /// ```
+    /// use uppsala::{parse, XsdValidator};
+    /// let schema = parse(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    ///     defaultAttributes="A B"/>"#).unwrap();
+    /// assert!(XsdValidator::from_schema(&schema).is_err());
+    /// ```
     pub fn from_schema(schema_doc: &Document) -> XmlResult<Self> {
         Self::from_schema_with_base_path(schema_doc, None)
     }
