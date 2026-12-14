@@ -1,7 +1,13 @@
 //! XML Schema (XSD) 1.1 validation.
 //!
-//! This module implements validation of XML documents against XSD schemas.
-//! It covers:
+//! [XsdValidator] implements a subset of XSD 1.1. Schema construction
+//! checks the source representation before resolving components. Instance
+//! validation returns diagnostics and leaves the input document unchanged.
+//!
+//! Type alternatives and complex-type assertions use the library's XPath
+//! subset.
+//!
+//! Supported features include
 //!
 //! - **Part 1 (Structures)**: Complex types, simple types, elements, attributes,
 //!   sequences, choices, all groups, minOccurs/maxOccurs, mixed content.
@@ -60,12 +66,21 @@ mod wildcard;
 /// Built-in type validation, facet enforcement, and whitespace normalization.
 mod builtins;
 
+mod facet_constraints;
 /// Post-processing passes that resolve item-type facets for list types.
 mod facet_resolution;
 
 /// Identity constraint evaluation (xs:key, xs:unique, xs:keyref) with restricted
 /// XPath selector/field processing.
 mod identity;
+
+/// Compiled XPath tests for assertions and type alternatives.
+mod assertion;
+
+mod attribute_groups;
+mod attribution;
+
+mod model_groups;
 
 /// Schema builder: `XsdValidator::from_schema()` and resolution passes.
 mod builder;
@@ -76,6 +91,10 @@ mod composition;
 
 /// Schema element/type/attribute/group parsing from DOM nodes.
 mod parser;
+
+mod constraints;
+mod particle_restriction;
+mod representation;
 
 /// Instance document validation: element, attribute, content model, and simple
 /// content validation logic.
@@ -100,15 +119,31 @@ fn is_xs_element(elem: &crate::dom::Element<'_>) -> bool {
     elem.name.namespace_uri.as_deref() == Some(XS_NAMESPACE)
 }
 
-/// Returns `true` iff `attr` is in the W3C XML Schema Instance namespace
-/// (`http://www.w3.org/2001/XMLSchema-instance`).
-#[inline]
-fn is_xsi_attribute(attr: &crate::dom::Attribute<'_>) -> bool {
-    attr.name.namespace_uri.as_deref() == Some(XSI_NAMESPACE)
-}
-
 // ── Re-exports ───────────────────────────────────────────────────────────────
 
+pub use builder::XsdOptions;
 /// The primary public type: construct via `XsdValidator::from_schema()` and call
 /// `validator.validate(&doc)` to obtain a list of validation errors.
 pub use types::XsdValidator;
+
+/// Only unqualified attributes carry schema instructions. Foreign attributes
+/// with the same local name are extension metadata (Part 1, section 3.15).
+trait SchemaAttributes {
+    fn schema_attribute(&self, name: &str) -> Option<&str>;
+}
+
+impl SchemaAttributes for crate::dom::Element<'_> {
+    fn schema_attribute(&self, name: &str) -> Option<&str> {
+        let value = self
+            .attributes
+            .iter()
+            .find(|a| a.name.matches(None, name))?
+            .value
+            .as_ref();
+        // Preserve lexical values for validation against the declared type.
+        Some(match name {
+            "fixed" | "default" | "value" | "test" | "xpath" => value,
+            _ => value.trim_matches(crate::parser::is_xml_whitespace),
+        })
+    }
+}

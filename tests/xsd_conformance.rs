@@ -1212,40 +1212,37 @@ fn xsd_schema_root_must_be_xs_schema() {
 }
 
 #[test]
-fn xsd_ignores_non_xs_children_with_xs_or_xsd_prefix() {
-    // `xs:` / `xsd:` prefixes bound to a foreign namespace must not be treated
-    // as XSD schema elements, facets, or built-in type references.
+fn xsd_rejects_foreign_children_even_with_xs_or_xsd_prefix() {
+    // The schema grammar uses expanded names, including for facets.
+    for child in [
+        r#"<xs:element name="fake" type="s:string"/>"#,
+        r#"<xsd:element name="fake2" type="s:string"/>"#,
+        r#"<s:simpleType name="T"><s:restriction base="s:string">
+             <xs:maxLength value="1"/>
+           </s:restriction></s:simpleType>"#,
+    ] {
+        let xml = format!(
+            r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema"
+                     xmlns:xs="http://example.com" xmlns:xsd="http://example.com">
+                     {child}</s:schema>"#
+        );
+        assert!(
+            uppsala::XsdValidator::from_schema(&parse(&xml).unwrap()).is_err(),
+            "{child}"
+        );
+    }
+}
+
+#[test]
+fn xsd_resolves_type_references_by_namespace() {
     let schema = parse(
-        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema"
-                     xmlns:xs="http://example.com"
-                     xmlns:xsd="http://example.com">
-             <xs:element name="fake" type="s:string"/>
-             <xsd:element name="fake2" type="s:string"/>
-             <s:element name="item">
-               <s:simpleType>
-                 <s:restriction base="s:string">
-                   <xs:maxLength value="1"/>
-                 </s:restriction>
-               </s:simpleType>
-             </s:element>
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema" xmlns:xs="http://example.com">
+             <s:import namespace="http://example.com"/>
              <s:element name="foreignTyped" type="xs:string"/>
            </s:schema>"#,
     )
     .unwrap();
     let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
-
-    // Foreign `<xs:element>` / `<xsd:element>` were ignored, not registered.
-    assert!(!validator
-        .validate(&parse("<fake>a</fake>").unwrap())
-        .is_empty());
-    assert!(!validator
-        .validate(&parse("<fake2>a</fake2>").unwrap())
-        .is_empty());
-
-    // Foreign `<xs:maxLength value="1"/>` was ignored, so longer strings pass.
-    assert!(validator
-        .validate(&parse("<item>longer</item>").unwrap())
-        .is_empty());
 
     // `type="xs:string"` resolves to `{http://example.com}string`, not built-in string.
     let errors = validator.validate(&parse("<foreignTyped>hello</foreignTyped>").unwrap());
@@ -1605,8 +1602,7 @@ fn xsd_inline_base_restriction_enforces_both_enumerations() {
     // Regression (PR #79 review): an outer restriction's `<enumeration>` must
     // not merge into the inner anonymous base's `Facet::Enumeration`; both
     // constraints must be enforced (intersection, not union).
-    let schema = parse(
-        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    let source = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
              <xs:element name="color">
                <xs:simpleType>
                  <xs:restriction>
@@ -1634,9 +1630,14 @@ fn xsd_inline_base_restriction_enforces_both_enumerations() {
                  </xs:restriction>
                </xs:simpleType>
              </xs:element>
-           </xs:schema>"#,
-    )
-    .unwrap();
+           </xs:schema>"#;
+    // The outer enumeration contains green, outside the base value space.
+    let bad = parse(source).unwrap();
+    assert!(
+        matches!(uppsala::XsdValidator::from_schema(&bad),Err(uppsala::XmlError::Validation(e)) if e.message.contains("enumeration"))
+    );
+    let legal = source.replace(r#"<xs:enumeration value="green"/>"#, "");
+    let schema = parse(&legal).unwrap();
     let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
 
     assert!(validator
@@ -2250,10 +2251,10 @@ fn xsd_simple_type_effective_whitespace_applies_to_inherited_facets_and_attribut
                  <xs:pattern value="a b"/>
                </xs:restriction>
              </xs:simpleType>
-             <!-- Attempt to weaken whiteSpace on xs:token must stay collapse -->
-             <xs:simpleType name="TokenPreserveAttempt">
+             <!-- Restating the effective whiteSpace mode is valid. -->
+             <xs:simpleType name="TokenCollapse">
                <xs:restriction base="ShortToken">
-                 <xs:whiteSpace value="preserve"/>
+                 <xs:whiteSpace value="collapse"/>
                </xs:restriction>
              </xs:simpleType>
 
@@ -2261,7 +2262,7 @@ fn xsd_simple_type_effective_whitespace_applies_to_inherited_facets_and_attribut
              <xs:element name="collapsedShort" type="CollapsedShort"/>
              <xs:element name="replaced" type="ReplacedPattern"/>
              <xs:element name="listVal" type="TwoWordList"/>
-             <xs:element name="tokenAttempt" type="TokenPreserveAttempt"/>
+             <xs:element name="tokenCollapse" type="TokenCollapse"/>
              <xs:element name="attrs">
                <xs:complexType>
                  <xs:attribute name="collapsed" type="CollapsedShort"/>
@@ -2314,9 +2315,16 @@ fn xsd_simple_type_effective_whitespace_applies_to_inherited_facets_and_attribut
         .validate(&parse("<listVal>  a  c  </listVal>").unwrap())
         .is_empty());
 
-    // Derived type cannot weaken collapse back to preserve.
+    // A weakening must fail during schema construction.
+    let bad=parse(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:simpleType name="A"><xs:restriction base="xs:token"/></xs:simpleType>
+        <xs:simpleType name="B"><xs:restriction base="A"><xs:whiteSpace value="preserve"/></xs:restriction></xs:simpleType>
+        </xs:schema>"#).unwrap();
+    assert!(
+        matches!(uppsala::XsdValidator::from_schema(&bad),Err(uppsala::XmlError::Validation(e)) if e.message.contains("whiteSpace"))
+    );
     assert!(validator
-        .validate(&parse("<tokenAttempt>  a   b  </tokenAttempt>").unwrap())
+        .validate(&parse("<tokenCollapse>  a   b  </tokenCollapse>").unwrap())
         .is_empty());
 
     // Attribute callers (named, inline, derived whiteSpace, list) all normalize before facet checks.
@@ -2341,6 +2349,28 @@ fn xsd_simple_type_effective_whitespace_applies_to_inherited_facets_and_attribut
 }
 
 #[test]
+fn xsd_complex_attribute_type_fails_during_schema_construction() {
+    // Part 1 §3.2.1 requires a simple type. This is knowable even if
+    // the instance never supplies this optional attribute.
+    let schema = parse(
+        r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema">
+        <s:complexType name="NotSimple"><s:sequence/></s:complexType>
+        <s:element name="local"><s:complexType>
+          <s:attribute name="c" type="NotSimple"/>
+        </s:complexType></s:element>
+    </s:schema>"#,
+    )
+    .unwrap();
+    let Some(error) = uppsala::XsdValidator::from_schema(&schema).err() else {
+        panic!("attribute with complex type compiled");
+    };
+    assert!(
+        error.to_string().contains("requires a simple type"),
+        "{error}"
+    );
+}
+
+#[test]
 fn xsd_unresolved_named_attribute_types_report_validation_error() {
     // Regression (PR #79 review): unresolved named attribute types must not
     // silently pass validation, for both local and global attributes (including
@@ -2349,14 +2379,12 @@ fn xsd_unresolved_named_attribute_types_report_validation_error() {
     let schema = parse(
         r#"<s:schema xmlns:s="http://www.w3.org/2001/XMLSchema"
                       xmlns:xs="urn:foreign">
+             <s:import namespace="urn:foreign"/>
              <s:simpleType name="Min10">
                <s:restriction base="s:integer">
                  <s:minInclusive value="10"/>
                </s:restriction>
              </s:simpleType>
-             <s:complexType name="NotSimple">
-               <s:sequence/>
-             </s:complexType>
 
              <s:attribute name="gUnprefixed" type="integer"/>
              <s:attribute name="gForeign" type="xs:integer"/>
@@ -2373,7 +2401,6 @@ fn xsd_unresolved_named_attribute_types_report_validation_error() {
                  <s:attribute name="n" type="integer"/>
                  <s:attribute name="f" type="xs:integer"/>
                  <s:attribute name="u" type="s:NotABuiltin"/>
-                 <s:attribute name="c" type="NotSimple"/>
                </s:complexType>
              </s:element>
              <s:element name="directRef">
@@ -2399,7 +2426,7 @@ fn xsd_unresolved_named_attribute_types_report_validation_error() {
     .unwrap();
     let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
 
-    // Local attributes with unresolved or non-simple named types must fail.
+    // Local attributes with unresolved named types must fail.
     for (xml, expected) in [
         (r#"<local n="abc"/>"#, "Type 'integer' not found"),
         (
@@ -2409,10 +2436,6 @@ fn xsd_unresolved_named_attribute_types_report_validation_error() {
         (
             r#"<local u="abc"/>"#,
             "Type '{http://www.w3.org/2001/XMLSchema}NotABuiltin' not found",
-        ),
-        (
-            r#"<local c="abc"/>"#,
-            "Attribute type 'NotSimple' must be a simple type",
         ),
     ] {
         let errs = validator.validate(&parse(xml).unwrap());

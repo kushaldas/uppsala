@@ -12,145 +12,239 @@
 //! - `xs:gDay` (`---DD[timezone]`)
 //!
 //! Timezone is always optional and can be `Z`, `+hh:mm`, or `-hh:mm`.
-//! Also provides a `normalize_datetime_tz` function for normalizing timezone
-//! representations for enumeration comparison.
 
-/// Validate XSD duration format: PnYnMnDTnHnMnS
-///
-/// Rules:
-/// - Must start with optional '-' then 'P'
-/// - At least one date or time component must follow 'P'
-/// - If 'T' is present, at least one time component must follow it
-/// - Numbers must be non-negative integers (except seconds which may have fractional part)
-pub(crate) fn is_valid_duration(s: &str) -> bool {
-    let s = if let Some(stripped) = s.strip_prefix('-') {
-        stripped
-    } else {
-        s
-    };
-    if !s.starts_with('P') || s.len() < 2 {
-        return false;
-    }
-    let rest = &s[1..];
-
-    // Split on 'T' to get date part and optional time part
-    let (date_part, time_part) = if let Some(t_pos) = rest.find('T') {
-        (&rest[..t_pos], Some(&rest[t_pos + 1..]))
-    } else {
-        (rest, None)
-    };
-
-    let mut has_any_component = false;
-
-    // Parse date part: nY, nM, nD (in order)
-    let mut remaining = date_part;
-    for designator in ['Y', 'M', 'D'] {
-        if let Some(pos) = remaining.find(designator) {
-            let num = &remaining[..pos];
-            if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
-                return false;
-            }
-            has_any_component = true;
-            remaining = &remaining[pos + 1..];
-        }
-    }
-    // There should be nothing left in the date part
-    if !remaining.is_empty() {
-        return false;
-    }
-
-    // Parse time part: nH, nM, nS (or n.nS)
-    if let Some(tp) = time_part {
-        if tp.is_empty() {
-            return false; // T without any time components is invalid
-        }
-        let mut remaining = tp;
-        let mut has_time_component = false;
-        for designator in ['H', 'M', 'S'] {
-            if let Some(pos) = remaining.find(designator) {
-                let num = &remaining[..pos];
-                if num.is_empty() {
-                    return false;
-                }
-                // Seconds may have fractional part
-                if designator == 'S' {
-                    let parts: Vec<&str> = num.split('.').collect();
-                    if parts.len() > 2 {
-                        return false;
-                    }
-                    if !parts[0].chars().all(|c| c.is_ascii_digit()) || parts[0].is_empty() {
-                        return false;
-                    }
-                    if parts.len() == 2
-                        && (!parts[1].chars().all(|c| c.is_ascii_digit()) || parts[1].is_empty())
-                    {
-                        return false;
-                    }
-                } else if !num.chars().all(|c| c.is_ascii_digit()) {
-                    return false;
-                }
-                has_time_component = true;
-                remaining = &remaining[pos + 1..];
-            }
-        }
-        if !remaining.is_empty() || !has_time_component {
-            return false;
-        }
-        has_any_component = true;
-    }
-
-    has_any_component
+/// Borrow the integer components so neither validation nor comparison
+/// imposes a machine-integer limit on the size of a duration.
+struct Duration<'a> {
+    negative: bool,
+    months: [&'a str; 2],  // years, months
+    seconds: [&'a str; 4], // days, hours, minutes, seconds
+    fraction: &'a str,
 }
 
-/// Validate gYear format: [-]CCYY[Z|(+|-)hh:mm]
-///
-/// The year must be at least 4 digits (CCYY). Leading '-' for negative years
-/// (BCE dates) is permitted. Timezone suffix is optional.
-pub(crate) fn is_valid_gyear(s: &str) -> bool {
-    let Some(s) = strip_timezone(s) else {
-        return false;
-    };
-    let s = if let Some(stripped) = s.strip_prefix('-') {
-        stripped
-    } else {
-        s
-    };
-    s.len() >= 4 && s.chars().all(|c| c.is_ascii_digit())
+impl Duration<'_> {
+    fn month_digits(&self) -> impl Iterator<Item = u32> + '_ {
+        total_digits(self.months, [12, 1])
+    }
+
+    fn second_digits(&self) -> impl Iterator<Item = u32> + '_ {
+        total_digits(self.seconds, [86400, 3600, 60, 1])
+    }
 }
 
-/// Validate gYearMonth format: [-]CCYY-MM[Z|(+|-)hh:mm]
-///
-/// Year must be at least 4 digits, month must be 01-12.
-pub(crate) fn is_valid_gyearmonth(s: &str) -> bool {
-    let Some(s) = strip_timezone(s) else {
-        return false;
+/// Parse PnYnMnDTnHnMnS in order. Only seconds may have a fractional part.
+fn parse_duration(s: &str) -> Option<Duration<'_>> {
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    let negative = s.starts_with('-');
+    let body = s.strip_prefix('-').unwrap_or(s).strip_prefix('P')?;
+    let (date, time) = match body.split_once('T') {
+        Some((_, "")) => return None,
+        Some(parts) => parts,
+        None if body.is_empty() => return None,
+        None => (body, ""),
     };
-    let (s, _neg) = if let Some(stripped) = s.strip_prefix('-') {
-        (stripped, true)
-    } else {
-        (s, false)
-    };
-    // Find last '-' which separates year from month
-    if let Some(dash_pos) = s.rfind('-') {
-        if dash_pos < 4 {
-            return false;
+    let mut parts = [""; 6];
+    let mut fraction = "";
+    for (mut rest, units, offset) in [(date, "YMD", 0), (time, "HMS", 3)] {
+        for (i, unit) in units.chars().enumerate() {
+            if let Some((mut number, tail)) = rest.split_once(unit) {
+                if unit == 'S' {
+                    if let Some((whole, decimal)) = number.split_once('.') {
+                        // XSD 1.1 Datatypes §3.3.6.2 permits .5 and 1.
+                        // At least one digit must occur across the two parts.
+                        if (whole.is_empty() && decimal.is_empty())
+                            || !decimal.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            return None;
+                        }
+                        fraction = decimal.trim_end_matches('0');
+                        number = if whole.is_empty() { "0" } else { whole };
+                    }
+                }
+                if !digits(number) {
+                    return None;
+                }
+                parts[offset + i] = number.trim_start_matches('0');
+                rest = tail;
+            }
         }
-        let year = &s[..dash_pos];
-        let month = &s[dash_pos + 1..];
-        if year.len() < 4 || !year.chars().all(|c| c.is_ascii_digit()) {
-            return false;
+        if !rest.is_empty() {
+            return None;
         }
-        if month.len() != 2 || !month.chars().all(|c| c.is_ascii_digit()) {
-            return false;
-        }
-        if let Ok(m) = month.parse::<u32>() {
-            (1..=12).contains(&m)
+    }
+    let [years, months, days, hours, minutes, seconds] = parts;
+    Some(Duration {
+        // Both signs of zero denote the same duration.
+        negative: negative && (!fraction.is_empty() || parts.iter().any(|s| !s.is_empty())),
+        months: [years, months],
+        seconds: [days, hours, minutes, seconds],
+        fraction,
+    })
+}
+
+const START: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+const REFERENCE_MONTHS: [u32; 4] = [1696 * 12 + 8, 1697 * 12 + 1, 1903 * 12 + 2, 1903 * 12 + 6];
+
+/// XSD 1.1 Datatypes §3.3.6. Compare the endpoints at all four
+/// reference dates. A tie at just one date also makes the order partial.
+pub(super) fn compare_durations(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let a = parse_duration(a)?;
+    let b = parse_duration(b)?;
+    if a.negative != b.negative {
+        return Some(b.negative.cmp(&a.negative));
+    }
+    let compare = |month| {
+        let x = a.elapsed_seconds(month);
+        let y = b.elapsed_seconds(month);
+        let order = x
+            .len()
+            .cmp(&y.len())
+            .then_with(|| x.iter().rev().cmp(y.iter().rev()))
+            .then_with(|| a.fraction.cmp(b.fraction));
+        if a.negative {
+            order.reverse()
         } else {
-            false
+            order
         }
-    } else {
-        false
+    };
+    let [first, rest @ ..] = REFERENCE_MONTHS;
+    let order = compare(first);
+    rest.into_iter()
+        .all(|m| compare(m) == order)
+        .then_some(order)
+}
+
+impl Duration<'_> {
+    /// Absolute elapsed whole seconds, least significant digit first.
+    /// Each reference is day one, so month addition never clips the day.
+    /// Split off full Gregorian cycles to keep the residual date in range
+    /// even for arbitrarily many digits of years or months.
+    fn elapsed_seconds(&self, start: u32) -> Vec<u32> {
+        fn day(index: u32) -> u32 {
+            let prev = index / 12 - 1;
+            let month = index % 12;
+            prev * 365 + prev / 4 - prev / 100
+                + prev / 400
+                + START[month as usize]
+                + u32::from(month >= 2 && is_leap_year(prev + 1))
+        }
+        let mut cycles: Vec<_> = self.month_digits().collect();
+        let mut rest = 0;
+        for digit in cycles.iter_mut().rev() {
+            let n = rest * 10 + *digit;
+            *digit = n / 4800;
+            rest = n % 4800;
+        }
+        let end = if self.negative {
+            start - rest
+        } else {
+            start + rest
+        };
+        let mut carry = u64::from(day(end).abs_diff(day(start))) * 86400;
+        let mut seconds = self.second_digits();
+        let mut result = Vec::new();
+        for digit in cycles {
+            carry +=
+                u64::from(digit) * 146097 * 86400 + u64::from(seconds.next().unwrap_or_default());
+            result.push((carry % 10) as u32);
+            carry /= 10;
+        }
+        for digit in seconds {
+            carry += u64::from(digit);
+            result.push((carry % 10) as u32);
+            carry /= 10;
+        }
+        while carry > 0 {
+            result.push((carry % 10) as u32);
+            carry /= 10;
+        }
+        while result.last() == Some(&0) {
+            result.pop();
+        }
+        result
     }
+}
+
+pub(crate) fn is_valid_duration(s: &str) -> bool {
+    parse_duration(s).is_some()
+}
+
+/// Use the same four-date relation for equality and bounds (§3.3.6.1).
+pub(super) fn durations_equal(a: &str, b: &str) -> bool {
+    compare_durations(a, b) == Some(std::cmp::Ordering::Equal)
+}
+
+/// Encode the four displacements with one common sign and exact fraction.
+/// Calendar components alone would distinguish P400Y from P146097D.
+pub(super) fn duration_key(text: &str) -> Option<String> {
+    let d = parse_duration(text)?;
+    let mut key = String::new();
+    if d.negative {
+        key.push('-');
+    }
+    let digit = |n: u32| char::from(b'0' + n as u8);
+    for month in REFERENCE_MONTHS {
+        key.extend(d.elapsed_seconds(month).into_iter().map(digit));
+        key.push('/');
+    }
+    key.push('.');
+    key.push_str(d.fraction);
+    Some(key)
+}
+
+/// Yield the weighted sum from the units digit up, keeping only the carry.
+/// Even with arbitrarily long inputs each column is bounded by the fixed
+/// conversion factors (at most 86,400 seconds per day).
+fn total_digits<const N: usize>(
+    parts: [&str; N],
+    factors: [u32; N],
+) -> impl Iterator<Item = u32> + '_ {
+    let mut digits = parts.map(|part| part.bytes().rev());
+    let mut carry = 0;
+    std::iter::from_fn(move || {
+        let mut column = carry;
+        let mut done = carry == 0;
+        for (part, factor) in digits.iter_mut().zip(factors) {
+            if let Some(digit) = part.next() {
+                column += u32::from(digit - b'0') * factor;
+                done = false;
+            }
+        }
+        carry = column / 10;
+        (!done).then_some(column % 10)
+    })
+}
+
+/// Datatypes Appendix D, yearFrag. XSD 1.1 permits year zero.
+/// Years wider than four digits have no leading zeros.
+fn year_fragment(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    digits.len() >= 4
+        && (digits.len() == 4 || !digits.starts_with('0'))
+        && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn two_digits(s: &str) -> Option<u32> {
+    let &[a, b] = s.as_bytes() else { return None };
+    two_digit_value(a, b)
+}
+
+pub(crate) fn is_valid_gyear(s: &str) -> bool {
+    strip_timezone(s).is_some_and(year_fragment)
+}
+
+fn year_month(s: &str) -> Option<(&str, u32)> {
+    let (year, month) = s.rsplit_once('-')?;
+    let month = two_digits(month)?;
+    (year_fragment(year) && (1..=12).contains(&month)).then_some((year, month))
+}
+
+pub(crate) fn is_valid_gyearmonth(s: &str) -> bool {
+    strip_timezone(s).and_then(year_month).is_some()
 }
 
 /// Validate gMonth format: --MM[Z|(+|-)hh:mm]
@@ -283,273 +377,83 @@ pub(crate) fn is_valid_gday(s: &str) -> bool {
     }
 }
 
-/// Normalize timezone representations in date/time strings so that
-/// `Z`, `+00:00`, and `-00:00` are treated as equivalent for enumeration
-/// comparison. Also normalizes trailing fractional-zero seconds (e.g.
-/// `.000` is removed) so that `2001-01-01T00:00:00.000Z` equals
-/// `2001-01-01T00:00:00Z`.
-pub(crate) fn normalize_datetime_tz(s: &str) -> String {
-    let mut val = String::from(s);
-    // Normalize timezone: replace +00:00 or -00:00 with Z
-    if val.ends_with("+00:00") || val.ends_with("-00:00") {
-        let end = val.len() - 6;
-        val.truncate(end);
-        val.push('Z');
-    }
-    // Normalize trailing fractional zeros in seconds: e.g. .000 before Z or tz
-    // Find the seconds fractional part and strip trailing zeros
-    // Pattern: ...ss.000Z or ...ss.000+hh:mm or ...ss.000
-    // We look for the fractional seconds part
-    if let Some(dot_pos) = val.rfind('.') {
-        // Determine where the fractional part ends (before Z or timezone or end)
-        let after_dot = &val[dot_pos + 1..];
-        let frac_end = after_dot
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(after_dot.len());
-        let frac = &after_dot[..frac_end];
-        let trimmed_frac = frac.trim_end_matches('0');
-        if trimmed_frac.is_empty() {
-            // Remove the dot and fractional part entirely
-            let suffix = &after_dot[frac_end..];
-            let mut new = val[..dot_pos].to_string();
-            new.push_str(suffix);
-            val = new;
-        } else if trimmed_frac.len() < frac.len() {
-            let suffix = &after_dot[frac_end..];
-            let mut new = val[..dot_pos + 1].to_string();
-            new.push_str(trimmed_frac);
-            new.push_str(suffix);
-            val = new;
-        }
-    }
-    val
+/// Gregorian leap years repeat every 400 years. The last four digits
+/// suffice for any validated year, including negative years.
+fn calendar_year(year: &str) -> u32 {
+    year[year.len() - 4..].parse().expect("validated yearFrag")
 }
 
-/// Validate dateTime format: `YYYY-MM-DDThh:mm:ss[.sss][Z|(+|-)hh:mm]`
-///
-/// Splits on 'T' and validates the date part and time part independently.
+/// Number of days preceding a validated date in its year.
+pub(super) fn days_before_date(year: &str, month: u32, day: u32) -> u32 {
+    START[month as usize - 1] + day - 1 + u32::from(month > 2 && is_leap_year(calendar_year(year)))
+}
+
+/// A timezone may occur only at the end of the complete lexical form.
+pub(super) fn parse_date_body(s: &str) -> Option<(&str, u32, u32)> {
+    let (ym, day) = s.rsplit_once('-')?;
+    let (year, month) = year_month(ym)?;
+    let day = two_digits(day)?;
+    (1..=max_days_for_month_year(month, calendar_year(year)))
+        .contains(&day)
+        .then_some((year, month, day))
+}
+
 pub(crate) fn is_valid_datetime(s: &str) -> bool {
-    // YYYY-MM-DDThh:mm:ss[.sss][Z|(+|-)hh:mm]
-    if let Some(t_pos) = s.find('T') {
-        let date_part = &s[..t_pos];
-        let time_part = &s[t_pos + 1..];
-        is_valid_date(date_part) && is_valid_time(time_part)
-    } else {
-        false
-    }
+    s.split_once('T')
+        .is_some_and(|(date, time)| parse_date_body(date).is_some() && is_valid_time(time))
 }
 
-/// Validate date format: [-]YYYY-MM-DD[Z|(+|-)hh:mm]
-///
-/// Checks that year is at least 4 digits and not 0000, month is 01-12,
-/// day is valid for that month/year (including leap year handling).
-/// MS tests: date003/004/009, dateTime011 — reject invalid ranges.
 pub(crate) fn is_valid_date(s: &str) -> bool {
-    // YYYY-MM-DD[Z|(+|-)hh:mm]
-    let Some(s) = strip_timezone(s) else {
-        return false;
-    };
-    let parts: Vec<&str> = s.split('-').collect();
-    // Handle negative years
-    if s.starts_with('-') {
-        if parts.len() != 4 {
-            return false;
-        }
-        // parts[0] is empty, parts[1] is year, parts[2] month, parts[3] day
-        if parts[1].len() < 4 || !parts[1].chars().all(|c| c.is_ascii_digit()) {
-            return false;
-        }
-        if parts[2].len() != 2 || parts[3].len() != 2 {
-            return false;
-        }
-        let year: u32 = match parts[1].parse() {
-            Ok(y) => y,
-            Err(_) => return false,
-        };
-        let month: u32 = match parts[2].parse() {
-            Ok(m) => m,
-            Err(_) => return false,
-        };
-        let day: u32 = match parts[3].parse() {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        // year 0000 is invalid in XSD (no year zero)
-        if year == 0 {
-            return false;
-        }
-        if !(1..=12).contains(&month) {
-            return false;
-        }
-        if day < 1 || day > max_days_for_month_year(month, year) {
-            return false;
-        }
-        return true;
-    }
-    if parts.len() != 3 {
-        return false;
-    }
-    if parts[0].len() < 4
-        || !parts[0].chars().all(|c| c.is_ascii_digit())
-        || parts[1].len() != 2
-        || !parts[1].chars().all(|c| c.is_ascii_digit())
-        || parts[2].len() != 2
-        || !parts[2].chars().all(|c| c.is_ascii_digit())
-    {
-        return false;
-    }
-    let year: u32 = match parts[0].parse() {
-        Ok(y) => y,
-        Err(_) => return false,
-    };
-    let month: u32 = match parts[1].parse() {
-        Ok(m) => m,
-        Err(_) => return false,
-    };
-    let day: u32 = match parts[2].parse() {
-        Ok(d) => d,
-        Err(_) => return false,
-    };
-    // year 0000 is invalid in XSD (no year zero)
-    if year == 0 {
-        return false;
-    }
-    if !(1..=12).contains(&month) {
-        return false;
-    }
-    if day < 1 || day > max_days_for_month_year(month, year) {
-        return false;
-    }
-    true
+    strip_timezone(s).and_then(parse_date_body).is_some()
 }
 
-/// Validate time format: `hh:mm:ss[.sss][Z|(+|-)hh:mm]`
-///
-/// Hours must be 00-24 (24:00:00 is valid as end-of-day midnight).
-/// Minutes must be 00-59, seconds must be 00-59. Fractional seconds
-/// are allowed. MS tests: time016/017/018 — reject invalid ranges.
 pub(crate) fn is_valid_time(s: &str) -> bool {
-    // hh:mm:ss[.sss][Z|(+|-)hh:mm]
-    let Some(s) = strip_time_timezone(s) else {
-        return false;
-    };
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 3 {
-        return false;
-    }
-    // Allow seconds with fractional part
-    let seconds_parts: Vec<&str> = parts[2].split('.').collect();
-    if seconds_parts.len() > 2
-        || (seconds_parts.len() == 2
-            && (seconds_parts[1].is_empty()
-                || !seconds_parts[1].chars().all(|c| c.is_ascii_digit())))
-    {
-        return false;
-    }
-    if parts[0].len() != 2
-        || parts[1].len() != 2
-        || seconds_parts[0].len() != 2
-        || !parts[0].chars().all(|c| c.is_ascii_digit())
-        || !parts[1].chars().all(|c| c.is_ascii_digit())
-        || !seconds_parts[0].chars().all(|c| c.is_ascii_digit())
-    {
-        return false;
-    }
-    let hours: u32 = match parts[0].parse() {
-        Ok(h) => h,
-        Err(_) => return false,
-    };
-    let minutes: u32 = match parts[1].parse() {
-        Ok(m) => m,
-        Err(_) => return false,
-    };
-    let seconds: u32 = match seconds_parts[0].parse() {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    // 24:00:00 is allowed as midnight end-of-day, but nothing else with hour=24
-    if hours == 24 {
-        let fractional_zero = seconds_parts
-            .get(1)
-            .is_none_or(|fraction| fraction.chars().all(|c| c == '0'));
-        return minutes == 0 && seconds == 0 && fractional_zero;
-    }
-    hours <= 23 && minutes <= 59 && seconds <= 59
+    strip_timezone(s).and_then(parse_time_body).is_some()
 }
 
-/// Strip timezone from a time-only string (`hh:mm:ss[.sss][Z|(+|-)hh:mm]`).
-///
-/// Returns the time string without any timezone suffix, or `None` if a suffix
-/// is present but malformed.
-fn strip_time_timezone(s: &str) -> Option<&str> {
-    if let Some(stripped) = s.strip_suffix('Z') {
-        return Some(stripped);
-    }
-    // Look for timezone offset: +hh:mm or -hh:mm at the end
-    // A timezone offset has the form [+-]dd:dd at the end (6 chars)
-    if s.len() >= 6 {
-        let tz_start = s.len() - 6;
-        let tz = &s.as_bytes()[tz_start..];
-        if (tz[0] == b'+' || tz[0] == b'-')
-            && tz[1].is_ascii_digit()
-            && tz[2].is_ascii_digit()
-            && tz[3] == b':'
-            && tz[4].is_ascii_digit()
-            && tz[5].is_ascii_digit()
+/// Return whole seconds and significant fractional digits. Keep 24:00
+/// distinct here so dateTime can advance the date before normalization.
+pub(super) fn parse_time_body(s: &str) -> Option<(u32, &str)> {
+    let (hour, rest) = s.split_once(':')?;
+    let (minute, rest) = rest.split_once(':')?;
+    let (second, fraction) = match rest.split_once('.') {
+        Some((second, digits))
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
         {
-            if !s.is_char_boundary(tz_start) || !valid_timezone_offset_bytes(tz) {
-                return None;
-            }
-            return Some(&s[..tz_start]);
+            (second, digits.trim_end_matches('0'))
         }
-    }
-    Some(s)
+        Some(_) => return None,
+        None => (rest, ""),
+    };
+    let (h, m, s) = (two_digits(hour)?, two_digits(minute)?, two_digits(second)?);
+    let midnight = h == 24 && m == 0 && s == 0 && fraction.is_empty();
+    (midnight || h < 24 && m < 60 && s < 60).then_some((h * 3600 + m * 60 + s, fraction))
 }
 
-/// Strip timezone suffix from date strings.
-///
-/// Timezone is Z, +hh:mm, or -hh:mm at the end.
-/// MS tests: gYearMonth003, gYear006, gMonthDay003, gDay003, gMonth004 —
-/// the old `pos > 8` heuristic failed for short types like gYear, gDay.
-pub(crate) fn strip_timezone(s: &str) -> Option<&str> {
-    if let Some(stripped) = s.strip_suffix('Z') {
-        return Some(stripped);
-    }
-    // Check for +hh:mm or -hh:mm at the end (exactly 6 chars: [+-]dd:dd)
-    if s.len() >= 6 {
-        let tz_start = s.len() - 6;
-        let tz = &s.as_bytes()[tz_start..];
-        if (tz[0] == b'+' || tz[0] == b'-')
-            && tz[1].is_ascii_digit()
-            && tz[2].is_ascii_digit()
-            && tz[3] == b':'
-            && tz[4].is_ascii_digit()
-            && tz[5].is_ascii_digit()
-        {
-            if !s.is_char_boundary(tz_start) || !valid_timezone_offset_bytes(tz) {
-                return None;
-            }
-            return Some(&s[..tz_start]);
-        }
-    }
-    Some(s)
+fn strip_timezone(s: &str) -> Option<&str> {
+    split_timezone(s).map(|(body, _)| body)
 }
 
-fn valid_timezone_offset_bytes(tz: &[u8]) -> bool {
-    if tz.len() != 6 || !(tz[0] == b'+' || tz[0] == b'-') || tz[3] != b':' {
-        return false;
+/// Share the suffix grammar between lexical validation and key creation.
+/// An absent timezone remains distinct from an explicit UTC offset.
+pub(super) fn split_timezone(s: &str) -> Option<(&str, Option<i32>)> {
+    if let Some(body) = s.strip_suffix('Z') {
+        return Some((body, Some(0)));
     }
-
-    let hour = match two_digit_value(tz[1], tz[2]) {
-        Some(value) => value,
-        None => return false,
-    };
-    let minute = match two_digit_value(tz[4], tz[5]) {
-        Some(value) => value,
-        None => return false,
-    };
-
-    hour < 14 && minute <= 59 || hour == 14 && minute == 0
+    let bytes = s.as_bytes();
+    if let &[sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] = &bytes[bytes.len().saturating_sub(6)..] {
+        let hour = two_digit_value(h1, h2)?;
+        let minute = two_digit_value(m1, m2)?;
+        if hour > 14 || minute > 59 || (hour == 14 && minute != 0) {
+            return None;
+        }
+        let minutes = (hour * 60 + minute) as i32;
+        return Some((
+            &s[..s.len() - 6],
+            Some(if sign == b'-' { -minutes } else { minutes }),
+        ));
+    }
+    Some((s, None))
 }
 
 fn two_digit_value(tens: u8, ones: u8) -> Option<u32> {

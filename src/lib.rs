@@ -139,7 +139,7 @@ pub mod xslt;
 
 pub use c14n::{C14nStreamError, C14nStreamOptions, C14nStreamResult};
 pub use dom::{
-    Attribute, ChildrenIter, Document, Element, NodeId, NodeKind, NodeKindTag,
+    Attribute, ChildrenIter, CompactImportCache, Document, Element, NodeId, NodeKind, NodeKindTag,
     ProcessingInstruction, QName, XmlDeclaration, XmlWriteOptions, COMPACT_NS_NONE,
 };
 pub use error::{
@@ -151,7 +151,7 @@ pub use parser::Parser;
 pub use pull::{NamespaceDeclaration, PullEvent, PullParser};
 pub use writer::XmlWriter;
 pub use xpath::{XPathEvaluator, XPathValue};
-pub use xsd::{XsdValidator, XSI_NAMESPACE, XS_NAMESPACE};
+pub use xsd::{XsdOptions, XsdValidator, XSI_NAMESPACE, XS_NAMESPACE};
 pub use xsd_regex::XsdRegex;
 pub use xslt::{Stylesheet, DEFAULT_MAX_XSLT_DEPTH, XSLT_NAMESPACE};
 

@@ -4,47 +4,62 @@
 //! decimal, float, double, integer variants, date/time types, binary types,
 //! name types, etc.), whitespace normalization, and facet enforcement.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use crate::dom::{Document, NodeId};
 use crate::error::ValidationError;
-use crate::namespace::build_resolver_for_node;
+use crate::namespace::{build_resolver_for_node, NamespaceResolver};
 use crate::xsd_regex::XsdRegex;
 
 use super::datetime::{
-    is_valid_date, is_valid_datetime, is_valid_duration, is_valid_gday, is_valid_gmonth,
-    is_valid_gmonthday, is_valid_gyear, is_valid_gyearmonth, is_valid_time, normalize_datetime_tz,
+    days_before_date, durations_equal, is_valid_date, is_valid_datetime, is_valid_duration,
+    is_valid_gday, is_valid_gmonth, is_valid_gmonthday, is_valid_gyear, is_valid_gyearmonth,
+    is_valid_time, parse_date_body, parse_time_body, split_timezone,
 };
 use super::decimal::compare_values;
-use super::types::{BuiltInType, Facet, WhiteSpaceHandling};
+use super::types::{BuiltInType, Facet, ValueConstraint, WhiteSpaceHandling};
 
-/// Check if a string is a valid NCName (non-colonized name).
-pub(crate) fn is_valid_ncname(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    let first = s.chars().next().unwrap();
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
-    }
-    s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+pub(crate) use crate::writer::is_valid_xml_ncname as is_valid_ncname;
+
+// XML 1.0 productions [4], [4a], [5] and [7]. A token has no special
+// first character, and both Name and Nmtoken allow colons.
+fn is_valid_xml_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(crate::parser::is_name_start_char)
+        && chars.all(crate::parser::is_name_char)
 }
 
-/// Check if a string is a valid XML Name (allows colons, unlike NCName).
-/// NameStartChar = letter | '_' | ':'
-/// NameChar = NameStartChar | digit | '.' | '-'
-/// Covers MS tests: Name001/004/005/006/014/017/018
-fn is_valid_xml_name(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
+fn is_nmtoken(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(crate::parser::is_name_char)
+}
+
+// Datatypes §§3.4.21–24 permit a minus sign only on zero.
+pub(super) fn unsigned_lexical(text: &str) -> &str {
+    text.strip_prefix('-')
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b == b'0'))
+        .unwrap_or(text)
+}
+
+/// Datatypes §§3.4.13–25. The same inclusive limits constrain both
+/// instance values and the opposite endpoint of a derived restriction.
+pub(super) fn integer_bounds(bt: &BuiltInType) -> (Option<&'static str>, Option<&'static str>) {
+    use BuiltInType::*;
+    match bt {
+        Long => (Some("-9223372036854775808"), Some("9223372036854775807")),
+        Int => (Some("-2147483648"), Some("2147483647")),
+        Short => (Some("-32768"), Some("32767")),
+        Byte => (Some("-128"), Some("127")),
+        UnsignedLong => (Some("0"), Some("18446744073709551615")),
+        UnsignedInt => (Some("0"), Some("4294967295")),
+        UnsignedShort => (Some("0"), Some("65535")),
+        UnsignedByte => (Some("0"), Some("255")),
+        NonNegativeInteger => (Some("0"), None),
+        PositiveInteger => (Some("1"), None),
+        NonPositiveInteger => (None, Some("0")),
+        NegativeInteger => (None, Some("-1")),
+        _ => (None, None),
     }
-    let first = s.chars().next().unwrap();
-    if !(first.is_ascii_alphabetic() || first == '_' || first == ':') {
-        return false;
-    }
-    s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
 }
 
 /// Whether a type carries an XSD timezone/fractional-second lexical form whose
@@ -66,134 +81,83 @@ fn is_temporal_type(base_type: &BuiltInType) -> bool {
     )
 }
 
-/// Range-validate a value against a date-like temporal base type, so an invalid
-/// facet bound (e.g. `--99` gMonth) is rejected instead of compared lexically.
-fn is_valid_date_like(s: &str, base_type: &BuiltInType) -> bool {
-    match base_type {
-        BuiltInType::Date => is_valid_date(s),
-        BuiltInType::GYear => is_valid_gyear(s),
-        BuiltInType::GYearMonth => is_valid_gyearmonth(s),
-        BuiltInType::GMonth => is_valid_gmonth(s),
-        BuiltInType::GMonthDay => is_valid_gmonthday(s),
-        BuiltInType::GDay => is_valid_gday(s),
-        _ => true,
-    }
-}
-
-/// A temporal value placed on the timeline: `seconds` is UTC-normalized when
-/// the lexical form carries a timezone, otherwise local. Local vs UTC-normalized
-/// instants are only partially ordered (see `compare_temporal_instants`).
-struct TemporalInstant {
-    seconds: i128,
+/// A normalized year and whole seconds within that year. The year stays
+/// decimal because yearFrag has no upper digit limit. The timezone flag
+/// distinguishes local times from UTC instants even when the fields agree.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct TemporalInstant {
+    year: String,
+    seconds: i64,
     fraction: String,
     has_tz: bool,
 }
 
-/// Maximum timezone offset (14:00) in seconds. Per the XSD order relation on
-/// dateTime (Part 2 section 3.2.7.4), a timezone-less value compared against a
-/// timezoned one is determinate only when they are more than this far apart.
-const MAX_TZ_OFFSET_SECONDS: i128 = 14 * 3_600;
+const DAY: i64 = 86_400;
+const MAX_TZ_OFFSET_SECONDS: i64 = 14 * 3_600;
+const G_TYPE_REFERENCE_YEAR: &str = "1972";
 
-/// Reference year used to place the recurring gMonth/gMonthDay/gDay types on
-/// the timeline for comparison (a leap year, so --02-29 is representable),
-/// mirroring the XSD 1.1 timeline mapping.
-const G_TYPE_REFERENCE_YEAR: i128 = 1972;
-
-fn compare_facet_values(
+pub(super) fn compare_facet_values(
     value: &str,
     facet_value: &str,
     base_type: &BuiltInType,
 ) -> Option<Ordering> {
-    match base_type {
-        BuiltInType::DateTime => compare_datetime_values(value, facet_value),
-        BuiltInType::Time => compare_time_values(value, facet_value),
-        BuiltInType::Date
-        | BuiltInType::GYear
-        | BuiltInType::GYearMonth
-        | BuiltInType::GMonth
-        | BuiltInType::GMonthDay
-        | BuiltInType::GDay => {
-            // Fail closed on lexically-parseable but out-of-range operands, as
-            // compare_datetime_values/compare_time_values do. A raw comparison of
-            // an invalid facet bound would otherwise silently accept instances.
-            if !is_valid_date_like(value, base_type) || !is_valid_date_like(facet_value, base_type)
-            {
-                return None;
-            }
-            let left = date_like_to_instant(value, base_type)?;
-            let right = date_like_to_instant(facet_value, base_type)?;
-            compare_temporal_instants(&left, &right)
+    if is_temporal_type(base_type) {
+        let left = temporal_key(value, base_type)?;
+        let right = temporal_key(facet_value, base_type)?;
+        compare_temporal_instants(&left, &right)
+    } else {
+        match base_type {
+            BuiltInType::Float => value
+                .parse::<f32>()
+                .ok()?
+                .partial_cmp(&facet_value.parse().ok()?),
+            BuiltInType::Double => value
+                .parse::<f64>()
+                .ok()?
+                .partial_cmp(&facet_value.parse().ok()?),
+            BuiltInType::Duration => super::datetime::compare_durations(value, facet_value),
+            _ => super::decimal::compare_decimal_strings(value, facet_value),
         }
-        _ => Some(compare_values(value, facet_value)),
     }
 }
 
-fn compare_datetime_values(value: &str, facet_value: &str) -> Option<Ordering> {
-    // Fail closed on lexically-parseable but out-of-range values (e.g. year 0000,
-    // month 99, hour 99). Facet values are stored as raw strings and are not
-    // otherwise range-checked, so an invalid minInclusive/maxInclusive must not
-    // yield a comparable ordering.
-    if !is_valid_datetime(value) || !is_valid_datetime(facet_value) {
-        return None;
-    }
-    let left = datetime_to_instant(value)?;
-    let right = datetime_to_instant(facet_value)?;
-    compare_temporal_instants(&left, &right)
-}
-
-fn compare_time_values(value: &str, facet_value: &str) -> Option<Ordering> {
-    // Fail closed on out-of-range time strings (e.g. 99:99:99Z); see
-    // compare_datetime_values for the rationale.
-    if !is_valid_time(value) || !is_valid_time(facet_value) {
-        return None;
-    }
-    let left = time_to_instant(value)?;
-    let right = time_to_instant(facet_value)?;
-    compare_temporal_instants(&left, &right)
-}
-
-fn datetime_to_instant(value: &str) -> Option<TemporalInstant> {
-    let (date, time) = value.split_once('T')?;
-    let (year, month, day) = parse_xsd_date_parts(date)?;
-    let (hour, minute, second, fraction, offset_minutes) = parse_xsd_time_parts(time)?;
-    let days = days_from_civil(year, month, day);
-    let local_seconds =
-        days * 86_400 + i128::from(hour) * 3_600 + i128::from(minute) * 60 + i128::from(second);
-    Some(TemporalInstant {
-        seconds: local_seconds - i128::from(offset_minutes.unwrap_or(0)) * 60,
-        fraction: normalize_fraction(&fraction),
-        has_tz: offset_minutes.is_some(),
-    })
-}
-
-fn time_to_instant(value: &str) -> Option<TemporalInstant> {
-    let (hour, minute, second, fraction, offset_minutes) = parse_xsd_time_parts(value)?;
-    let local_seconds = i128::from(hour) * 3_600 + i128::from(minute) * 60 + i128::from(second);
-    Some(TemporalInstant {
-        seconds: local_seconds - i128::from(offset_minutes.unwrap_or(0)) * 60,
-        fraction: normalize_fraction(&fraction),
-        has_tz: offset_minutes.is_some(),
-    })
-}
-
-/// Map a date-like temporal value (date, gYear, gYearMonth, gMonth, gMonthDay,
-/// gDay) onto the timeline as the starting instant of its period, so ordering
-/// honors timezone offsets and numeric years instead of lexical form.
-fn date_like_to_instant(value: &str, base_type: &BuiltInType) -> Option<TemporalInstant> {
-    let (body, offset_minutes) = split_tz_suffix(value);
-    let (year, month, day) = match base_type {
-        BuiltInType::Date => parse_xsd_date_parts(body)?,
-        BuiltInType::GYear => (body.parse().ok()?, 1, 1),
-        BuiltInType::GYearMonth => {
+/// Map validated values to the same timeline for ordering, equality and
+/// identity keys. An invalid bound has no position on the timeline.
+pub(super) fn temporal_key(value: &str, ty: &BuiltInType) -> Option<TemporalInstant> {
+    let (body, offset) = split_timezone(value)?;
+    let mut seconds = -i64::from(offset.unwrap_or(0)) * 60;
+    let mut fraction = String::new();
+    let (year, month, day) = match ty {
+        BuiltInType::DateTime | BuiltInType::Time => {
+            let (date, time) = if *ty == BuiltInType::DateTime {
+                let (date, time) = body.split_once('T')?;
+                (parse_date_body(date)?, time)
+            } else {
+                ((G_TYPE_REFERENCE_YEAR, 1, 1), body)
+            };
+            let (clock, frac) = parse_time_body(time)?;
+            // Datatypes §3.3.8 maps 24:00 to 00:00 for time. In a
+            // dateTime the same spelling advances to the following day.
+            let clock = i64::from(clock);
+            seconds += if *ty == BuiltInType::Time {
+                clock % DAY
+            } else {
+                clock
+            };
+            fraction = frac.to_owned();
+            date
+        }
+        BuiltInType::Date => parse_date_body(body)?,
+        BuiltInType::GYear if is_valid_gyear(value) => (body, 1, 1),
+        BuiltInType::GYearMonth if is_valid_gyearmonth(value) => {
             let (year, month) = body.rsplit_once('-')?;
-            (year.parse().ok()?, month.parse().ok()?, 1)
+            (year, month.parse().ok()?, 1)
         }
-        BuiltInType::GMonth => {
-            // Accept --MM and the XSD 1.0 legacy --MM-- form.
+        BuiltInType::GMonth if is_valid_gmonth(value) => {
             let month = body.strip_prefix("--")?.trim_end_matches("--");
             (G_TYPE_REFERENCE_YEAR, month.parse().ok()?, 1)
         }
-        BuiltInType::GMonthDay => {
+        BuiltInType::GMonthDay if is_valid_gmonthday(value) => {
             let (month, day) = body.strip_prefix("--")?.split_once('-')?;
             (
                 G_TYPE_REFERENCE_YEAR,
@@ -201,178 +165,94 @@ fn date_like_to_instant(value: &str, base_type: &BuiltInType) -> Option<Temporal
                 day.parse().ok()?,
             )
         }
-        BuiltInType::GDay => (
+        BuiltInType::GDay if is_valid_gday(value) => (
             G_TYPE_REFERENCE_YEAR,
             1,
             body.strip_prefix("---")?.parse().ok()?,
         ),
         _ => return None,
     };
+    seconds += DAY * i64::from(days_before_date(year, month, day));
+    let year = if year == "-0000" { "0000" } else { year };
+    let (year, seconds) = normalize_year(year, seconds);
     Some(TemporalInstant {
-        seconds: days_from_civil(year, month, day) * 86_400
-            - i128::from(offset_minutes.unwrap_or(0)) * 60,
-        fraction: String::new(),
-        has_tz: offset_minutes.is_some(),
+        year: year.into_owned(),
+        seconds,
+        fraction,
+        has_tz: offset.is_some(),
     })
 }
 
-/// Compare two timeline instants per XSD's partial order: values that both
-/// carry (or both omit) a timezone are totally ordered; a timezone-less value
-/// against a timezoned one is determinate only when more than 14 hours apart.
-/// Indeterminate comparisons return None, which the facet checks report as an
-/// error (fail closed) instead of assuming UTC.
-fn compare_temporal_instants(left: &TemporalInstant, right: &TemporalInstant) -> Option<Ordering> {
-    match (left.has_tz, right.has_tz) {
-        (true, true) | (false, false) => Some(compare_instant_parts(
-            left.seconds,
-            &left.fraction,
-            right.seconds,
-            &right.fraction,
-        )),
-        (false, true) => {
-            // Timezone-less left could lie anywhere in [-14:00, +14:00]:
-            // left < right only if even its latest interpretation is earlier,
-            // and left > right only if even its earliest one is later.
-            if compare_instant_parts(
-                left.seconds + MAX_TZ_OFFSET_SECONDS,
-                &left.fraction,
-                right.seconds,
-                &right.fraction,
-            ) == Ordering::Less
-            {
-                Some(Ordering::Less)
-            } else if compare_instant_parts(
-                left.seconds - MAX_TZ_OFFSET_SECONDS,
-                &left.fraction,
-                right.seconds,
-                &right.fraction,
-            ) == Ordering::Greater
-            {
-                Some(Ordering::Greater)
-            } else {
-                None
-            }
+/// Move a validated year by one, keeping its canonical width and sign.
+fn adjacent_year(year: &str, forward: bool) -> String {
+    let negative = year.starts_with('-');
+    let magnitude = year.strip_prefix('-').unwrap_or(year);
+    if magnitude == "0000" {
+        return if forward { "0001" } else { "-0001" }.to_owned();
+    }
+    let mut digits = magnitude.as_bytes().to_vec();
+    let increase = forward != negative;
+    let limit = if increase { b'9' } else { b'0' };
+    let mut carry = true;
+    for digit in digits.iter_mut().rev() {
+        if *digit != limit {
+            *digit = if increase { *digit + 1 } else { *digit - 1 };
+            carry = false;
+            break;
         }
+        *digit = if increase { b'0' } else { b'9' };
+    }
+    if carry {
+        digits.insert(0, b'1');
+    } else if digits.len() > 4 && digits[0] == b'0' {
+        digits.remove(0);
+    }
+    if negative && digits != b"0000" {
+        digits.insert(0, b'-');
+    }
+    String::from_utf8(digits).expect("year digits are ASCII")
+}
+
+/// Midnight and the ±14 hour timezone interval cross at most one year
+/// boundary. Only the boundary case needs decimal carry or borrow.
+fn normalize_year(year: &str, seconds: i64) -> (Cow<'_, str>, i64) {
+    let length = |year: &str| DAY * i64::from(days_before_date(year, 12, 31) + 1);
+    if seconds < 0 {
+        let previous = adjacent_year(year, false);
+        let seconds = seconds + length(&previous);
+        (Cow::Owned(previous), seconds)
+    } else if seconds >= length(year) {
+        (
+            Cow::Owned(adjacent_year(year, true)),
+            seconds - length(year),
+        )
+    } else {
+        (Cow::Borrowed(year), seconds)
+    }
+}
+
+/// A timezone-less value is ordered relative to a timezoned one only
+/// if its entire possible UTC interval is strictly on one side.
+pub(super) fn compare_temporal_instants(
+    left: &TemporalInstant,
+    right: &TemporalInstant,
+) -> Option<Ordering> {
+    let compare = |offset| {
+        let (year, seconds) = normalize_year(&left.year, left.seconds + offset);
+        compare_values(&year, &right.year)
+            .then_with(|| seconds.cmp(&right.seconds))
+            // Fractions have no trailing zeros, so lexical order is exact.
+            .then_with(|| left.fraction.cmp(&right.fraction))
+    };
+    match (left.has_tz, right.has_tz) {
+        (true, true) | (false, false) => Some(compare(0)),
+        (false, true) if compare(MAX_TZ_OFFSET_SECONDS) == Ordering::Less => Some(Ordering::Less),
+        (false, true) if compare(-MAX_TZ_OFFSET_SECONDS) == Ordering::Greater => {
+            Some(Ordering::Greater)
+        }
+        (false, true) => None,
         (true, false) => compare_temporal_instants(right, left).map(Ordering::reverse),
     }
-}
-
-fn compare_instant_parts(
-    left_seconds: i128,
-    left_fraction: &str,
-    right_seconds: i128,
-    right_fraction: &str,
-) -> Ordering {
-    match left_seconds.cmp(&right_seconds) {
-        Ordering::Equal => compare_fraction(left_fraction, right_fraction),
-        ord => ord,
-    }
-}
-
-fn normalize_fraction(fraction: &str) -> String {
-    fraction.trim_end_matches('0').to_string()
-}
-
-fn compare_fraction(left: &str, right: &str) -> Ordering {
-    // Digit-wise comparison with an implied '0' past the shorter end. The
-    // fractional part is attacker-sized (validation allows any number of
-    // digits), so nothing is allocated: the shared prefix is an ordered byte
-    // slice comparison (lowered to SIMD-optimized memcmp) and the leftover
-    // tail only decides the ordering if it contains a non-zero digit. Both
-    // strings are ASCII digits by the time they reach a comparison.
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    let shared = left.len().min(right.len());
-    match left[..shared].cmp(&right[..shared]) {
-        Ordering::Equal => {}
-        ord => return ord,
-    }
-    if left[shared..].iter().any(|&b| b != b'0') {
-        Ordering::Greater
-    } else if right[shared..].iter().any(|&b| b != b'0') {
-        Ordering::Less
-    } else {
-        Ordering::Equal
-    }
-}
-
-fn parse_xsd_date_parts(date: &str) -> Option<(i128, u32, u32)> {
-    let (negative, rest) = date
-        .strip_prefix('-')
-        .map(|s| (true, s))
-        .unwrap_or((false, date));
-    let mut parts = rest.split('-');
-    let year_str = parts.next()?;
-    let month_str = parts.next()?;
-    let day_str = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let year: i128 = year_str.parse().ok()?;
-    let month: u32 = month_str.parse().ok()?;
-    let day: u32 = day_str.parse().ok()?;
-    Some((if negative { -year } else { year }, month, day))
-}
-
-fn parse_xsd_time_parts(time: &str) -> Option<(u32, u32, u32, String, Option<i32>)> {
-    let (time, offset_minutes) = split_tz_suffix(time);
-    let mut parts = time.split(':');
-    let hour: u32 = parts.next()?.parse().ok()?;
-    let minute: u32 = parts.next()?.parse().ok()?;
-    let second_part = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let (second_str, frac_str) = second_part.split_once('.').unwrap_or((second_part, ""));
-    let second: u32 = second_str.parse().ok()?;
-    if !frac_str.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    Some((hour, minute, second, frac_str.to_string(), offset_minutes))
-}
-
-/// Split an optional trailing timezone (`Z` or `+hh:mm`/`-hh:mm`) from a
-/// temporal lexical form. Returns the remaining body and the offset in
-/// minutes; a missing timezone is `None`, not UTC. Unrecognized suffixes are
-/// left in the body, where the callers' numeric parsing fails closed (the
-/// overall lexical form is range-validated separately before comparison).
-fn split_tz_suffix(s: &str) -> (&str, Option<i32>) {
-    if let Some(stripped) = s.strip_suffix('Z') {
-        return (stripped, Some(0));
-    }
-    if s.len() >= 6 {
-        let tz_start = s.len() - 6;
-        let tz = &s.as_bytes()[tz_start..];
-        if !tz.is_ascii() {
-            return (s, None);
-        }
-        let sign = match tz[0] {
-            b'+' => 1,
-            b'-' => -1,
-            _ => return (s, None),
-        };
-        if tz[3] != b':' {
-            return (s, None);
-        }
-        if let (Ok(hours), Ok(minutes)) = (
-            s[tz_start + 1..tz_start + 3].parse::<i32>(),
-            s[tz_start + 4..].parse::<i32>(),
-        ) {
-            return (&s[..tz_start], Some(sign * (hours * 60 + minutes)));
-        }
-    }
-    (s, None)
-}
-
-fn days_from_civil(year: i128, month: u32, day: u32) -> i128 {
-    let mut y = year;
-    let m = i128::from(month);
-    y -= i128::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i128::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 fn push_facet_compare_error(
@@ -393,23 +273,40 @@ fn push_facet_compare_error(
     });
 }
 
-/// Check if a string is a valid QName (prefix:localname or just localname).
-/// Both prefix and localname must be valid NCNames.
-/// Covers MS tests: QName001/004/005/007/008/010/011
-fn is_valid_qname(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
+/// Whether two whitespace-normalized lexical forms denote the same value of
+/// built-in type `bt` (or of a type derived from it by restriction).
+pub(crate) fn builtin_values_equal(a: &str, b: &str, bt: &BuiltInType) -> bool {
+    use BuiltInType::*;
+    if a == b {
+        return true;
     }
-    if let Some(colon_pos) = s.find(':') {
-        // Must have exactly one colon
-        if s[colon_pos + 1..].contains(':') {
-            return false;
+    fn float<T: std::str::FromStr>(s: &str) -> Option<T> {
+        match s {
+            "INF" => "inf".parse().ok(),
+            "-INF" => "-inf".parse().ok(),
+            _ => s.parse().ok(),
         }
-        let prefix = &s[..colon_pos];
-        let local = &s[colon_pos + 1..];
-        is_valid_ncname(prefix) && is_valid_ncname(local)
-    } else {
-        is_valid_ncname(s)
+    }
+    match bt {
+        Boolean => {
+            matches!(a, "true" | "1") == matches!(b, "true" | "1")
+                && matches!(a, "true" | "1" | "false" | "0")
+                && matches!(b, "true" | "1" | "false" | "0")
+        }
+        Decimal | Integer | Long | Int | Short | Byte | NonNegativeInteger | PositiveInteger
+        | NonPositiveInteger | NegativeInteger | UnsignedLong | UnsignedInt | UnsignedShort
+        | UnsignedByte => compare_values(a, b) == Ordering::Equal,
+        // Distinct lexical NaNs were caught by the string comparison above.
+        Float => matches!((float::<f32>(a), float::<f32>(b)), (Some(x), Some(y)) if x == y),
+        Double => matches!((float::<f64>(a), float::<f64>(b)), (Some(x), Some(y)) if x == y),
+        Duration => durations_equal(a, b),
+        HexBinary => a.eq_ignore_ascii_case(b),
+        Base64Binary => a
+            .bytes()
+            .filter(|c| *c != b' ')
+            .eq(b.bytes().filter(|c| *c != b' ')),
+        _ if is_temporal_type(bt) => compare_facet_values(a, b, bt) == Some(Ordering::Equal),
+        _ => false,
     }
 }
 
@@ -427,38 +324,106 @@ pub(crate) fn whitespace_for_type(bt: &BuiltInType) -> WhiteSpaceHandling {
     }
 }
 
+/// Validate and count decoded octets in one pass. Only XML whitespace
+/// may separate base64 characters, including the padding characters.
+#[inline]
+fn base64_binary_length(text: &str) -> Option<usize> {
+    let mut non_ws = 0usize;
+    let mut padding = 0u8;
+    let mut last = 0;
+    for b in text.bytes() {
+        match b {
+            b' ' | b'\t' | b'\n' | b'\r' => continue,
+            b'=' if padding < 2 => padding += 1,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' if padding == 0 => last = b,
+            _ => return None,
+        }
+        non_ws += 1;
+    }
+    valid_base64_tail(non_ws, padding, last).then(|| non_ws / 4 * 3 - usize::from(padding))
+}
+
+/// The final sextet must have zeroes in all unused bits. The two
+/// alphabets below are the multiples of four and sixteen, respectively.
+fn valid_base64_tail(len: usize, padding: u8, last: u8) -> bool {
+    len.is_multiple_of(4)
+        && match padding {
+            0 => true,
+            1 => b"AEIMQUYcgkosw048".contains(&last),
+            2 => b"AQgw".contains(&last),
+            _ => false,
+        }
+}
+
+/// Whitespace collapse can remove surrounding whitespace, but any
+/// separator left between hex digits makes the lexical form invalid.
+#[inline]
+fn hex_binary_length(text: &str) -> Option<usize> {
+    let digits = text.trim_matches(crate::parser::is_xml_whitespace);
+    (digits.len().is_multiple_of(2) && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(digits.len() / 2)
+}
+
 /// Apply XSD whiteSpace normalization to a string value.
-/// - Preserve: return as-is
-/// - Replace: replace CR, LF, TAB with space
-/// - Collapse: replace CR/LF/TAB with space, collapse runs of spaces, strip leading/trailing
-pub(crate) fn apply_whitespace_normalization(text: &str, mode: &WhiteSpaceHandling) -> String {
+/// - Preserve: return as-is (zero allocation)
+/// - Replace: replace CR, LF, TAB with space (zero allocation when clean)
+/// - Collapse: replace CR/LF/TAB with space, collapse runs of spaces, strip
+///   leading/trailing (zero allocation when already collapsed)
+pub(crate) fn apply_whitespace_normalization<'a>(
+    text: &'a str,
+    mode: &WhiteSpaceHandling,
+) -> Cow<'a, str> {
     match mode {
-        WhiteSpaceHandling::Preserve => text.to_string(),
-        WhiteSpaceHandling::Replace => text
-            .chars()
-            .map(|c| {
-                if c == '\r' || c == '\n' || c == '\t' {
+        WhiteSpaceHandling::Preserve => Cow::Borrowed(text),
+        WhiteSpaceHandling::Replace => {
+            if !text
+                .as_bytes()
+                .iter()
+                .any(|&b| b == b'\r' || b == b'\n' || b == b'\t')
+            {
+                return Cow::Borrowed(text);
+            }
+            let mut out = String::with_capacity(text.len());
+            for c in text.chars() {
+                out.push(if c == '\r' || c == '\n' || c == '\t' {
                     ' '
                 } else {
                     c
-                }
-            })
-            .collect(),
+                });
+            }
+            Cow::Owned(out)
+        }
         WhiteSpaceHandling::Collapse => {
-            let replaced: String = text
-                .chars()
-                .map(|c| {
-                    if c == '\r' || c == '\n' || c == '\t' {
-                        ' '
-                    } else {
-                        c
+            let bytes = text.as_bytes();
+            if bytes.is_empty() {
+                return Cow::Borrowed(text);
+            }
+            let mut already_collapsed = bytes[0] != b' ' && bytes[bytes.len() - 1] != b' ';
+            if already_collapsed {
+                let mut prev_space = false;
+                for &b in bytes {
+                    if b == b'\r' || b == b'\n' || b == b'\t' {
+                        already_collapsed = false;
+                        break;
                     }
-                })
-                .collect();
-            let mut result = String::with_capacity(replaced.len());
+                    if b == b' ' {
+                        if prev_space {
+                            already_collapsed = false;
+                            break;
+                        }
+                        prev_space = true;
+                    } else {
+                        prev_space = false;
+                    }
+                }
+            }
+            if already_collapsed {
+                return Cow::Borrowed(text);
+            }
+            let mut result = String::with_capacity(text.len());
             let mut prev_space = true; // true to strip leading spaces
-            for c in replaced.chars() {
-                if c == ' ' {
+            for c in text.chars() {
+                if c == ' ' || c == '\r' || c == '\n' || c == '\t' {
                     if !prev_space {
                         result.push(' ');
                     }
@@ -472,48 +437,158 @@ pub(crate) fn apply_whitespace_normalization(text: &str, mode: &WhiteSpaceHandli
             if result.ends_with(' ') {
                 result.pop();
             }
-            result
+            Cow::Owned(result)
         }
     }
 }
 
-pub(crate) fn validate_builtin_value(
+/// Expose a value-local lazy resolver without tying the context to the
+/// lifetime of the source document or the particular initializer closure.
+pub(super) trait ValueResolver {
+    fn get(&self) -> &NamespaceResolver<'_>;
+}
+
+impl<'a, F: FnOnce() -> NamespaceResolver<'a>> ValueResolver
+    for std::cell::LazyCell<NamespaceResolver<'a>, F>
+{
+    fn get(&self) -> &NamespaceResolver<'_> {
+        self
+    }
+}
+
+/// Diagnostics always refer to the instance node. Supplied fixed values
+/// use the schema declaration's namespace bindings, including for list items.
+#[derive(Clone, Copy)]
+pub(super) struct ValueContext<'a> {
+    pub(super) node: NodeId,
+    pub(super) fixed: Option<&'a ValueConstraint>,
+    // A list lends its lazy namespace environment to item facets, union
+    // trials and recursive atomization. No cache outlives the value.
+    pub(super) resolver: Option<&'a dyn ValueResolver>,
+}
+
+impl<'a> ValueContext<'a> {
+    pub(super) fn new(node: NodeId, fixed: Option<&'a ValueConstraint>) -> Self {
+        Self {
+            node,
+            fixed,
+            resolver: None,
+        }
+    }
+
+    pub(super) fn with_resolver(self, resolver: &'a dyn ValueResolver) -> Self {
+        Self {
+            resolver: self.resolver.or(Some(resolver)),
+            ..self
+        }
+    }
+
+    /// Borrow the binding from the declaration or the value-local resolver.
+    /// A failed schema lookup must never fall back to instance bindings.
+    fn namespace(self, prefix: &str) -> Option<&'a str> {
+        if let Some(value) = self.fixed {
+            return value.namespace(prefix);
+        }
+        let resolver = self.resolver?.get();
+        if prefix.is_empty() {
+            Some(resolver.resolve_default().map_or("", |uri| uri.as_ref()))
+        } else {
+            resolver.resolve(prefix).map(|uri| uri.as_ref())
+        }
+    }
+
+    pub(super) fn expanded_name(self, token: &str) -> Option<(Option<&'a str>, &str)> {
+        let (prefix, local) = token.split_once(':').unwrap_or(("", token));
+        let uri = self.namespace(prefix)?;
+        Some(((!uri.is_empty()).then_some(uri), local))
+    }
+
+    fn namespace_length(self, doc: &Document, prefix: &str) -> Option<usize> {
+        let local = std::cell::LazyCell::new(|| build_resolver_for_node(doc, self.node));
+        Some(
+            self.with_resolver(&local)
+                .namespace(prefix)?
+                .chars()
+                .count(),
+        )
+    }
+}
+
+/// XSD 1.1 double lexical mapping, also used to cast untyped XPath operands.
+pub(super) fn parse_double(text: &str) -> Option<f64> {
+    if matches!(text, "INF" | "+INF" | "-INF" | "NaN")
+        || text
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'))
+    {
+        text.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Validate a built-in value in its original namespace context.
+pub(super) fn validate_builtin_value(
     text: &str,
     bt: &BuiltInType,
     doc: &Document,
-    node: NodeId,
+    context: ValueContext<'_>,
     errors: &mut Vec<ValidationError>,
     lenient: bool,
 ) {
+    let node = context.node;
+    // Fast paths that never allocate or mutate `text`:
+    match bt {
+        BuiltInType::String
+        | BuiltInType::AnyType
+        | BuiltInType::AnySimpleType
+        | BuiltInType::NormalizedString
+        | BuiltInType::Token => return,
+        BuiltInType::AnyURI if lenient => return,
+        BuiltInType::Base64Binary => {
+            if base64_binary_length(text).is_none() {
+                let normalized =
+                    apply_whitespace_normalization(text, &WhiteSpaceHandling::Collapse);
+                errors.push(ValidationError {
+                    message: format!("'{}' is not valid base64Binary", normalized),
+                    line: Some(doc.node_line(node)),
+                    column: Some(doc.node_column(node)),
+                });
+            }
+            return;
+        }
+        BuiltInType::HexBinary => {
+            if hex_binary_length(text).is_none() {
+                let normalized =
+                    apply_whitespace_normalization(text, &WhiteSpaceHandling::Collapse);
+                errors.push(ValidationError {
+                    message: format!("'{}' is not valid hexBinary", normalized),
+                    line: Some(doc.node_line(node)),
+                    column: Some(doc.node_column(node)),
+                });
+            }
+            return;
+        }
+        _ => {}
+    }
+
     // Apply XSD whiteSpace normalization before any validation.
     // Per XSD Part 2, whiteSpace is a pre-processing step applied to the
     // ·lexical representation· before all other facet checks and type validation.
     let ws_mode = whitespace_for_type(bt);
     let normalized = apply_whitespace_normalization(text, &ws_mode);
-    let text = &normalized;
+    // Collapse removes only XML whitespace. A further str::trim would
+    // silently accept non-XML separators such as U+00A0 around numbers.
+    let text: &str = normalized.as_ref();
 
     match bt {
-        BuiltInType::String | BuiltInType::AnyType | BuiltInType::AnySimpleType => {
-            // Any string is valid
-        }
-        BuiltInType::NormalizedString => {
-            // After replace normalization, CR/LF/TAB should already be gone.
-            // This check is for safety.
-            if text.contains('\r') || text.contains('\n') || text.contains('\t') {
-                errors.push(ValidationError {
-                    message: "normalizedString must not contain CR, LF, or TAB".to_string(),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::Token => {
-            // After collapse normalization, text is already collapsed.
-            // Nothing further to check for plain xs:token.
-        }
+        BuiltInType::String
+        | BuiltInType::AnyType
+        | BuiltInType::AnySimpleType
+        | BuiltInType::NormalizedString
+        | BuiltInType::Token => {}
         BuiltInType::Boolean => {
-            let v = text.trim();
-            if !matches!(v, "true" | "false" | "1" | "0") {
+            if !matches!(text, "true" | "false" | "1" | "0") {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid boolean", text),
                     line: Some(doc.node_line(node)),
@@ -523,29 +598,7 @@ pub(crate) fn validate_builtin_value(
         }
         // MS tests: decimal019-022/025 — reject scientific notation, INF, NaN
         BuiltInType::Decimal => {
-            let v = text.trim();
-            // XSD decimal lexical space: [+-]?digit+(.digit+)?
-            // Must NOT accept scientific notation (E/e), INF, NaN
-            let valid = {
-                let s = if v.starts_with('+') || v.starts_with('-') {
-                    &v[1..]
-                } else {
-                    v
-                };
-                if s.is_empty() {
-                    false
-                } else if let Some(dot_pos) = s.find('.') {
-                    let integer_part = &s[..dot_pos];
-                    let frac_part = &s[dot_pos + 1..];
-                    // Integer part can be empty if there's a fractional part (e.g., ".5")
-                    // but at least one of integer or fractional must be non-empty
-                    (integer_part.is_empty() || integer_part.chars().all(|c| c.is_ascii_digit()))
-                        && !frac_part.is_empty()
-                        && frac_part.chars().all(|c| c.is_ascii_digit())
-                } else {
-                    s.chars().all(|c| c.is_ascii_digit())
-                }
-            };
+            let valid = super::decimal::is_decimal_string(text);
             if !valid {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid decimal", text),
@@ -554,27 +607,10 @@ pub(crate) fn validate_builtin_value(
                 });
             }
         }
-        // MS tests: float018/022-026, double018/022-026 — case-sensitive special values
+        // Datatypes §§3.3.4.2 and 3.3.5.2. Rust accepts additional
+        // spellings of infinity and NaN. Only delegate ordinary numerals.
         BuiltInType::Float | BuiltInType::Double => {
-            let v = text.trim();
-            let valid = if v == "INF" || v == "-INF" || v == "NaN" {
-                true
-            } else if v.eq_ignore_ascii_case("inf")
-                || v.eq_ignore_ascii_case("nan")
-                || v.eq_ignore_ascii_case("-nan")
-                || v.eq_ignore_ascii_case("+nan")
-                || v == "+INF"
-                || v == "+inf"
-                || v == "infinity"
-                || v == "+infinity"
-                || v == "-infinity"
-                || v.eq_ignore_ascii_case("infinity")
-            {
-                false
-            } else {
-                v.parse::<f64>().is_ok()
-            };
-            if !valid {
+            if parse_double(text).is_none() {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid float/double", text),
                     line: Some(doc.node_line(node)),
@@ -582,151 +618,36 @@ pub(crate) fn validate_builtin_value(
                 });
             }
         }
-        BuiltInType::Integer => {
-            let v = text.trim();
-            if v.parse::<i128>().is_err() {
+        BuiltInType::Integer
+        | BuiltInType::Long
+        | BuiltInType::Int
+        | BuiltInType::Short
+        | BuiltInType::Byte
+        | BuiltInType::NonNegativeInteger
+        | BuiltInType::PositiveInteger
+        | BuiltInType::NonPositiveInteger
+        | BuiltInType::NegativeInteger
+        | BuiltInType::UnsignedLong
+        | BuiltInType::UnsignedInt
+        | BuiltInType::UnsignedShort
+        | BuiltInType::UnsignedByte => {
+            let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+            let (min, max) = integer_bounds(bt);
+            if digits.is_empty()
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+                || min.is_some_and(|lo| compare_values(text, lo).is_lt())
+                || max.is_some_and(|hi| compare_values(text, hi).is_gt())
+            {
+                let name = super::XsdValidator::builtin_type_name(bt).trim_start_matches("xs:");
                 errors.push(ValidationError {
-                    message: format!("'{}' is not a valid integer", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::Long => {
-            let v = text.trim();
-            if v.parse::<i64>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid long", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::Int => {
-            let v = text.trim();
-            if v.parse::<i32>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid int", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::Short => {
-            let v = text.trim();
-            if v.parse::<i16>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid short", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::Byte => {
-            let v = text.trim();
-            if v.parse::<i8>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid byte", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::NonNegativeInteger => {
-            let v = text.trim();
-            match v.parse::<i128>() {
-                Ok(n) if n >= 0 => {}
-                _ => {
-                    errors.push(ValidationError {
-                        message: format!("'{}' is not a valid nonNegativeInteger", text),
-                        line: Some(doc.node_line(node)),
-                        column: Some(doc.node_column(node)),
-                    });
-                }
-            }
-        }
-        BuiltInType::PositiveInteger => {
-            let v = text.trim();
-            match v.parse::<i128>() {
-                Ok(n) if n > 0 => {}
-                _ => {
-                    errors.push(ValidationError {
-                        message: format!("'{}' is not a valid positiveInteger", text),
-                        line: Some(doc.node_line(node)),
-                        column: Some(doc.node_column(node)),
-                    });
-                }
-            }
-        }
-        BuiltInType::NonPositiveInteger => {
-            let v = text.trim();
-            match v.parse::<i128>() {
-                Ok(n) if n <= 0 => {}
-                _ => {
-                    errors.push(ValidationError {
-                        message: format!("'{}' is not a valid nonPositiveInteger", text),
-                        line: Some(doc.node_line(node)),
-                        column: Some(doc.node_column(node)),
-                    });
-                }
-            }
-        }
-        BuiltInType::NegativeInteger => {
-            let v = text.trim();
-            match v.parse::<i128>() {
-                Ok(n) if n < 0 => {}
-                _ => {
-                    errors.push(ValidationError {
-                        message: format!("'{}' is not a valid negativeInteger", text),
-                        line: Some(doc.node_line(node)),
-                        column: Some(doc.node_column(node)),
-                    });
-                }
-            }
-        }
-        BuiltInType::UnsignedLong => {
-            let v = text.trim();
-            if v.parse::<u64>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid unsignedLong", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::UnsignedInt => {
-            let v = text.trim();
-            if v.parse::<u32>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid unsignedInt", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::UnsignedShort => {
-            let v = text.trim();
-            if v.parse::<u16>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid unsignedShort", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::UnsignedByte => {
-            let v = text.trim();
-            if v.parse::<u8>().is_err() {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid unsignedByte", text),
+                    message: format!("'{text}' is not a valid {name}"),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             }
         }
         BuiltInType::DateTime => {
-            let v = text.trim();
-            if !is_valid_datetime(v) {
+            if !is_valid_datetime(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid dateTime", text),
                     line: Some(doc.node_line(node)),
@@ -735,8 +656,7 @@ pub(crate) fn validate_builtin_value(
             }
         }
         BuiltInType::Date => {
-            let v = text.trim();
-            if !is_valid_date(v) {
+            if !is_valid_date(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid date", text),
                     line: Some(doc.node_line(node)),
@@ -745,8 +665,7 @@ pub(crate) fn validate_builtin_value(
             }
         }
         BuiltInType::Time => {
-            let v = text.trim();
-            if !is_valid_time(v) {
+            if !is_valid_time(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid time", text),
                     line: Some(doc.node_line(node)),
@@ -754,44 +673,7 @@ pub(crate) fn validate_builtin_value(
                 });
             }
         }
-        // MS test: hexBinary003 — strip internal whitespace before validation
-        BuiltInType::HexBinary => {
-            let v: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-            if !v.len().is_multiple_of(2) || !v.chars().all(|c| c.is_ascii_hexdigit()) {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not valid hexBinary", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        BuiltInType::Base64Binary => {
-            let v: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-            let is_valid = if v.is_empty() {
-                true
-            } else if !v.len().is_multiple_of(4) {
-                false
-            } else {
-                let pad_count = v.chars().rev().take_while(|&c| c == '=').count();
-                if pad_count > 2 {
-                    false
-                } else {
-                    let data_part = &v[..v.len() - pad_count];
-                    let pad_part = &v[v.len() - pad_count..];
-                    data_part
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/')
-                        && pad_part.chars().all(|c| c == '=')
-                }
-            };
-            if !is_valid {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not valid base64Binary", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
+        BuiltInType::HexBinary | BuiltInType::Base64Binary => unreachable!(),
         BuiltInType::AnyURI => {
             // `anyURI` validation here is intentionally minimal: after XSD whitespace normalization,
             // strict mode rejects values containing a space (and thus any collapsed whitespace).
@@ -799,8 +681,7 @@ pub(crate) fn validate_builtin_value(
             // (this also allows whitespace-separated tokens that reach here as a single anyURI
             // value to validate). Strict mode
             // keeps the space check.
-            let v = text.trim();
-            if !lenient && v.contains(' ') {
+            if !lenient && text.contains(' ') {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid anyURI", text),
                     line: Some(doc.node_line(node)),
@@ -809,8 +690,7 @@ pub(crate) fn validate_builtin_value(
             }
         }
         BuiltInType::NCName | BuiltInType::ID | BuiltInType::IDREF => {
-            let v = text.trim();
-            if !is_valid_ncname(v) {
+            if !is_valid_ncname(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid NCName/ID/IDREF", text),
                     line: Some(doc.node_line(node)),
@@ -820,11 +700,10 @@ pub(crate) fn validate_builtin_value(
         }
         // MS tests: language008/010 — enforce [a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})* pattern
         BuiltInType::Language => {
-            let v = text.trim();
-            let valid = if v.is_empty() {
+            let valid = if text.is_empty() {
                 false
             } else {
-                let subtags: Vec<&str> = v.split('-').collect();
+                let subtags: Vec<&str> = text.split('-').collect();
                 if subtags[0].is_empty()
                     || subtags[0].len() > 8
                     || !subtags[0].chars().all(|c| c.is_ascii_alphabetic())
@@ -847,12 +726,7 @@ pub(crate) fn validate_builtin_value(
             }
         }
         BuiltInType::NMTOKEN => {
-            let v = text.trim();
-            if v.is_empty()
-                || !v
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
-            {
+            if !is_nmtoken(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid NMTOKEN", text),
                     line: Some(doc.node_line(node)),
@@ -861,20 +735,15 @@ pub(crate) fn validate_builtin_value(
             }
         }
         BuiltInType::NMTOKENS => {
-            let v = text.trim();
-            if v.is_empty() {
+            if text.is_empty() {
                 errors.push(ValidationError {
                     message: "NMTOKENS must contain at least one token".to_string(),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             } else {
-                for token in v.split_whitespace() {
-                    if token.is_empty()
-                        || !token.chars().all(|c| {
-                            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
-                        })
-                    {
+                for token in text.split(' ') {
+                    if !is_nmtoken(token) {
                         errors.push(ValidationError {
                             message: format!("'{}' is not a valid NMTOKEN in NMTOKENS", token),
                             line: Some(doc.node_line(node)),
@@ -885,15 +754,14 @@ pub(crate) fn validate_builtin_value(
             }
         }
         BuiltInType::IDREFS => {
-            let v = text.trim();
-            if v.is_empty() {
+            if text.is_empty() {
                 errors.push(ValidationError {
                     message: "IDREFS must contain at least one IDREF".to_string(),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             } else {
-                for token in v.split_whitespace() {
+                for token in text.split(' ') {
                     if !is_valid_ncname(token) {
                         errors.push(ValidationError {
                             message: format!("'{}' is not a valid IDREF in IDREFS", token),
@@ -904,19 +772,15 @@ pub(crate) fn validate_builtin_value(
                 }
             }
         }
-        BuiltInType::NOTATION => {
-            let v = text.trim();
-            if !is_valid_ncname(v) {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not a valid NOTATION value", text),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
+        // Datatypes §3.3.19. Only enumerated restrictions can validate
+        // values. Their lexical mapping is checked as QName.
+        BuiltInType::NOTATION => errors.push(ValidationError {
+            message: "NOTATION requires an enumeration".into(),
+            line: Some(doc.node_line(node)),
+            column: Some(doc.node_column(node)),
+        }),
         BuiltInType::ENTITY => {
-            let v = text.trim();
-            if !is_valid_ncname(v) {
+            if !is_valid_ncname(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid ENTITY value", text),
                     line: Some(doc.node_line(node)),
@@ -925,15 +789,14 @@ pub(crate) fn validate_builtin_value(
             }
         }
         BuiltInType::ENTITIES => {
-            let v = text.trim();
-            if v.is_empty() {
+            if text.is_empty() {
                 errors.push(ValidationError {
                     message: "ENTITIES must contain at least one ENTITY".to_string(),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             } else {
-                for token in v.split_whitespace() {
+                for token in text.split(' ') {
                     if !is_valid_ncname(token) {
                         errors.push(ValidationError {
                             message: format!("'{}' is not a valid ENTITY in ENTITIES", token),
@@ -945,8 +808,7 @@ pub(crate) fn validate_builtin_value(
             }
         }
         BuiltInType::Duration => {
-            let v = text.trim();
-            if !is_valid_duration(v) {
+            if !is_valid_duration(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid duration", text),
                     line: Some(doc.node_line(node)),
@@ -955,8 +817,7 @@ pub(crate) fn validate_builtin_value(
             }
         }
         BuiltInType::GYear => {
-            let v = text.trim();
-            if !is_valid_gyear(v) {
+            if !is_valid_gyear(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid gYear", text),
                     line: Some(doc.node_line(node)),
@@ -965,8 +826,7 @@ pub(crate) fn validate_builtin_value(
             }
         }
         BuiltInType::GYearMonth => {
-            let v = text.trim();
-            if !is_valid_gyearmonth(v) {
+            if !is_valid_gyearmonth(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid gYearMonth", text),
                     line: Some(doc.node_line(node)),
@@ -975,8 +835,7 @@ pub(crate) fn validate_builtin_value(
             }
         }
         BuiltInType::GMonth => {
-            let v = text.trim();
-            if !is_valid_gmonth(v) {
+            if !is_valid_gmonth(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid gMonth", text),
                     line: Some(doc.node_line(node)),
@@ -985,8 +844,7 @@ pub(crate) fn validate_builtin_value(
             }
         }
         BuiltInType::GMonthDay => {
-            let v = text.trim();
-            if !is_valid_gmonthday(v) {
+            if !is_valid_gmonthday(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid gMonthDay", text),
                     line: Some(doc.node_line(node)),
@@ -995,8 +853,7 @@ pub(crate) fn validate_builtin_value(
             }
         }
         BuiltInType::GDay => {
-            let v = text.trim();
-            if !is_valid_gday(v) {
+            if !is_valid_gday(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid gDay", text),
                     line: Some(doc.node_line(node)),
@@ -1006,8 +863,7 @@ pub(crate) fn validate_builtin_value(
         }
         // MS tests: Name001/004/005/006/014/017/018
         BuiltInType::Name => {
-            let v = text.trim();
-            if !is_valid_xml_name(v) {
+            if !is_valid_xml_name(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid Name", text),
                     line: Some(doc.node_line(node)),
@@ -1016,19 +872,16 @@ pub(crate) fn validate_builtin_value(
             }
         }
         // MS tests: QName001/004/005/007/008/010/011
-        // Note: NOTATION is handled above (validates as NCName, not full QName).
         BuiltInType::QName => {
-            let v = text.trim();
-            if !is_valid_qname(v) {
+            if !crate::writer::is_valid_xml_qname(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid QName", text),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
-            } else if let Some(colon_pos) = v.find(':') {
-                let prefix = &v[..colon_pos];
-                let resolver = build_resolver_for_node(doc, node);
-                if resolver.resolve(prefix).is_none() {
+            } else if let Some(colon_pos) = text.find(':') {
+                let prefix = &text[..colon_pos];
+                if context.namespace_length(doc, prefix).is_none() {
                     errors.push(ValidationError {
                         message: format!("QName prefix '{}' is not bound", prefix),
                         line: Some(doc.node_line(node)),
@@ -1078,38 +931,8 @@ pub(crate) fn validate_list_facet(
                 });
             }
         }
-        Facet::Enumeration(values) => {
-            // For list enumerations, the entire space-collapsed value must match
-            let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !values.contains(&collapsed) {
-                errors.push(ValidationError {
-                    message: format!(
-                        "'{}' is not one of the allowed values: {:?}",
-                        collapsed, values
-                    ),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        Facet::Pattern(pattern) => {
-            // Pattern facets on lists apply to the whole collapsed space-separated value
-            match XsdRegex::compile(pattern) {
-                Ok(re) if !re.is_match(text) => {
-                    errors.push(ValidationError {
-                        message: format!("Value '{}' does not match pattern '{}'", text, pattern),
-                        line: Some(doc.node_line(node)),
-                        column: Some(doc.node_column(node)),
-                    });
-                }
-                Ok(_) => {}
-                Err(e) => errors.push(ValidationError {
-                    message: format!("Pattern facet '{}' could not be compiled: {}", pattern, e),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                }),
-            }
-        }
+        Facet::Enumeration(_) => unreachable!("enumerations need the schema's typed value context"),
+        Facet::Pattern(patterns) => validate_patterns(text, patterns, doc, node, errors),
         Facet::WhiteSpace(_) => {}
         _ => {
             // Other facets (min/max inclusive/exclusive, digits) don't apply to lists
@@ -1123,66 +946,35 @@ pub(crate) fn validate_list_facet(
 /// - base64Binary: number of decoded octets
 /// - QName/NOTATION: number of URI-qualified characters (URI + local-name length)
 /// - All others: number of characters
-pub(crate) fn type_aware_length(
+pub(super) fn type_aware_length(
     text: &str,
     base_type: &BuiltInType,
     doc: &Document,
-    node: NodeId,
-) -> usize {
-    match base_type {
-        BuiltInType::HexBinary => {
-            // Each pair of hex characters = 1 octet
-            let trimmed = text.trim();
-            trimmed.len() / 2
+    context: ValueContext<'_>,
+) -> Option<usize> {
+    // Invalid binary values already have a lexical error and no decoded length.
+    Some(match base_type {
+        BuiltInType::HexBinary => return hex_binary_length(text),
+        BuiltInType::Base64Binary => return base64_binary_length(text),
+        BuiltInType::QName | BuiltInType::NOTATION => {
+            let trimmed = text.trim_matches(crate::parser::is_xml_whitespace);
+            let (prefix, local) = trimmed.split_once(':').unwrap_or(("", trimmed));
+            context.namespace_length(doc, prefix)? + local.chars().count()
         }
-        BuiltInType::Base64Binary => {
-            // Count decoded octets from base64
-            let stripped: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-            if stripped.is_empty() {
-                return 0;
-            }
-            let padding = stripped.chars().rev().take_while(|&c| c == '=').count();
-            let non_padding = stripped.len() - padding;
-            // Each 4 base64 chars = 3 bytes, minus padding bytes
-            (non_padding * 3) / 4
-        }
-        BuiltInType::QName => {
-            // XSD spec: QName length = len(namespace URI) + len(local name).
-            // We resolve the QName prefix against the instance document's namespace context.
-            let trimmed = text.trim();
-            let (prefix, local_name) = if let Some(colon_pos) = trimmed.find(':') {
-                (&trimmed[..colon_pos], &trimmed[colon_pos + 1..])
-            } else {
-                ("", trimmed)
-            };
-
-            if prefix.is_empty() {
-                // Unprefixed QName: in no namespace, length = local name length.
-                local_name.len()
-            } else {
-                // Prefixed QName: resolve the prefix to a namespace URI
-                let resolver = build_resolver_for_node(doc, node);
-                if let Some(ns_uri) = resolver.resolve(prefix) {
-                    ns_uri.len() + local_name.len()
-                } else {
-                    // Prefix not bound — fall back to local name length
-                    local_name.len()
-                }
-            }
-        }
-        _ => text.len(),
-    }
+        _ => text.chars().count(),
+    })
 }
 
-pub(crate) fn validate_facet(
+pub(super) fn validate_facet(
     text: &str,
     facet: &Facet,
     base_type: &BuiltInType,
     doc: &Document,
-    node: NodeId,
+    context: ValueContext<'_>,
     errors: &mut Vec<ValidationError>,
     enforce_qname_length_facets: bool,
 ) {
+    let node = context.node;
     // When enforce_qname_length_facets is false, skip length/minLength/maxLength
     // for QName and NOTATION types (NIST test suite interpretation of W3C Bug #4009).
     let skip_length = !enforce_qname_length_facets
@@ -1191,7 +983,9 @@ pub(crate) fn validate_facet(
     match facet {
         Facet::MinLength(min) => {
             if !skip_length {
-                let len = type_aware_length(text, base_type, doc, node);
+                let Some(len) = type_aware_length(text, base_type, doc, context) else {
+                    return;
+                };
                 if len < *min {
                     errors.push(ValidationError {
                         message: format!("Value length {} is less than minLength {}", len, min),
@@ -1203,7 +997,9 @@ pub(crate) fn validate_facet(
         }
         Facet::MaxLength(max) => {
             if !skip_length {
-                let len = type_aware_length(text, base_type, doc, node);
+                let Some(len) = type_aware_length(text, base_type, doc, context) else {
+                    return;
+                };
                 if len > *max {
                     errors.push(ValidationError {
                         message: format!("Value length {} exceeds maxLength {}", len, max),
@@ -1215,7 +1011,9 @@ pub(crate) fn validate_facet(
         }
         Facet::Length(expected) => {
             if !skip_length {
-                let len = type_aware_length(text, base_type, doc, node);
+                let Some(len) = type_aware_length(text, base_type, doc, context) else {
+                    return;
+                };
                 if len != *expected {
                     errors.push(ValidationError {
                         message: format!("Value length {} does not match length {}", len, expected),
@@ -1225,89 +1023,60 @@ pub(crate) fn validate_facet(
                 }
             }
         }
-        Facet::Enumeration(values) => {
-            let text_normalized = if is_temporal_type(base_type) {
-                normalize_datetime_tz(text.trim())
-            } else {
-                text.trim().to_string()
-            };
-            let match_found = values.iter().any(|v| {
-                let v_normalized = if is_temporal_type(base_type) {
-                    normalize_datetime_tz(v.trim())
-                } else {
-                    v.trim().to_string()
-                };
-                v_normalized == text_normalized
-            });
-            if !match_found {
-                errors.push(ValidationError {
-                    message: format!("'{}' is not one of the allowed values: {:?}", text, values),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-        }
-        Facet::MinInclusive(min) => match compare_facet_values(text.trim(), min, base_type) {
+        Facet::Enumeration(_) => unreachable!("enumerations need the schema's typed value context"),
+        Facet::MinInclusive(min) => match compare_facet_values(text, min, base_type) {
             Some(Ordering::Less) => {
                 errors.push(ValidationError {
-                    message: format!("Value '{}' is less than minInclusive {}", text.trim(), min),
+                    message: format!("Value '{}' is less than minInclusive {}", text, min),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             }
             Some(_) => {}
-            None => push_facet_compare_error("minInclusive", text.trim(), min, doc, node, errors),
+            None => push_facet_compare_error("minInclusive", text, min, doc, node, errors),
         },
-        Facet::MaxInclusive(max) => match compare_facet_values(text.trim(), max, base_type) {
+        Facet::MaxInclusive(max) => match compare_facet_values(text, max, base_type) {
             Some(Ordering::Greater) => {
                 errors.push(ValidationError {
-                    message: format!("Value '{}' exceeds maxInclusive {}", text.trim(), max),
+                    message: format!("Value '{}' exceeds maxInclusive {}", text, max),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             }
             Some(_) => {}
-            None => push_facet_compare_error("maxInclusive", text.trim(), max, doc, node, errors),
+            None => push_facet_compare_error("maxInclusive", text, max, doc, node, errors),
         },
-        Facet::MinExclusive(min) => match compare_facet_values(text.trim(), min, base_type) {
+        Facet::MinExclusive(min) => match compare_facet_values(text, min, base_type) {
             Some(Ordering::Less | Ordering::Equal) => {
                 errors.push(ValidationError {
-                    message: format!(
-                        "Value '{}' is not greater than minExclusive {}",
-                        text.trim(),
-                        min
-                    ),
+                    message: format!("Value '{}' is not greater than minExclusive {}", text, min),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             }
             Some(_) => {}
-            None => push_facet_compare_error("minExclusive", text.trim(), min, doc, node, errors),
+            None => push_facet_compare_error("minExclusive", text, min, doc, node, errors),
         },
-        Facet::MaxExclusive(max) => match compare_facet_values(text.trim(), max, base_type) {
+        Facet::MaxExclusive(max) => match compare_facet_values(text, max, base_type) {
             Some(Ordering::Greater | Ordering::Equal) => {
                 errors.push(ValidationError {
-                    message: format!(
-                        "Value '{}' is not less than maxExclusive {}",
-                        text.trim(),
-                        max
-                    ),
+                    message: format!("Value '{}' is not less than maxExclusive {}", text, max),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             }
             Some(_) => {}
-            None => push_facet_compare_error("maxExclusive", text.trim(), max, doc, node, errors),
+            None => push_facet_compare_error("maxExclusive", text, max, doc, node, errors),
         },
         Facet::TotalDigits(max_digits) => {
-            let digits: String = text.trim().chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() > *max_digits {
+            // Datatypes §4.3.11 bounds both the integer coefficient and
+            // the scale. In 0.01 the first fractional zero counts.
+            let value = text.trim_start_matches(['+', '-']);
+            let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+            let digits = whole.trim_start_matches('0').len() + fraction.trim_end_matches('0').len();
+            if digits > *max_digits {
                 errors.push(ValidationError {
-                    message: format!(
-                        "Total digits {} exceeds totalDigits {}",
-                        digits.len(),
-                        max_digits
-                    ),
+                    message: format!("Total digits {} exceeds totalDigits {}", digits, max_digits),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
@@ -1329,23 +1098,34 @@ pub(crate) fn validate_facet(
                 }
             }
         }
-        Facet::Pattern(pattern) => match XsdRegex::compile(pattern) {
-            Ok(re) if !re.is_match(text) => {
-                errors.push(ValidationError {
-                    message: format!("Value '{}' does not match pattern '{}'", text, pattern),
-                    line: Some(doc.node_line(node)),
-                    column: Some(doc.node_column(node)),
-                });
-            }
-            Ok(_) => {}
-            Err(e) => errors.push(ValidationError {
-                message: format!("Pattern facet '{}' could not be compiled: {}", pattern, e),
-                line: Some(doc.node_line(node)),
-                column: Some(doc.node_column(node)),
-            }),
-        },
+        Facet::Pattern(patterns) => validate_patterns(text, patterns, doc, node, errors),
         Facet::WhiteSpace(_) => {
             // White space normalization is applied during parsing
         }
+    }
+}
+
+/// Siblings are alternatives. Each inherited restriction retains its own
+/// pattern set and must independently succeed.
+fn validate_patterns(
+    text: &str,
+    patterns: &[(String, XsdRegex)],
+    doc: &Document,
+    node: NodeId,
+    errors: &mut Vec<ValidationError>,
+) {
+    if !patterns.iter().any(|(_, re)| re.is_match(text)) {
+        errors.push(ValidationError {
+            message: format!(
+                "Value '{text}' does not match pattern '{}'",
+                patterns
+                    .iter()
+                    .map(|(p, _)| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ),
+            line: Some(doc.node_line(node)),
+            column: Some(doc.node_column(node)),
+        });
     }
 }

@@ -7,34 +7,128 @@
 //!   0. Schema composition (`xs:include`, `xs:redefine`, `xs:import`)
 //!   0.5. Global attribute declarations (needed by attributeGroup parsing)
 //!   1. Attribute-group and model-group definitions
-//!   2. All other top-level declarations (elements, complex/simple types, attributes)
-//!   3. Substitution-group map construction (direct + transitive membership)
-//!   4. List-type resolution passes (base-type propagation, item-type facets,
-//!      inline list-type facets in elements and content-model particles)
+//!   2. All other top-level declarations (elements, complex/simple types)
+//!   3. Named and anonymous simple-type resolution across composed modules
+//!   4. Substitution groups, inheritance caches and component constraints
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::dom::{Document, NodeKind};
-use crate::error::{XmlError, XmlResult};
+use crate::dom::{Document, NodeId, NodeKind};
+use crate::error::XmlResult;
 
-use super::composition::{process_schema_composition, CompositionState};
+use super::composition::{insert_component, process_schema_composition, CompositionState};
 use super::facet_resolution::{
-    collect_simple_type_meta, resolve_inline_simple_types_in_attributes,
-    resolve_inline_simple_types_in_content_model, resolve_inline_simple_types_in_type_ref,
-    resolve_named_simple_types,
+    resolve_inline_simple_types_in_attributes, resolve_inline_simple_types_in_content_model,
+    resolve_inline_simple_types_in_type_ref, resolve_named_simple_types,
 };
+use super::is_xs_element;
 use super::parser::{
-    parse_attribute_group_def, parse_complex_type, parse_element_decl, parse_model_group_def,
-    parse_simple_type, resolve_type_name,
+    parse_attribute_decl, parse_complex_type, parse_element_decl, parse_simple_type,
 };
-use super::types::{AttributeDecl, BuiltInType, TypeDef, TypeRef, XsdValidator};
-use super::{is_xs_element, XS_NAMESPACE};
+use super::types::{TypeDef, XsdValidator};
+use super::SchemaAttributes;
+
+/// Datatype rules used for schema literals and subsequent instance validation.
+/// Pass these to [XsdValidator::from_schema_with_options] when defaults or
+/// fixed values depend on the datatype settings.
+#[derive(Clone, Copy, Debug)]
+pub struct XsdOptions {
+    /// Allow spaces in xs:anyURI, as in [XsdValidator::set_lenient].
+    pub lenient: bool,
+    /// Enforce length facets on QName and NOTATION values.
+    pub enforce_qname_length_facets: bool,
+}
+
+impl Default for XsdOptions {
+    fn default() -> Self {
+        Self {
+            lenient: false,
+            enforce_qname_length_facets: true,
+        }
+    }
+}
+
+/// Keep the defaults and QName context of the document that owns each
+/// component, even when its dependencies are declared in another module.
+pub(super) struct SchemaSource<'a> {
+    pub(super) doc: &'a Document<'a>,
+    pub(super) root: NodeId,
+    pub(super) redefines: &'a [NodeId],
+    pub(super) target: Option<String>,
+    pub(super) local: Option<String>,
+    pub(super) block_extension: bool,
+    pub(super) block_restriction: bool,
+    pub(super) chameleon: bool,
+}
+
+impl<'a> SchemaSource<'a> {
+    pub(super) fn new(
+        doc: &'a Document<'a>,
+        inherited: Option<String>,
+        redefines: &'a [NodeId],
+    ) -> Self {
+        let root = doc.document_element().expect("checked schema root");
+        let elem = doc.element(root).unwrap();
+        let declared = elem.schema_attribute("targetNamespace");
+        let target = declared.map(str::to_owned).or(inherited);
+        let local = if elem.schema_attribute("elementFormDefault") == Some("qualified") {
+            target.clone()
+        } else {
+            None
+        };
+        let blocks = |method| {
+            crate::parser::xml_tokens(elem.schema_attribute("blockDefault").unwrap_or(""))
+                .any(|t| t == "#all" || t == method)
+        };
+        Self {
+            doc,
+            root,
+            redefines,
+            local,
+            chameleon: declared.is_none() && target.is_some(),
+            target,
+            block_extension: blocks("extension"),
+            block_restriction: blocks("restriction"),
+        }
+    }
+
+    /// Original declarations precede replacements, in dependency order.
+    pub(super) fn groups(&self, kind: &'static str) -> impl Iterator<Item = (NodeId, bool)> + '_ {
+        std::iter::once(self.root)
+            .chain(self.redefines.iter().copied())
+            .flat_map(move |parent| {
+                self.doc.children_iter(parent).filter_map(move |id| {
+                    let elem = self.doc.element(id)?;
+                    (is_xs_element(elem) && elem.name.local_name == kind)
+                        .then_some((id, parent != self.root))
+                })
+            })
+    }
+}
 
 impl XsdValidator {
     /// Build a validator from a parsed XSD schema document.
     ///
-    /// Equivalent to `from_schema_with_base_path(schema_doc, None)`.
+    /// This entry point uses only the supplied document. For local includes,
+    /// imports and redefinitions use [Self::from_schema_with_base_path].
+    /// A nonempty `xs:redefine` needs a base path for checking its originals.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for detected schema violations, including conflicting
+    /// declarations and invalid defaults, and for unsupported constructs such
+    /// as XPath tests outside the supported subset. Successful construction
+    /// does not certify full XSD 1.1 conformance.
+    ///
+    /// ```
+    /// use uppsala::{parse, XsdValidator};
+    /// let schema = parse(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    ///   <xs:element name="count" type="xs:positiveInteger" default="0"/>
+    /// </xs:schema>"#).unwrap();
+    /// // A default must be valid even when no instance uses it (§3.3.6.2).
+    /// assert!(XsdValidator::from_schema(&schema).is_err());
+    /// ```
     pub fn from_schema(schema_doc: &Document) -> XmlResult<Self> {
         Self::from_schema_with_base_path(schema_doc, None)
     }
@@ -109,8 +203,7 @@ impl XsdValidator {
     ///
     /// Turn this on when validating documents authored for libxml2/Xerces (e.g.
     /// SAML metadata) where strict mode reports datatype errors those processors
-    /// accept. Leave it **off** for spec-conformant validation — the default
-    /// keeps uppsala at 100% on the W3C XML Schema Test Suite (NIST/MS/Sun).
+    /// accept. Leave it **off** for the default strict URI checks.
     ///
     /// # Example
     ///
@@ -156,216 +249,195 @@ impl XsdValidator {
     }
 
     /// Build a validator from a parsed XSD schema document, with a base path
-    /// for resolving `schemaLocation` attributes in `xs:include` and `xs:redefine`.
+    /// for resolving local `schemaLocation` attributes in `xs:include`,
+    /// `xs:import` and `xs:redefine`. Pass the schema file or its directory.
+    /// The loader confines reads to the schema directory and does not fetch
+    /// remote resources or follow instance-supplied location hints.
+    ///
+    /// Each document must import the foreign namespaces used by its
+    /// component references. Another document can supply the location for
+    /// an import. A namespace prefix alone does not grant access.
+    ///
+    /// # Errors
+    ///
+    /// In addition to [Self::from_schema] errors, a redefinition with
+    /// replacement components fails if the source cannot be read or lacks
+    /// an original of the same name and kind. Unavailable import locations
+    /// remain optional hints.
+    ///
+    /// ```
+    /// use uppsala::{parse, XsdValidator};
+    /// let schema = parse("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'
+    ///     xmlns:g='urn:groups'><xs:complexType name='T'>
+    ///     <xs:group ref='g:Items'/></xs:complexType></xs:schema>").unwrap();
+    /// let error = XsdValidator::from_schema_with_base_path(&schema, None).err().unwrap();
+    /// assert!(error.to_string().contains("requires an import"));
+    /// ```
     ///
     /// # Passes
     ///
     /// 1. **Pass 0** — schema composition: `xs:include` / `xs:redefine` / `xs:import`
     /// 2. **Pass 0.5** — global attribute declarations (needed before attributeGroup parsing)
     /// 3. **Pass 1** — attribute-group and model-group definitions
-    /// 4. **Pass 2** — top-level elements, complex types, simple types, remaining attributes
-    /// 5. **Substitution-group construction** — direct + transitive membership map
-    /// 6. **List-type resolution** — three sub-passes to propagate `is_list`, `item_type`,
-    ///    and `item_facets` through the type graph and into inline declarations
+    /// 4. **Pass 2** — top-level elements, complex types, simple types
+    /// 5. Resolve simple types, including list items and union members.
+    /// 6. Resolve affiliations and type inheritance, then check component
+    ///    constraints that need the complete schema (§§3.2–3.17).
     pub fn from_schema_with_base_path(
         schema_doc: &Document,
         base_path: Option<&Path>,
     ) -> XmlResult<Self> {
-        // Public entry creates fresh composition state (visited paths +
-        // depth counter) and delegates to the internal variant. The
-        // state is what lets `xs:include` / `xs:import` chains detect
-        // cycles and enforce a nesting cap.
-        let mut state = CompositionState::new(base_path);
-        Self::from_schema_with_composition_state(schema_doc, base_path, &mut state)
+        Self::from_schema_with_options(schema_doc, base_path, XsdOptions::default())
     }
 
-    /// Internal entry used by `from_schema_with_base_path` and by
-    /// recursive composition. Threads the `CompositionState` so visited
-    /// paths and depth survive across nested `xs:include` / `xs:import`
-    /// calls.
-    pub(super) fn from_schema_with_composition_state(
+    /// Build a schema with datatype rules in effect before checking defaults.
+    /// The optional base path has the same meaning as in [Self::from_schema_with_base_path].
+    ///
+    /// ```
+    /// use uppsala::{parse, XsdOptions, XsdValidator};
+    /// let schema = parse("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+    ///     <xs:element name='url' type='xs:anyURI' default='a b'/></xs:schema>").unwrap();
+    /// let options = XsdOptions { lenient: true, ..Default::default() };
+    /// let validator = XsdValidator::from_schema_with_options(&schema, None, options).unwrap();
+    /// assert!(validator.validate(&parse("<url/>").unwrap()).is_empty());
+    /// ```
+    pub fn from_schema_with_options(
         schema_doc: &Document,
         base_path: Option<&Path>,
-        state: &mut CompositionState,
+        options: XsdOptions,
     ) -> XmlResult<Self> {
         let mut validator = XsdValidator {
             elements: HashMap::new(),
             types: HashMap::new(),
             global_attributes: HashMap::new(),
+            notations: Default::default(),
             attribute_groups: HashMap::new(),
             model_groups: HashMap::new(),
-            target_namespace: None,
-            block_default_extension: false,
-            block_default_restriction: false,
-            enforce_qname_length_facets: true,
+            identities: HashMap::new(),
+            enforce_qname_length_facets: options.enforce_qname_length_facets,
             substitution_groups: HashMap::new(),
-            lenient: false,
+            lenient: options.lenient,
+            elements_by_local: HashMap::new(),
+            types_by_local: HashMap::new(),
+            global_attrs_by_local: HashMap::new(),
+            subst_by_local: HashMap::new(),
+            inline_caches: Default::default(),
+            validation_threads: 0,
+            has_context_defaults: false,
         };
 
-        let schema_elem = schema_doc
-            .document_element()
-            .ok_or_else(|| XmlError::validation("Schema document has no root element"))?;
-
-        let root_elem = schema_doc
-            .element(schema_elem)
-            .ok_or_else(|| XmlError::validation("Schema document root is not an element"))?;
-
-        // W3C XSD Part 1 §3.1.2: a schema document's document element must be
-        // `{http://www.w3.org/2001/XMLSchema}schema`.
-        if !is_xs_element(root_elem) || root_elem.name.local_name != "schema" {
-            return Err(XmlError::validation(format!(
-                "Schema document element must be {{{XS_NAMESPACE}}}schema, found {{{}}}{}",
-                root_elem.name.namespace_uri.as_deref().unwrap_or(""),
-                root_elem.name.local_name
-            )));
-        }
-
-        // Get target namespace and elementFormDefault
-        validator.target_namespace = root_elem
-            .get_attribute("targetNamespace")
-            .map(|s| s.to_string());
-        let element_form_qualified =
-            root_elem.get_attribute("elementFormDefault") == Some("qualified");
-        // Parse blockDefault
-        if let Some(block_default) = root_elem.get_attribute("blockDefault") {
-            for token in block_default.split_whitespace() {
-                match token {
-                    "extension" => validator.block_default_extension = true,
-                    "restriction" => validator.block_default_restriction = true,
-                    "#all" => {
-                        validator.block_default_extension = true;
-                        validator.block_default_restriction = true;
-                    }
-                    _ => {}
+        let schema_elem = super::composition::schema_root(schema_doc)?;
+        super::representation::check_document(schema_doc, schema_elem, None)?;
+        let mut state = CompositionState::default();
+        let mut root = SchemaSource::new(schema_doc, None, &[]);
+        let redefines = match base_path {
+            Some(path) => process_schema_composition(&root, path, &mut state, 0)?,
+            None => {
+                if schema_doc.children_iter(schema_elem).any(|id| {
+                    schema_doc
+                        .element(id)
+                        .is_some_and(|e| is_xs_element(e) && e.name.local_name == "redefine")
+                        && super::composition::has_replacements(schema_doc, id)
+                }) {
+                    return Err(crate::error::XmlError::validation(
+                        "A nonempty xs:redefine requires a schema base path",
+                    ));
                 }
+                Vec::new()
             }
-        }
-
-        // Determine the effective namespace for local element declarations:
-        // If elementFormDefault="qualified", local elements inherit the target namespace.
-        let local_elem_ns = if element_form_qualified {
-            validator.target_namespace.clone()
-        } else {
-            None
         };
+        state.check_originals(schema_doc)?;
+        root.redefines = &redefines;
+        let mut sources: Vec<_> = state
+            .documents
+            .iter()
+            .map(|module| SchemaSource::new(&module.doc, module.target.clone(), &module.redefines))
+            .collect();
+        sources.push(root);
 
-        // Pass 0: Process xs:include and xs:redefine to merge external schema declarations
-        if base_path.is_some() {
-            process_schema_composition(schema_doc, schema_elem, &mut validator, base_path, state)?;
-        }
-
-        // Pass 0.5: Parse global attribute declarations first, since attributeGroup
-        // definitions may reference them via <attribute ref="..."/>.
-        for child in schema_doc.children(schema_elem) {
-            if let Some(NodeKind::Element(elem)) = schema_doc.node_kind(child) {
-                if !is_xs_element(elem) {
-                    continue;
-                }
-                if elem.name.local_name == "attribute" {
-                    if let Some(attr_elem) = schema_doc.element(child) {
-                        if let Some(name) = attr_elem.get_attribute("name") {
-                            let type_ref = if let Some(type_attr) = attr_elem.get_attribute("type")
-                            {
-                                resolve_type_name(schema_doc, child, type_attr, "type")?
-                            } else {
-                                // Check for inline simpleType child
-                                let mut inline_type = None;
-                                for gc in schema_doc.children(child) {
-                                    if let Some(NodeKind::Element(ge)) = schema_doc.node_kind(gc) {
-                                        if is_xs_element(ge) && ge.name.local_name == "simpleType" {
-                                            let td = parse_simple_type(schema_doc, gc)?;
-                                            inline_type = Some(TypeRef::Inline(Box::new(td)));
-                                        }
-                                    }
-                                }
-                                inline_type.unwrap_or(TypeRef::BuiltIn(BuiltInType::String))
-                            };
-                            let required = attr_elem.get_attribute("use") == Some("required");
-                            let default = attr_elem.get_attribute("default").map(|s| s.to_string());
-                            let decl = AttributeDecl {
-                                name: name.to_string(),
-                                namespace: validator.target_namespace.clone(),
-                                type_ref,
-                                required,
-                                default,
-                                prohibited: false,
-                                is_ref: false,
-                                qualified: true,
-                            };
-                            let key = (validator.target_namespace.clone(), name.to_string());
-                            validator.global_attributes.insert(key, decl);
-                        }
+        // A group can depend on globals in the including document or a
+        // later sibling. Complete each pass across the whole composition.
+        for source in &sources {
+            for child in source.doc.children_iter(source.root) {
+                if source
+                    .doc
+                    .element(child)
+                    .is_some_and(|e| is_xs_element(e) && e.name.local_name == "attribute")
+                {
+                    let mut decl = parse_attribute_decl(source.doc, child, &source.target)?;
+                    decl.namespace = source.target.clone();
+                    decl.qualified = true;
+                    if source.chameleon {
+                        super::composition::chameleon_fixup_attribute_decls(
+                            std::slice::from_mut(&mut decl),
+                            &source.target,
+                        );
                     }
+                    let key = (decl.namespace.clone(), decl.name.clone());
+                    insert_component(&mut validator.global_attributes, key, decl)?;
                 }
             }
         }
+        super::attribute_groups::build_attribute_groups(&sources, &mut validator)?;
+        super::model_groups::build_model_groups(&sources, &mut validator)?;
+        let mut next_id = 0;
+        for module in &sources {
+            validator.parse_declarations(module)?;
+            super::composition::redefine_types(module, &mut validator, &mut next_id)?;
+        }
+        drop(sources);
+        drop(state);
 
-        // Pass 1: Parse attribute group and model group definitions
-        // (both needed by complexType parsing in Pass 2)
-        for child in schema_doc.children(schema_elem) {
-            if let Some(NodeKind::Element(elem)) = schema_doc.node_kind(child) {
-                if !is_xs_element(elem) {
-                    continue;
-                }
-                if elem.name.local_name == "attributeGroup" {
-                    if let Some(ag_elem) = schema_doc.element(child) {
-                        if let Some(name) = ag_elem.get_attribute("name") {
-                            let key = (validator.target_namespace.clone(), name.to_string());
-                            // Top-level attribute-group names are unique within
-                            // a schema namespace. Reject duplicates before
-                            // parsing the replacement body so a later duplicate
-                            // cannot clone or expand the earlier definition.
-                            if validator.attribute_groups.contains_key(&key) {
-                                return Err(XmlError::validation(format!(
-                                    "Duplicate attributeGroup definition: {}",
-                                    name
-                                )));
-                            }
-                            let ag_def = parse_attribute_group_def(
-                                schema_doc,
-                                child,
-                                &validator.target_namespace,
-                                &validator.global_attributes,
-                                &validator.attribute_groups,
-                            )?;
-                            validator.attribute_groups.insert(key, ag_def);
-                        }
-                    }
-                }
-                if elem.name.local_name == "group" {
-                    if let Some(g_elem) = schema_doc.element(child) {
-                        if let Some(name) = g_elem.get_attribute("name") {
-                            let key = (validator.target_namespace.clone(), name.to_string());
-                            // Top-level model-group names are unique within a
-                            // schema namespace. Fuzzing found that overwriting a
-                            // group after parsing refs to the previous version
-                            // could amplify Particle clones before the final map
-                            // insert. Fail closed before parsing the duplicate.
-                            if validator.model_groups.contains_key(&key) {
-                                return Err(XmlError::validation(format!(
-                                    "Duplicate model group definition: {}",
-                                    name
-                                )));
-                            }
-                            let mg_def = parse_model_group_def(
-                                schema_doc,
-                                child,
-                                &local_elem_ns,
-                                &validator.target_namespace,
-                                &validator.attribute_groups,
-                                &validator.model_groups,
-                                validator.block_default_extension,
-                                validator.block_default_restriction,
-                            )?;
-                            validator.model_groups.insert(key, mg_def);
-                        }
-                    }
-                }
+        // Simple-type resolution (run once on the fully composed top-level
+        // schema so partial included/redefined modules can reference parent
+        // or sibling types and chameleon fixups run first):
+        //   1. Resolve all named simpleType `base_type_ref` and `item_type_ref`
+        //      chains across namespaces, inheriting base types, facets, and
+        //      list metadata, and rejecting cycles or unresolved references.
+        //   2. Resolve all inline simpleTypes in global elements, global
+        //      attributes, attribute groups, model groups, and complex types.
+        let named_simple_meta = resolve_named_simple_types(&mut validator.types)?;
+
+        for elem_decl in validator.elements.values_mut() {
+            resolve_inline_simple_types_in_type_ref(&mut elem_decl.type_ref, &named_simple_meta)?;
+            for alt in &mut elem_decl.alternatives {
+                resolve_inline_simple_types_in_type_ref(&mut alt.ty, &named_simple_meta)?;
             }
         }
 
+        for attr_decl in validator.global_attributes.values_mut() {
+            resolve_inline_simple_types_in_type_ref(&mut attr_decl.type_ref, &named_simple_meta)?;
+        }
+
+        for ag in validator.attribute_groups.values_mut() {
+            resolve_inline_simple_types_in_attributes(&mut ag.attributes, &named_simple_meta)?;
+        }
+
+        for mg in validator.model_groups.values_mut() {
+            resolve_inline_simple_types_in_content_model(&mut mg.content, &named_simple_meta)?;
+        }
+
+        for td in validator.types.values_mut() {
+            if let TypeDef::Complex(ct) = td {
+                resolve_inline_simple_types_in_attributes(&mut ct.attributes, &named_simple_meta)?;
+                resolve_inline_simple_types_in_content_model(&mut ct.content, &named_simple_meta)?;
+            }
+        }
+
+        // Precompute per-complex-type inheritance caches and zero-alloc
+        // local-name lookup indices once for the compiled schema.
+        validator.resolve_substitution_groups()?;
+        validator.finalize_validation_caches(schema_doc)?;
+        validator.check_substitutions()?;
+        validator.check_components(schema_doc, schema_elem)?;
+
+        Ok(validator)
+    }
+
+    fn parse_declarations(&mut self, source: &SchemaSource<'_>) -> XmlResult<()> {
+        let schema_doc = source.doc;
         // Pass 2: Process all other top-level children
-        for child in schema_doc.children(schema_elem) {
+        for child in schema_doc.children(source.root) {
             if let Some(NodeKind::Element(elem)) = schema_doc.node_kind(child) {
                 if !is_xs_element(elem) {
                     continue;
@@ -373,89 +445,77 @@ impl XsdValidator {
                 let local = &elem.name.local_name;
 
                 match &**local {
+                    "notation" => {
+                        let name = elem
+                            .schema_attribute("name")
+                            .expect("checked notation name");
+                        if !self
+                            .notations
+                            .insert((source.target.clone(), name.to_owned()))
+                        {
+                            return Err(crate::error::XmlError::validation(format!(
+                                "Duplicate notation declaration '{name}'"
+                            )));
+                        }
+                    }
                     "element" => {
-                        let decl = parse_element_decl(
+                        let mut decl = parse_element_decl(
                             schema_doc,
                             child,
-                            &validator.target_namespace,
-                            &local_elem_ns,
-                            &validator.target_namespace,
-                            &validator.attribute_groups,
-                            &validator.model_groups,
-                            validator.block_default_extension,
-                            validator.block_default_restriction,
+                            &source.target,
+                            &source.local,
+                            &source.target,
+                            &self.attribute_groups,
+                            &self.model_groups,
+                            source.block_extension,
+                            source.block_restriction,
                         )?;
-                        let key = (validator.target_namespace.clone(), decl.name.clone());
-                        validator.elements.insert(key, decl);
+                        if source.chameleon {
+                            super::composition::chameleon_fixup_element_decl(
+                                &mut decl,
+                                &source.target,
+                            );
+                        }
+                        let key = (source.target.clone(), decl.name.clone());
+                        insert_component(&mut self.elements, key, decl)?;
                     }
                     "complexType" => {
-                        let type_def = parse_complex_type(
+                        let mut type_def = parse_complex_type(
                             schema_doc,
                             child,
-                            &local_elem_ns,
-                            &validator.target_namespace,
-                            &validator.target_namespace,
-                            &validator.attribute_groups,
-                            &validator.model_groups,
-                            validator.block_default_extension,
-                            validator.block_default_restriction,
+                            &source.local,
+                            &source.target,
+                            &source.target,
+                            &self.attribute_groups,
+                            &self.model_groups,
+                            source.block_extension,
+                            source.block_restriction,
                         )?;
+                        if source.chameleon {
+                            super::composition::chameleon_fixup_type_def(
+                                &mut type_def,
+                                &source.target,
+                            );
+                        }
                         if let TypeDef::Complex(ref ct) = type_def {
                             if let Some(name) = &ct.name {
-                                let key = (validator.target_namespace.clone(), name.clone());
-                                validator.types.insert(key, type_def);
+                                let key = (source.target.clone(), name.clone());
+                                insert_component(&mut self.types, key, type_def)?;
                             }
                         }
                     }
                     "simpleType" => {
-                        let type_def = parse_simple_type(schema_doc, child)?;
+                        let mut type_def = parse_simple_type(schema_doc, child)?;
+                        if source.chameleon {
+                            super::composition::chameleon_fixup_type_def(
+                                &mut type_def,
+                                &source.target,
+                            );
+                        }
                         if let TypeDef::Simple(ref st) = type_def {
                             if let Some(name) = &st.name {
-                                let key = (validator.target_namespace.clone(), name.clone());
-                                validator.types.insert(key, type_def);
-                            }
-                        }
-                    }
-                    "attribute" => {
-                        // Parse global attribute declarations
-                        if let Some(attr_elem) = schema_doc.element(child) {
-                            if let Some(name) = attr_elem.get_attribute("name") {
-                                let type_ref = if let Some(type_attr) =
-                                    attr_elem.get_attribute("type")
-                                {
-                                    resolve_type_name(schema_doc, child, type_attr, "type")?
-                                } else {
-                                    // Check for inline simpleType child
-                                    let mut inline_type = None;
-                                    for gc in schema_doc.children(child) {
-                                        if let Some(NodeKind::Element(ge)) =
-                                            schema_doc.node_kind(gc)
-                                        {
-                                            if is_xs_element(ge)
-                                                && ge.name.local_name == "simpleType"
-                                            {
-                                                let td = parse_simple_type(schema_doc, gc)?;
-                                                inline_type = Some(TypeRef::Inline(Box::new(td)));
-                                            }
-                                        }
-                                    }
-                                    inline_type.unwrap_or(TypeRef::BuiltIn(BuiltInType::String))
-                                };
-                                let required = attr_elem.get_attribute("use") == Some("required");
-                                let default =
-                                    attr_elem.get_attribute("default").map(|s| s.to_string());
-                                let decl = AttributeDecl {
-                                    name: name.to_string(),
-                                    namespace: validator.target_namespace.clone(),
-                                    type_ref,
-                                    required,
-                                    default,
-                                    prohibited: false,
-                                    is_ref: false,
-                                    qualified: true,
-                                };
-                                let key = (validator.target_namespace.clone(), name.to_string());
-                                validator.global_attributes.insert(key, decl);
+                                let key = (source.target.clone(), name.clone());
+                                insert_component(&mut self.types, key, type_def)?;
                             }
                         }
                     }
@@ -466,95 +526,6 @@ impl XsdValidator {
             }
         }
 
-        // Build substitution group map from element declarations.
-        // First, collect direct memberships: member -> head.
-        let mut direct_head: HashMap<(Option<String>, String), (Option<String>, String)> =
-            HashMap::new();
-        for (key, decl) in &validator.elements {
-            if let Some(ref sg_head) = decl.substitution_group {
-                direct_head.insert(key.clone(), sg_head.clone());
-            }
-        }
-        // Build transitive map: for each element that is a substitution group head,
-        // collect all (direct and transitive) members.
-        // An element E is a member of head H if:
-        //   - E.substitutionGroup == H (direct), or
-        //   - E.substitutionGroup == M where M is a member of H (transitive)
-        for member_key in direct_head.keys() {
-            // Walk up the chain from member to find all heads
-            let mut current = member_key.clone();
-            let mut chain = vec![member_key.clone()];
-            while let Some(head) = direct_head.get(&current) {
-                // Add member_key as a member of head
-                validator
-                    .substitution_groups
-                    .entry(head.clone())
-                    .or_default()
-                    .push(member_key.clone());
-                current = head.clone();
-                // Prevent infinite loops
-                if chain.contains(&current) {
-                    break;
-                }
-                chain.push(current.clone());
-            }
-        }
-        // Deduplicate members
-        for members in validator.substitution_groups.values_mut() {
-            members.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-            members.dedup();
-        }
-        debug_log!("substitution_groups: {:?}", validator.substitution_groups);
-
-        // Simple-type resolution (run once on the fully composed top-level
-        // schema so partial included/redefined modules can reference parent
-        // or sibling types and chameleon fixups run first):
-        //   1. Resolve all named simpleType `base_type_ref` and `item_type_ref`
-        //      chains across namespaces, inheriting base types, facets, and
-        //      list metadata, and rejecting cycles or unresolved references.
-        //   2. Resolve all inline simpleTypes in global elements, global
-        //      attributes, attribute groups, model groups, and complex types.
-        if state.depth == 0 {
-            resolve_named_simple_types(&mut validator.types)?;
-
-            let named_simple_meta = collect_simple_type_meta(&validator.types);
-
-            for elem_decl in validator.elements.values_mut() {
-                resolve_inline_simple_types_in_type_ref(
-                    &mut elem_decl.type_ref,
-                    &named_simple_meta,
-                )?;
-            }
-
-            for attr_decl in validator.global_attributes.values_mut() {
-                resolve_inline_simple_types_in_type_ref(
-                    &mut attr_decl.type_ref,
-                    &named_simple_meta,
-                )?;
-            }
-
-            for ag in validator.attribute_groups.values_mut() {
-                resolve_inline_simple_types_in_attributes(&mut ag.attributes, &named_simple_meta)?;
-            }
-
-            for mg in validator.model_groups.values_mut() {
-                resolve_inline_simple_types_in_content_model(&mut mg.content, &named_simple_meta)?;
-            }
-
-            for td in validator.types.values_mut() {
-                if let TypeDef::Complex(ct) = td {
-                    resolve_inline_simple_types_in_attributes(
-                        &mut ct.attributes,
-                        &named_simple_meta,
-                    )?;
-                    resolve_inline_simple_types_in_content_model(
-                        &mut ct.content,
-                        &named_simple_meta,
-                    )?;
-                }
-            }
-        }
-
-        Ok(validator)
+        Ok(())
     }
 }

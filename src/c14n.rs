@@ -2365,14 +2365,14 @@ where
             } else {
                 t.namespaces[ns_id as usize].as_ref()
             };
-            let a_raw = a.raw_name_in(input, owned);
+            let a_raw = a.raw_name_in(input, owned, t.edit_str());
             let a_colon = a.colon_off();
             let a_local = if a_colon == ATTR_COLON_NONE {
                 a_raw
             } else {
                 &a_raw[a_colon as usize + 1..]
             };
-            let a_val = a.value_str(input, owned);
+            let a_val = a.value_str(input, owned, t.edit_str());
             let a_pfx = if ns_id != NS_NONE {
                 if ns_uri == XML_NS {
                     if is_root {
@@ -2429,14 +2429,14 @@ where
                 } else {
                     t.namespaces[ns_id as usize].as_ref()
                 };
-                let a_raw = a.raw_name_in(input, owned);
+                let a_raw = a.raw_name_in(input, owned, t.edit_str());
                 let a_colon = a.colon_off();
                 let a_local = if a_colon == ATTR_COLON_NONE {
                     a_raw
                 } else {
                     &a_raw[a_colon as usize + 1..]
                 };
-                let a_val = a.value_str(input, owned);
+                let a_val = a.value_str(input, owned, t.edit_str());
                 let a_pfx = if ns_id != NS_NONE {
                     if ns_uri == XML_NS {
                         if is_root {
@@ -3278,6 +3278,31 @@ mod tests {
             })
             .unwrap();
         (String::from_utf8(out).unwrap(), res)
+    }
+
+    #[test]
+    fn canonicalize_compact_edits_before_and_after_import() {
+        let mut src = crate::parse("<item original='old'/>").unwrap();
+        let item = src.document_element().unwrap();
+        src.set_attribute_compact(item, "original", None, None, "<new>")
+            .unwrap();
+        let expected_single = r#"<item original="&lt;new>"></item>"#;
+        assert_eq!(c14n_string(&src, &default_opts()).0, expected_single);
+
+        src.set_attribute_compact(item, "added", None, None, "A&B")
+            .unwrap();
+        let expected_item = r#"<item added="A&amp;B" original="&lt;new>"></item>"#;
+        assert_eq!(c14n_string(&src, &default_opts()).0, expected_item);
+        let mut dst = crate::parse("<outer/>").unwrap();
+        let outer = dst.document_element().unwrap();
+        dst.import_subtree_with_ns(&src, item, true, Some(outer))
+            .unwrap();
+        src.remove_attribute_compact(item, "added", None).unwrap();
+        assert_eq!(
+            c14n_string(&dst, &default_opts()).0,
+            format!("<outer>{expected_item}</outer>")
+        );
+        assert_eq!(c14n_string(&src, &default_opts()).0, expected_single);
     }
 
     // -------------------------------------------------------------------------

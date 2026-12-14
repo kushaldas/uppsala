@@ -800,3 +800,97 @@ fn xpath_with_namespace_prefix() {
     assert_eq!(nodes.len(), 1);
     assert_eq!(doc.text_content_deep(nodes[0]), "hello");
 }
+
+/// XPath 1.0 §3.4 compares sets existentially except for whole-set
+/// conversion to a boolean. Negation and inequality can disagree.
+#[test]
+fn equality_and_inequality_quantify_over_the_same_node_pairs() {
+    let xml = "<r><a>1</a><a>2</a><b>1</b></r>";
+    for expr in [
+        "a = b",
+        "a != b",
+        "1 != a",
+        "a != '1'",
+        "absent = false()",
+        "a = true()",
+    ] {
+        assert!(parse_and_eval(xml, expr).to_boolean(), "{expr}");
+    }
+    for expr in [
+        "absent != '1'",
+        "1 != absent",
+        "not(a = b)",
+        "a != true()",
+        "absent != false()",
+    ] {
+        assert!(!parse_and_eval(xml, expr).to_boolean(), "{expr}");
+    }
+}
+
+#[test]
+fn review_r19_number_grammar() {
+    for text in ["INF", "+1", "1E1", "\u{a0}1", "1.2.3", "-"] {
+        let xml = format!("<r><n>{text}</n></r>");
+        for expr in ["number(n)", "number()", "sum(n)", "n + 0"] {
+            assert!(
+                matches!(parse_and_eval(&xml, expr), XPathValue::Number(n) if n.is_nan()),
+                "{expr} with {text}"
+            );
+        }
+    }
+    let xml = "<r><n>INF</n></r>";
+    for expr in [
+        "n != 1 div 0",
+        "1 div 0 = 1 div 0",
+        "number(' -.5 ') = -0.5",
+        "number('1.') = 1",
+    ] {
+        assert!(parse_and_eval(xml, expr).to_boolean(), "{expr}");
+    }
+}
+
+#[test]
+fn review_r19_node_pairs_and_boolean_conversion() {
+    let xml = "<r><a>0</a><a>10</a><b>2</b><c>01</c><d>1</d></r>";
+    for expr in [
+        "a > b",
+        "b < a",
+        "a >= '10'",
+        "10 <= a",
+        "c != d",
+        "c = 1",
+        "not(missing >= 0)",
+        "missing < true()",
+        "false() < a",
+        "not(a > true())",
+    ] {
+        assert!(parse_and_eval(xml, expr).to_boolean(), "{expr}");
+    }
+}
+
+#[test]
+fn review_r19_xml_separators() {
+    for sep in ['\u{a0}', '\u{2003}'] {
+        let xml = format!("<r><a>x{sep}y</a><n xml:id='x'/><n xml:id='y'/></r>");
+        assert!(parse_and_eval(&xml, "normalize-space(a) = a and count(id(a)) = 0").to_boolean());
+    }
+}
+
+#[test]
+fn review_r19_id_tokenizes_each_node_in_a_set() {
+    let xml = "<r><a>x\u{a0}y</a><a>z</a><n xml:id='x'/><n xml:id='y'/><n xml:id='z'/></r>";
+    assert!(parse_and_eval(xml, "count(id(a)) = 1").to_boolean());
+}
+
+#[test]
+fn public_xpath_grouped_operators_keep_xpath_one_conversions() {
+    for expr in [
+        "true() and (false() or (true()))",
+        "6 div (1 + 2) = 2 and 5 mod (2) = 1",
+        "9007199254740992 = 9007199254740993",
+        "not('a' < 'b') and '10' > '2'",
+        "not(number(@n) = 100) and not(@n + 1 = 101)",
+    ] {
+        assert!(parse_and_eval("<r n='1E2'/>", expr).to_boolean(), "{expr}");
+    }
+}

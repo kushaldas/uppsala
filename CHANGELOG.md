@@ -7,6 +7,153 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `XsdValidator::from_schema_with_options` and `XsdOptions` to configure
+  anyURI leniency and QName length checks before validating schema defaults
+  and fixed values. The same settings apply to instance validation.
+- Support XSD union types, inherited attributes and a subset of XPath
+  expressions for type alternatives and complex-type assertions.
+- Add `Document::set_attribute_compact` and
+  `Document::remove_attribute_compact` so unnamespaced attribute updates and
+  removals stay in compact storage without promoting large parsed documents to
+  `Mutable`. Source positions of other nodes are preserved, and repeated edits
+  keep storage bounded: replaced values reuse their own bytes, and abandoned
+  bytes and attribute slots are compacted once they dominate and before
+  compact overflow is reported. Compaction never moves an attribute range
+  past the packed start limit, and empty values and empty imported nodes
+  (comments, CDATA sections, attribute values) never point into storage that
+  a later edit can reclaim.
+- Add `CompactImportCache`, `Document::import_subtree_with_ns_cached`,
+  `Document::reserve_for_compact_imports`, and
+  `Document::compact_import_size_hint` for bulk compact subtree imports with
+  cached namespace interning and single-allocation reservation. The cache
+  mirrors the destination's namespace table, so repeated and previously
+  unseen namespace URIs are both interned without scanning it, and it rebinds
+  itself when reused with another destination document.
+- Add `Document::write_node_standalone_to_writer` to stream standalone node
+  serialization into any `std::io::Write` sink in bounded chunks, including
+  the root start tag and inherited namespace declarations, which are escaped
+  piecewise rather than buffered whole.
+
+### Changed
+
+- Report a validation error when nested element assessments and model groups
+  exceed a combined depth of 128, including in programmatically built trees.
+- Resolve model group references across included schemas. Reuse resolved
+  attribute groups while preserving wildcard order in cycles.
+- Check XSD declaration syntax, default and fixed values, derivation cycles,
+  substitution groups and identity references during schema construction.
+  Report unsupported open content, `xs:override`, `notQName` exclusions,
+  simple-type assertion facets and `explicitTimezone` as errors.
+- Resolve XSD attributes, wildcards, and particles at schema build time.
+  Lookup tables index expanded names and share the original definitions.
+  Each validation can start up to four workers for its first large run of
+  siblings. Errors retain their serial order.
+- Include the original XML span and live attribute edits in whole-root
+  compact import estimates, even after appending a subtree. Reuse processing
+  instruction data already copied during bulk imports.
+  Repacking attribute slots leaves the string arena in place when only
+  slots need reclaiming.
+- Borrow imported and edited strings during namespace repair. Byte output
+  writes directly into the caller's vector on the fallback path.
+- Build XSD complex-type caches iteratively in dependency order and share
+  inherited attributes and particles with the base type, so a long derivation
+  chain neither overflows the stack nor retains quadratic copies. Each cache
+  holds one attribute use per expanded name (attribute groups may contribute
+  the same attribute twice), and caches of inline types that hold content
+  particles are owned by the validator, so an inline type extending the named
+  type that contains it cannot form a reference cycle.
+- Return `Cow<str>` from XSD whitespace normalization and scan
+  `xs:base64Binary` / `xs:hexBinary` values without allocating.
+- Serialize large compact non-indented elements in
+  `Document::write_node_standalone_bytes` on up to 4 threads, in bounded waves
+  that produce byte-identical output without holding a second full copy of the
+  document. Both standalone serializers reuse workers across waves, fit
+  unescaped text by its byte count and replay oversized children in order.
+- Check the sibling count before considering parallel serialization and query
+  OS parallelism once per process, so serializing many small subtrees of a
+  large document pays no per-call overhead.
+- Skip redundant namespace-repair and node-counting walks when importing a
+  self-contained compact root, and count only live attribute records before
+  rejecting an import at the attribute arena limit.
+
+### Fixed
+
+- Apply simple-content restriction facets to instance and schema values.
+  Reject unsupported inline simple types in these restrictions.
+- Compare assessed nodes by value in assertion equality tests. Preserve
+  scalar union whitespace and account for timezones in identity keys.
+- Enforce complex type derivation prohibitions and check inherited particles
+  for ambiguity. Reject conflicting attribute uses from distinct groups.
+- Enforce occurrence ranges, wildcard precedence and identity constraints.
+  Check ID and IDREF bindings across the entire document, including
+  siblings validated by different workers.
+- Limit ASCII character references to text and attribute values. XML names,
+  comments, CDATA and processing instructions retain their UTF-8 content.
+- Reject nonzero padding bits and non-XML whitespace in `xs:base64Binary`.
+  Reject embedded whitespace in `xs:hexBinary` and apply the W3C issue 4052
+  correction to the bundled test expectation (ADR 0023).
+- Reject `xsi:nil="true"` on elements with fixed values. Check type
+  derivation and keep declaration constraints when applying `xsi:type`.
+- Preserve inherited children in attribute-only extensions. Allow empty
+  repetitions of nullable sequences and leave extension elements for
+  the next particle when an optional repetition has no match.
+- Enforce the minimum count for a selected wildcard in a choice.
+- Resolve `xsi:type` by expanded name, including across long derivation
+  chains. Preserve choices and sequence occurrence limits in extensions.
+- Enforce required choice counts even when the input ends early or a
+  disabled alternative has `minOccurs="0"`.
+- Check attributes on simple and nilled elements. Treat `p:xmlns` as an
+  ordinary qualified attribute when checking declarations and wildcards.
+- Match explicitly declared attributes such as `p:xmlns` and
+  `xsi:schemaLocation` against their schema declarations before applying the
+  namespace-declaration and `xsi:*` exemptions, so required presence and
+  datatype are enforced.
+- Preserve the effective default namespace when standalone serialization
+  needs to repair a fragment's root declarations. Both byte output and
+  streaming output use the same namespace plan.
+- Honor `xs:complexContent/@mixed` when validating inherited particles, and
+  skip choice alternatives with `maxOccurs="0"` when matching children.
+- Accept `xsi:type` overrides that restrict `xs:NMTOKENS`, `xs:IDREFS`, or
+  `xs:ENTITIES`. Reject any `xsi:nil` attribute, whatever its value, on an
+  element that is not nillable.
+- Compare element `fixed` values in the value space of the declared type
+  after whitespace normalization, so `+1` matches `fixed="1"` on an
+  `xs:integer`. Compare `xs:duration` by calendar months and exact elapsed
+  seconds. Reject child elements in fixed mixed content, even when the
+  text matches.
+- Inherit mixed content in extensions that add no particles. Treat a
+  `complexContent` restriction with no model group as empty content.
+- Accept a run of matching children as several repetitions of a choice when
+  that is needed to reach the choice's `minOccurs`.
+- Keep the validation worker budget available to descendants of choices,
+  `xs:all` groups, and wildcards that are validated serially.
+- Write small children in chunks when streaming serialization cannot start
+  any worker, rather than issuing one write per child.
+- Honor local `xs:all` and `xs:group` models in `complexContent` restrictions
+  and extensions. An optional `xs:all` can be absent, but its required
+  members must appear when the group is present. Preserve group reference
+  occurrence bounds through `xs:redefine`.
+- Give an element with no content its declared `fixed` value and validate
+  that value against the effective type, including an `xsi:type` override.
+- Compare `fixed` values only after each side's whitespace normalization,
+  and compare `xs:QName` values, including list items, by expanded name
+  using the schema's and the instance's own namespace bindings. Validate
+  supplied fixed QNames using the schema declaration's bindings.
+- Reject whitespace-only text in non-mixed empty complex content, including
+  attribute-only extensions of empty types. Comments and processing
+  instructions remain allowed.
+- Split a run of matching children over any feasible number of choice
+  repetitions, so four children satisfy a twice-required choice whose
+  alternative occurs two or three times.
+- Check compact imports against the highest attribute range start they
+  need, not the total slot count, and never fall back to mutable storage
+  for a subtree without attributes.
+- Reuse one job buffer across the runs of a repeated sequence. Dispatch
+  long sequences and repeating choices in bounded batches while preserving
+  sibling error order.
+
 ## [0.12.2] - 2026-12-05
 
 ### Added

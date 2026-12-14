@@ -2883,7 +2883,7 @@ pub mod fuzz_exports {
     /// contains an injectable byte, independent of the SSE2/scalar comparison.
     pub fn escape_to_string(s: &str, is_attr: bool) -> String {
         let mut out = String::new();
-        let _ = crate::writer::write_escaped_run_dyn(&mut out, s, is_attr);
+        let _ = crate::writer::write_escaped_run_dyn(&mut out, s, is_attr, false);
         out
     }
 }

@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 
-use crate::dom::{Document, NodeId, NodeKind};
+use crate::dom::{Document, NodeId, NodeKindTag};
 
 /// The XML namespace URI (`http://www.w3.org/XML/1998/namespace`),
 /// bound to the `xml` prefix by definition.
@@ -195,12 +195,19 @@ impl<'a> Default for NamespaceResolver<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RESOLVER_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Build a `NamespaceResolver` from a document by walking from a node up to
 /// the root, collecting all in-scope namespace declarations.
 pub fn build_resolver_for_node<'a>(
     doc: &'a Document<'a>,
     node_id: NodeId,
 ) -> NamespaceResolver<'a> {
+    #[cfg(test)]
+    RESOLVER_BUILDS.set(RESOLVER_BUILDS.get() + 1);
     let mut resolver = NamespaceResolver::new();
 
     // Collect ancestor chain (from root down to the node)
@@ -214,11 +221,11 @@ pub fn build_resolver_for_node<'a>(
 
     // Walk from root to node, pushing scopes
     for &id in &chain {
-        if let Some(NodeKind::Element(elem)) = doc.node_kind(id) {
+        if doc.node_kind_tag_of(id) == Some(NodeKindTag::Element) {
             resolver.push_scope();
-            for (prefix, uri) in &elem.namespace_declarations {
-                resolver.declare(prefix.clone(), uri.clone());
-            }
+            doc.for_each_ns_decl(id, |prefix, uri| {
+                resolver.declare(Cow::Borrowed(prefix), Cow::Borrowed(uri));
+            });
         }
     }
 

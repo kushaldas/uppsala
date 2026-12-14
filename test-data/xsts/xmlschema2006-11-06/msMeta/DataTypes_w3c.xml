@@ -27958,8 +27958,10 @@
 </schemaTest>
 <instanceTest name="hexBinary003_2069.v">
 <instanceDocument xlink:href="../msData/datatypes/hexBinary003.xml"/>
-<expected validity="valid"/>
-<current bugzilla="http://www.w3.org/Bugs/Public/show_bug.cgi?id=4052" status="queried" date="2006-12-22"/>
+<!-- W3C issue 4052, resolved 2008-11-03. See Uppsala ADR 0023. -->
+<expected validity="invalid"/>
+<current bugzilla="https://www.w3.org/Bugs/Public/show_bug.cgi?id=4052" status="accepted" date="2008-11-03"/>
+<prior bugzilla="http://www.w3.org/Bugs/Public/show_bug.cgi?id=4052" status="queried" date="2006-12-22"/>
 <prior status="accepted" date="2006-07-16"/>
 </instanceTest>
 </testGroup>

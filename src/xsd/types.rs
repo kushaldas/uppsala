@@ -7,15 +7,17 @@
 //! These types are used throughout the XSD validation pipeline — from schema
 //! parsing (builder/parser) through validation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
-use super::wildcard::{
-    intersect_namespace_constraints, stricter_process_contents, union_namespace_constraints,
-};
+use super::wildcard::{intersect_namespace_constraints, wildcard_allows_namespace};
 
 /// Type alias for substitution group maps: head element key -> vec of member element keys.
 pub(super) type SubstitutionGroupMap =
     HashMap<(Option<String>, String), Vec<(Option<String>, String)>>;
+
+/// Index full names only. Definitions remain in their original maps.
+pub(super) type LocalNameIndex = HashMap<String, Vec<QNameKey>>;
 
 /// An XSD validator that holds a compiled schema and validates documents against it.
 ///
@@ -28,18 +30,16 @@ pub struct XsdValidator {
     pub(super) elements: HashMap<(Option<String>, String), ElementDecl>,
     /// Named type definitions: (namespace_uri, local_name) -> TypeDef
     pub(super) types: HashMap<(Option<String>, String), TypeDef>,
+    /// Expanded names of notation declarations across the composed schema.
+    pub(super) notations: HashSet<QNameKey>,
     /// Global attribute declarations: (namespace_uri, local_name) -> AttributeDecl
     pub(super) global_attributes: HashMap<(Option<String>, String), AttributeDecl>,
     /// Attribute group definitions: (namespace_uri, local_name) -> AttributeGroupDef
     pub(super) attribute_groups: HashMap<(Option<String>, String), AttributeGroupDef>,
     /// Model group definitions: (namespace_uri, local_name) -> ModelGroupDef
     pub(super) model_groups: HashMap<(Option<String>, String), ModelGroupDef>,
-    /// Target namespace of the schema.
-    pub(super) target_namespace: Option<String>,
-    /// Schema-level blockDefault for extension.
-    pub(super) block_default_extension: bool,
-    /// Schema-level blockDefault for restriction.
-    pub(super) block_default_restriction: bool,
+    /// Shared definitions for xs:key, xs:unique and xs:keyref references.
+    pub(super) identities: HashMap<QNameKey, IdentityConstraint>,
     /// Whether to enforce length/minLength/maxLength facets on QName and NOTATION types.
     /// NIST tests expect these to be ignored (Bug #4009), MS tests expect enforcement.
     /// Default: true (enforce).
@@ -52,27 +52,55 @@ pub struct XsdValidator {
     /// accepts values containing spaces). Default `false` (strict, spec-faithful).
     /// See [`XsdValidator::set_lenient`].
     pub(super) lenient: bool,
+    /// Pre-indexed zero-allocation lookup tables populated once at the end of
+    /// schema construction (`state.depth == 0`).
+    pub(super) elements_by_local: LocalNameIndex,
+    pub(super) types_by_local: LocalNameIndex,
+    pub(super) global_attrs_by_local: LocalNameIndex,
+    pub(super) subst_by_local: LocalNameIndex,
+    /// Validation caches of inline complex types whose cache holds content
+    /// particles, keyed by the address of the type definition. Owned here
+    /// rather than by the type so the particles (which own inline types) can
+    /// never form a reference cycle with the type they are cached for.
+    pub(super) inline_caches: InlineCacheTable,
+    /// Worker threads for parallel sibling validation; 0 selects the OS
+    /// parallelism (capped at 4).
+    pub(super) validation_threads: usize,
+    /// Scan for absent attributes only if defaults can supply IDs or inherited values.
+    pub(super) has_context_defaults: bool,
+}
+
+/// See [`XsdValidator::inline_caches`]. Each entry keeps its type definition
+/// alive so the address used as key cannot be reused while the entry exists.
+pub(crate) type InlineCacheTable =
+    crate::fasthash::FastHashMap<usize, (Arc<TypeDef>, Arc<ComplexTypeCache>)>;
+
+pub(crate) type QNameKey = (Option<String>, String);
+
+/// A type table is evaluated in document order. Only the final alternative
+/// may omit its test, in which case it supplies the default type.
+#[derive(Debug, Clone)]
+pub(super) struct TypeAlternative {
+    pub(super) test: Option<super::assertion::XPathTest>,
+    pub(super) ty: TypeRef,
 }
 
 /// An element declaration parsed from the schema.
 ///
 /// Represents either a top-level (global) element or a local element within
 /// a content model. Contains the element's name, namespace, type reference,
-/// occurrence constraints, and optional features like nillability and
-/// substitution groups.
+/// and optional features like nillability and substitution groups. Occurrence
+/// constraints belong to the containing [`Particle`].
 #[derive(Debug, Clone)]
 pub(crate) struct ElementDecl {
+    /// Expanded group members already carry their author's QName bindings.
+    pub(super) from_group: bool,
+    /// Cloning a group preserves the component's identity (§3.17.6.1).
+    pub(super) origin: Arc<()>,
     pub(super) name: String,
     pub(super) namespace: Option<String>,
     pub(super) type_ref: TypeRef,
-    /// Minimum number of occurrences (parsed for spec completeness; occurrence
-    /// checking is done on the `Particle` wrapper, not here).
-    #[allow(dead_code)]
-    pub(super) min_occurs: u64,
-    /// Maximum number of occurrences (parsed for spec completeness; occurrence
-    /// checking is done on the `Particle` wrapper, not here).
-    #[allow(dead_code)]
-    pub(super) max_occurs: MaxOccurs,
+    pub(super) alternatives: Vec<TypeAlternative>,
     pub(super) nillable: bool,
     /// Block constraint on this element (blocks xsi:type substitution).
     pub(super) block_extension: bool,
@@ -80,16 +108,48 @@ pub(crate) struct ElementDecl {
     /// True if this element was created from an `<element ref="..."/>` reference.
     /// At validation time, the actual type is resolved from the global element map.
     pub(super) is_ref: bool,
-    /// The substitution group head element: (namespace, local_name).
-    /// Set when an element declares substitutionGroup="...".
-    pub(super) substitution_group: Option<(Option<String>, String)>,
+    /// The first head supplies the type if the declaration omitted it.
+    pub(super) substitution_heads: Vec<QNameKey>,
+    pub(super) inherit_head_type: bool,
+    pub(super) block_substitution: bool,
+    pub(super) final_extension: bool,
+    pub(super) final_restriction: bool,
     /// Whether this element is abstract (cannot appear directly in instances).
     pub(super) is_abstract: bool,
-    /// Fixed value constraint: if set, the element's text content must exactly
-    /// match this string (raw lexical comparison, no whitespace normalization).
-    pub(super) fixed: Option<String>,
+    /// Supplied when the element is empty and not nilled (cvc-elt 5.1).
+    pub(super) value_constraint: Option<Box<ValueConstraint>>,
     /// Identity constraints declared on this element.
-    pub(super) identity_constraints: Vec<IdentityConstraint>,
+    pub(super) identity_constraints: Vec<IdentityUse>,
+}
+
+/// Schema-supplied value of an element, attribute declaration, or attribute use.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ValueConstraint {
+    pub(super) is_fixed: bool,
+    /// The attribute value as written.
+    pub(super) text: String,
+    /// Types can be resolved after composition. Save the environment once,
+    /// without interpreting the literal as a sequence of names.
+    pub(super) bindings: Arc<std::collections::BTreeMap<String, String>>,
+}
+
+impl ValueConstraint {
+    /// An absent default namespace is legal. A missing explicit prefix is not.
+    pub(super) fn namespace(&self, prefix: &str) -> Option<&str> {
+        if prefix.is_empty() {
+            Some(self.bindings.get("").map_or("", String::as_str))
+        } else {
+            self.bindings.get(prefix).map(String::as_str)
+        }
+    }
+}
+
+/// §3.11.2. A reference reuses the original selector and field bindings
+/// but evaluates them in the scope of the referencing element.
+#[derive(Debug, Clone)]
+pub(super) enum IdentityUse {
+    Definition(Box<IdentityConstraint>),
+    Reference(QNameKey, IdentityConstraintKind),
 }
 
 /// An identity constraint (xs:key, xs:unique, xs:keyref).
@@ -99,8 +159,10 @@ pub(crate) struct ElementDecl {
 /// values that make up the constraint key.
 #[derive(Debug, Clone)]
 pub(crate) struct IdentityConstraint {
-    /// Name of the constraint.
-    pub(super) name: String,
+    /// Cloning a group preserves the component's identity (§3.17.6.1).
+    pub(super) origin: Arc<()>,
+    /// Expanded name of the constraint, independent of the element's form.
+    pub(super) name: QNameKey,
     /// Kind: Key, Unique, or KeyRef.
     pub(super) kind: IdentityConstraintKind,
     /// XPath selector expression (restricted subset).
@@ -108,9 +170,7 @@ pub(crate) struct IdentityConstraint {
     /// XPath field expressions (restricted subset). One or more.
     pub(super) fields: Vec<String>,
     /// For keyref: the name of the referred key/unique constraint.
-    pub(super) refer: Option<String>,
-    /// Prefix bindings declared on the constraint element.
-    pub(super) namespaces: HashMap<String, String>,
+    pub(super) refer: Option<QNameKey>,
     /// Prefix bindings visible from the selector XPath expression.
     pub(super) selector_namespaces: HashMap<String, String>,
     /// Prefix bindings visible from each field XPath expression.
@@ -133,7 +193,7 @@ pub(crate) enum IdentityConstraintKind {
 #[derive(Debug, Clone)]
 pub(crate) enum TypeRef {
     Named(Option<String>, String), // (namespace, local_name)
-    Inline(Box<TypeDef>),
+    Inline(Arc<TypeDef>),
     BuiltIn(BuiltInType),
 }
 
@@ -170,8 +230,8 @@ pub(crate) enum NamespaceConstraint {
 /// processContents for wildcards.
 ///
 /// Controls how content matched by a wildcard is validated:
-/// - `Strict`: must have a matching declaration; validated against it
-/// - `Lax`: validated if a declaration exists; otherwise skipped
+/// - `Strict`: require a governing declaration or type.
+/// - `Lax`: assess known declarations and types, including on descendants.
 /// - `Skip`: no validation performed
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ProcessContents {
@@ -191,73 +251,15 @@ pub(crate) struct AttributeWildcard {
 }
 
 impl AttributeWildcard {
-    /// Check if an attribute with the given namespace is allowed by this wildcard.
-    pub(super) fn allows_namespace(&self, attr_ns: Option<&str>) -> bool {
-        match &self.namespace_constraint {
-            NamespaceConstraint::Any => true,
-            NamespaceConstraint::Other(target_ns) => {
-                // ##other: allow any namespace except the target namespace AND except no-namespace
-                match attr_ns {
-                    None => false, // unqualified attributes not allowed by ##other
-                    Some(ns) => {
-                        match target_ns {
-                            Some(tns) => ns != tns,
-                            None => true, // no target namespace, so all namespaced attrs OK
-                        }
-                    }
-                }
-            }
-            NamespaceConstraint::Local => {
-                // ##local: only no-namespace (unqualified) attributes
-                attr_ns.is_none()
-            }
-            NamespaceConstraint::TargetNamespace(target_ns) => {
-                // ##targetNamespace: only attributes in the target namespace
-                attr_ns == target_ns.as_deref()
-            }
-            NamespaceConstraint::List(uris) => match attr_ns {
-                None => uris.iter().any(|u| u == "##local"),
-                Some(ns) => uris.iter().any(|u| u == ns),
-            },
-            NamespaceConstraint::NotLocal => attr_ns.is_some(),
-            NamespaceConstraint::Not(excluded) => {
-                matches!(attr_ns, Some(ns) if !excluded.iter().any(|u| u == ns))
-            }
-            NamespaceConstraint::AnyExcept(excluded) => match attr_ns {
-                None => true,
-                Some(ns) => !excluded.iter().any(|u| u == ns),
-            },
-        }
-    }
-
-    /// Compute the intersection of two wildcards (used when merging attribute groups).
-    ///
-    /// Returns `None` if the intersection is empty (no namespace allowed by both).
-    /// The `processContents` of the result is the stricter of the two inputs.
-    pub(super) fn intersect(&self, other: &AttributeWildcard) -> Option<AttributeWildcard> {
-        let ns = intersect_namespace_constraints(
+    /// Section 3.6.2.2 keeps the local wildcard's processing mode, or the
+    /// first referenced group's mode when there is no local wildcard.
+    /// An empty intersection is still a constraint on subsequent groups.
+    pub(super) fn intersect_with(&mut self, other: &Self) {
+        self.namespace_constraint = intersect_namespace_constraints(
             &self.namespace_constraint,
             &other.namespace_constraint,
-        )?;
-        // processContents: use stricter of the two (strict > lax > skip)
-        let pc = stricter_process_contents(&self.process_contents, &other.process_contents);
-        Some(AttributeWildcard {
-            namespace_constraint: ns,
-            process_contents: pc,
-        })
-    }
-
-    /// Compute the union of two wildcards (used for extension).
-    ///
-    /// The `processContents` of the result uses the derived type's value.
-    pub(super) fn union(&self, other: &AttributeWildcard) -> AttributeWildcard {
-        let ns =
-            union_namespace_constraints(&self.namespace_constraint, &other.namespace_constraint);
-        // processContents: use the derived type's processContents
-        AttributeWildcard {
-            namespace_constraint: ns,
-            process_contents: other.process_contents.clone(),
-        }
+        )
+        .unwrap_or_else(|| NamespaceConstraint::List(Vec::new()));
     }
 }
 
@@ -267,6 +269,8 @@ impl AttributeWildcard {
 /// that can be referenced by name from complex type definitions.
 #[derive(Debug, Clone)]
 pub(crate) struct AttributeGroupDef {
+    /// Direct edges only. Consumers materialize the reachable uses once.
+    pub(super) references: Vec<QNameKey>,
     pub(super) attributes: Vec<AttributeDecl>,
     pub(super) wildcard: Option<AttributeWildcard>,
 }
@@ -281,6 +285,593 @@ pub(crate) struct ModelGroupDef {
     pub(super) content: ContentModel,
 }
 
+/// The occurrence range belongs to the reference, even if a later
+/// xs:redefine replaces the group's compositor.
+#[derive(Debug, Clone)]
+pub(crate) struct ModelGroupRef {
+    pub(super) key: QNameKey,
+    pub(super) min_occurs: u64,
+    pub(super) max_occurs: MaxOccurs,
+}
+
+impl ModelGroupRef {
+    /// Instantiate the current group definition with this use's bounds.
+    pub(super) fn instantiate(
+        &self,
+        group: &ModelGroupDef,
+    ) -> crate::error::XmlResult<ContentModel> {
+        Ok(match &group.content {
+            ContentModel::Sequence(ps, ..) => {
+                ContentModel::Sequence(ps.clone(), self.min_occurs, self.max_occurs)
+            }
+            ContentModel::Choice(ps, ..) => {
+                ContentModel::Choice(ps.clone(), self.min_occurs, self.max_occurs)
+            }
+            ContentModel::All(ps, _) => {
+                if !matches!(self.max_occurs, MaxOccurs::Bounded(1)) {
+                    return Err(crate::error::XmlError::validation(
+                        "A reference to an xs:all group must have maxOccurs of 1",
+                    ));
+                }
+                ContentModel::All(ps.clone(), self.min_occurs)
+            }
+            other => other.clone(),
+        })
+    }
+}
+
+/// Number of list segments [`Segs`] holds without a heap allocation; deeper
+/// derivation chains than this are rare in practice.
+const SEG_INLINE: usize = 6;
+
+/// An immutable list built by appending a type's own items to its base type's
+/// list, sharing the base list instead of copying it.
+///
+/// A derivation chain of N types that each add one item therefore retains N
+/// items in total rather than the N²/2 a flattened copy per type would, and
+/// building or dropping a list never recurses along the chain.
+#[derive(Debug)]
+pub(crate) struct SegList<T> {
+    /// The inherited prefix (always non-empty when present).
+    base: Option<Arc<SegList<T>>>,
+    /// Items this list appends after `base` (empty only for an empty list).
+    own: Vec<T>,
+    /// Total number of items, inherited ones included.
+    len: usize,
+    /// Number of segments, inherited ones included.
+    nsegs: usize,
+}
+
+impl<T> SegList<T> {
+    pub(super) fn prefix(&self) -> Option<&Arc<Self>> {
+        self.base.as_ref()
+    }
+
+    /// A list holding exactly `own`.
+    pub(super) fn root(own: Vec<T>) -> Arc<Self> {
+        let len = own.len();
+        Arc::new(SegList {
+            base: None,
+            own,
+            len,
+            nsegs: usize::from(len != 0),
+        })
+    }
+
+    /// The list `base` followed by `own`, sharing `base`.
+    pub(super) fn extend(base: &Arc<Self>, own: Vec<T>) -> Arc<Self> {
+        if own.is_empty() {
+            return Arc::clone(base);
+        }
+        if base.len == 0 {
+            return Self::root(own);
+        }
+        Arc::new(SegList {
+            len: base.len + own.len(),
+            nsegs: base.nsegs + 1,
+            base: Some(Arc::clone(base)),
+            own,
+        })
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether this list's inherited prefix is `other` itself (shared, not
+    /// copied).
+    #[cfg(test)]
+    pub(super) fn shares_base(&self, other: &Arc<Self>) -> bool {
+        self.base.as_ref().is_some_and(|b| Arc::ptr_eq(b, other))
+    }
+
+    /// Number of items this list stores itself, inherited ones excluded.
+    #[cfg(test)]
+    pub(super) fn own_len(&self) -> usize {
+        self.own.len()
+    }
+
+    /// Items stored directly on this segment, inherited ones excluded.
+    #[cfg(test)]
+    pub(super) fn own_slice(&self) -> &[T] {
+        &self.own
+    }
+
+    /// The whole list as one slice when nothing is inherited (the common
+    /// case, and the allocation-free fast path of validation).
+    #[inline]
+    pub(super) fn as_slice(&self) -> Option<&[T]> {
+        if self.base.is_none() {
+            Some(&self.own)
+        } else {
+            None
+        }
+    }
+
+    /// Find an item and its index in list order. Segments are searched from
+    /// the most derived one, so this needs no [`Segs`] view; callers rely on
+    /// at most one item matching `pred` across segments.
+    #[inline]
+    pub(super) fn find_indexed(&self, mut pred: impl FnMut(&T) -> bool) -> Option<(usize, &T)> {
+        let mut node = self;
+        loop {
+            let offset = node.len - node.own.len();
+            if let Some(i) = node.own.iter().position(&mut pred) {
+                return Some((offset + i, &node.own[i]));
+            }
+            node = node.base.as_deref()?;
+        }
+    }
+
+    /// The list's segments in order (inherited items first).
+    #[inline]
+    pub(super) fn segments(&self) -> Segs<'_, T> {
+        let mut segs = Segs {
+            inline: [&[]; SEG_INLINE],
+            heap: Vec::new(),
+            n: self.nsegs,
+        };
+        if self.nsegs > SEG_INLINE {
+            segs.heap = vec![&[][..]; self.nsegs];
+        }
+        let slots: &mut [&[T]] = if self.nsegs > SEG_INLINE {
+            &mut segs.heap
+        } else {
+            &mut segs.inline[..self.nsegs]
+        };
+        let mut node = self;
+        for slot in slots.iter_mut().rev() {
+            *slot = &node.own;
+            match node.base.as_deref() {
+                Some(base) => node = base,
+                None => break,
+            }
+        }
+        segs
+    }
+}
+
+impl<T> Drop for SegList<T> {
+    fn drop(&mut self) {
+        // Unlink the inherited chain iteratively: the default recursive drop
+        // would overflow the stack on a long derivation chain.
+        let mut next = self.base.take();
+        while let Some(node) = next {
+            next = match Arc::into_inner(node) {
+                Some(mut sole) => sole.base.take(),
+                None => None,
+            };
+        }
+    }
+}
+
+/// The ordered segments of a [`SegList`], borrowed for one validation call.
+pub(crate) struct Segs<'s, T> {
+    inline: [&'s [T]; SEG_INLINE],
+    heap: Vec<&'s [T]>,
+    n: usize,
+}
+
+impl<'s, T> Segs<'s, T> {
+    #[inline]
+    pub(super) fn as_slices(&self) -> &[&'s [T]] {
+        if self.heap.is_empty() {
+            &self.inline[..self.n]
+        } else {
+            &self.heap
+        }
+    }
+
+    /// Iterate every item in list order.
+    #[inline]
+    pub(super) fn iter(
+        &self,
+    ) -> std::iter::Flatten<std::iter::Copied<std::slice::Iter<'_, &'s [T]>>> {
+        self.as_slices().iter().copied().flatten()
+    }
+}
+
+/// Persistent effective attribute wildcard for a complex type.
+///
+/// Extensions share their base type's constraint list via [`SegList`] rather
+/// than copying inherited namespace lists into every derived type. An attribute
+/// namespace is allowed iff any constraint in `constraints` allows it, while
+/// `process_contents` comes from the most-derived wildcard.
+#[derive(Debug, Clone)]
+pub(crate) struct EffectiveWildcard {
+    pub(super) constraints: Arc<SegList<NamespaceConstraint>>,
+    pub(super) process_contents: ProcessContents,
+}
+
+impl EffectiveWildcard {
+    #[inline]
+    pub(super) fn from_wildcard(wc: &AttributeWildcard) -> Arc<Self> {
+        Arc::new(EffectiveWildcard {
+            constraints: SegList::root(vec![wc.namespace_constraint.clone()]),
+            process_contents: wc.process_contents.clone(),
+        })
+    }
+
+    #[inline]
+    pub(super) fn extend(base: &Arc<Self>, derived: &AttributeWildcard) -> Arc<Self> {
+        let constraints = if derived.namespace_constraint == NamespaceConstraint::Any {
+            SegList::root(vec![NamespaceConstraint::Any])
+        } else if matches!(
+            base.constraints.as_slice(),
+            Some([NamespaceConstraint::Any])
+        ) {
+            Arc::clone(&base.constraints)
+        } else {
+            SegList::extend(
+                &base.constraints,
+                vec![derived.namespace_constraint.clone()],
+            )
+        };
+        Arc::new(EffectiveWildcard {
+            constraints,
+            process_contents: derived.process_contents.clone(),
+        })
+    }
+
+    #[inline]
+    pub(super) fn allows_namespace(&self, attr_ns: Option<&str>) -> bool {
+        self.constraints
+            .find_indexed(|c| wildcard_allows_namespace(c, attr_ns))
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_base(&self, other: &Arc<Self>) -> bool {
+        self.constraints.shares_base(&other.constraints)
+    }
+
+    #[cfg(test)]
+    pub(super) fn own_uri_count(&self) -> usize {
+        self.constraints
+            .own_slice()
+            .iter()
+            .map(|c| match c {
+                NamespaceConstraint::List(v)
+                | NamespaceConstraint::Not(v)
+                | NamespaceConstraint::AnyExcept(v) => v.len(),
+                _ => 1,
+            })
+            .sum()
+    }
+}
+
+/// Persistent effective attribute set for a complex type.
+///
+/// Both extensions and restrictions share their base type's attribute list
+/// instead of flattening a copy into every derived type:
+/// - When `has_restriction` is `false`, every layer's `own` holds only active
+///   (`!prohibited`) attributes strictly disjoint from its base, enabling the
+///   zero-allocation indexed fast path.
+/// - When a restriction layer is present (`has_restriction == true`), each
+///   restriction stores only its own overrides (`!prohibited`) and prohibition
+///   tombstones (`prohibited`), and lookup walks derived-to-base stopping at
+///   the first matching expanded name.
+///
+/// Dropping a long chain unlinks `base` iteratively to avoid stack overflow.
+#[derive(Debug)]
+pub(crate) struct EffectiveAttrs {
+    base: Option<Arc<EffectiveAttrs>>,
+    own: Vec<AttributeDecl>,
+    has_restriction: bool,
+    active_len: usize,
+    required_count: usize,
+    depth: usize,
+}
+
+impl EffectiveAttrs {
+    pub(super) fn empty() -> Arc<Self> {
+        Arc::new(EffectiveAttrs {
+            base: None,
+            own: Vec::new(),
+            has_restriction: false,
+            active_len: 0,
+            required_count: 0,
+            depth: 0,
+        })
+    }
+
+    /// Root layer holding only active (`!prohibited`), deduplicated attributes.
+    pub(super) fn root(own: Vec<AttributeDecl>) -> Arc<Self> {
+        let active_len = own.len();
+        let required_count = own.iter().filter(|a| a.required).count();
+        Arc::new(EffectiveAttrs {
+            base: None,
+            own,
+            has_restriction: false,
+            active_len,
+            required_count,
+            depth: usize::from(active_len != 0),
+        })
+    }
+
+    /// Extension layer adding `own` (active, disjoint from `base`) on top of `base`.
+    pub(super) fn extend(base: &Arc<Self>, own: Vec<AttributeDecl>) -> Arc<Self> {
+        if own.is_empty() {
+            return Arc::clone(base);
+        }
+        if base.active_len == 0 && !base.has_restriction {
+            return Self::root(own);
+        }
+        let added_req = own.iter().filter(|a| a.required).count();
+        Arc::new(EffectiveAttrs {
+            active_len: base.active_len + own.len(),
+            required_count: base.required_count + added_req,
+            has_restriction: base.has_restriction,
+            depth: base.depth + 1,
+            base: Some(Arc::clone(base)),
+            own,
+        })
+    }
+
+    /// Restriction layer applying `delta` (overrides and prohibition tombstones)
+    /// on top of `base`, sharing `base` without copying inherited attributes.
+    pub(super) fn restrict(
+        base: &Arc<Self>,
+        delta: Vec<AttributeDecl>,
+        active_len: usize,
+        required_count: usize,
+    ) -> Arc<Self> {
+        if delta.is_empty() {
+            return Arc::clone(base);
+        }
+        if base.active_len == 0 && !base.has_restriction {
+            return Self::root(delta);
+        }
+        Arc::new(EffectiveAttrs {
+            base: Some(Arc::clone(base)),
+            own: delta,
+            has_restriction: true,
+            active_len,
+            required_count,
+            depth: base.depth + 1,
+        })
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.active_len
+    }
+
+    #[inline]
+    pub(super) fn has_required_attr(&self) -> bool {
+        self.required_count > 0
+    }
+
+    #[inline]
+    pub(super) fn required_count(&self) -> usize {
+        self.required_count
+    }
+
+    #[inline]
+    pub(super) fn has_restriction(&self) -> bool {
+        self.has_restriction
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_base(&self, other: &Arc<Self>) -> bool {
+        self.base.as_ref().is_some_and(|b| Arc::ptr_eq(b, other))
+    }
+
+    #[cfg(test)]
+    pub(super) fn own_len(&self) -> usize {
+        self.own.len()
+    }
+
+    /// Look up `(ns, local)` on a pure root/extension chain (no restrictions),
+    /// returning its stable `0..active_len` index and declaration.
+    #[inline]
+    pub(super) fn find_disjoint_indexed(
+        &self,
+        ns: Option<&str>,
+        local: &str,
+    ) -> Option<(usize, &AttributeDecl)> {
+        debug_assert!(!self.has_restriction);
+        let mut node = self;
+        loop {
+            let offset = node.active_len - node.own.len();
+            if let Some(i) = node
+                .own
+                .iter()
+                .position(|a| a.name == local && a.namespace.as_deref() == ns)
+            {
+                return Some((offset + i, &node.own[i]));
+            }
+            node = node.base.as_deref()?;
+        }
+    }
+
+    /// Look up `(ns, local)` on any chain (including restrictions), returning
+    /// `None` if undeclared or prohibited by the most-derived matching layer.
+    #[inline]
+    pub(super) fn find_attr(&self, ns: Option<&str>, local: &str) -> Option<&AttributeDecl> {
+        let mut node = self;
+        loop {
+            if let Some(a) = node
+                .own
+                .iter()
+                .find(|a| a.name == local && a.namespace.as_deref() == ns)
+            {
+                return (!a.prohibited).then_some(a);
+            }
+            node = node.base.as_deref()?;
+        }
+    }
+
+    /// Iterate every attribute with its `0..active_len` index in base-first order
+    /// on a pure root/extension chain (zero allocation when depth <= SEG_INLINE).
+    #[inline]
+    pub(super) fn for_each_disjoint_indexed<'s>(
+        &'s self,
+        mut f: impl FnMut(usize, &'s AttributeDecl),
+    ) {
+        debug_assert!(!self.has_restriction);
+        if self.base.is_none() {
+            for (i, a) in self.own.iter().enumerate() {
+                f(i, a);
+            }
+            return;
+        }
+        let mut inline: [&'s [AttributeDecl]; SEG_INLINE] = [&[]; SEG_INLINE];
+        let mut heap: Vec<&'s [AttributeDecl]>;
+        let slots: &mut [&'s [AttributeDecl]] = if self.depth > SEG_INLINE {
+            heap = vec![&[][..]; self.depth];
+            &mut heap
+        } else {
+            &mut inline[..self.depth]
+        };
+        let mut node = self;
+        for slot in slots.iter_mut().rev() {
+            *slot = &node.own;
+            match node.base.as_deref() {
+                Some(base) => node = base,
+                None => break,
+            }
+        }
+        let mut idx = 0;
+        for slice in slots.iter() {
+            for a in *slice {
+                f(idx, a);
+                idx += 1;
+            }
+        }
+    }
+
+    /// Iterate every active (non-prohibited) effective attribute in base-first
+    /// order, respecting restriction overrides and prohibitions.
+    pub(super) fn for_each_active<'s>(&'s self, mut f: impl FnMut(&'s AttributeDecl)) {
+        if !self.has_restriction {
+            self.for_each_disjoint_indexed(|_, a| f(a));
+            return;
+        }
+        let mut layers: Vec<&'s [AttributeDecl]> = Vec::with_capacity(self.depth);
+        let mut node = Some(self);
+        while let Some(cur) = node {
+            if !cur.own.is_empty() {
+                layers.push(&cur.own);
+            }
+            node = cur.base.as_deref();
+        }
+        // Most-derived layer wins for each expanded name.
+        let mut winner: crate::fasthash::FastHashMap<
+            (Option<&'s str>, &'s str),
+            &'s AttributeDecl,
+        > = crate::fasthash::FastHashMap::default();
+        for layer in &layers {
+            for a in *layer {
+                winner
+                    .entry((a.namespace.as_deref(), a.name.as_str()))
+                    .or_insert(a);
+            }
+        }
+        let mut emitted: HashSet<(Option<&'s str>, &'s str)> = HashSet::with_capacity(winner.len());
+        for layer in layers.iter().rev() {
+            for a in *layer {
+                let key = (a.namespace.as_deref(), a.name.as_str());
+                if emitted.insert(key) {
+                    if let Some(&w) = winner.get(&key) {
+                        if !w.prohibited {
+                            f(w);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for EffectiveAttrs {
+    fn drop(&mut self) {
+        let mut next = self.base.take();
+        while let Some(node) = next {
+            next = match Arc::into_inner(node) {
+                Some(mut sole) => sole.base.take(),
+                None => None,
+            };
+        }
+    }
+}
+
+/// Effective content kind after derivation, independent of how particles
+/// are stored. Empty content forbids even whitespace between tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContentKind {
+    Empty,
+    Simple,
+    ElementOnly,
+    Mixed,
+}
+
+/// Precomputed per-`ComplexTypeDef` validation metadata built once at schema
+/// finalization time so validation never re-walks inheritance chains or clones
+/// attribute/particle vectors per element instance.
+///
+/// Inherited attributes, wildcards, and particles are shared with the base
+/// type's cache ([`EffectiveAttrs`], [`EffectiveWildcard`], [`SegList`]) rather
+/// than flattened into every derived type.
+#[derive(Debug, Clone)]
+pub(crate) struct ComplexTypeCache {
+    /// Inherited and local tests, in base-first order (§3.4.2).
+    pub(super) assertions: Option<Arc<SegList<super::assertion::XPathTest>>>,
+    pub(super) has_cycle: bool,
+    pub(super) content_kind: ContentKind,
+    /// Effective type of the simple value at this particular restriction step.
+    pub(super) simple_value: Option<super::validation::SimpleValueKind>,
+    pub(super) effective_attributes: Arc<EffectiveAttrs>,
+    pub(super) has_required_attr: bool,
+    pub(super) effective_wildcard: Option<Arc<EffectiveWildcard>>,
+    pub(super) effective_particles: Option<Arc<SegList<Particle>>>,
+    /// Minimum of an unordered content model, including inherited xs:all.
+    /// When absent, any merged particles form a sequence.
+    pub(super) all_min: Option<u64>,
+    /// Particles for this type when it is the first part of an extension.
+    /// All direct extensions share the same list.
+    pub(super) own_particles: OnceLock<Option<Arc<SegList<Particle>>>>,
+}
+
+impl ComplexTypeCache {
+    pub(super) fn cycle() -> Self {
+        ComplexTypeCache {
+            has_cycle: true,
+            assertions: None,
+            content_kind: ContentKind::Empty,
+            simple_value: None,
+            effective_attributes: EffectiveAttrs::empty(),
+            has_required_attr: false,
+            effective_wildcard: None,
+            effective_particles: None,
+            all_min: None,
+            own_particles: OnceLock::new(),
+        }
+    }
+}
+
 /// A complex type definition.
 ///
 /// Represents an XSD complex type with its content model, attributes,
@@ -288,7 +879,11 @@ pub(crate) struct ModelGroupDef {
 /// contain element children, mixed content, or simple content.
 #[derive(Debug, Clone)]
 pub(crate) struct ComplexTypeDef {
+    /// Tests introduced by this derivation step.
+    pub(super) assertions: Vec<super::assertion::XPathTest>,
     pub(super) name: Option<String>,
+    /// An abstract type can be a base, but cannot govern an instance element.
+    pub(super) is_abstract: bool,
     pub(super) content: ContentModel,
     pub(super) attributes: Vec<AttributeDecl>,
     pub(super) mixed: bool,
@@ -297,15 +892,24 @@ pub(crate) struct ComplexTypeDef {
     pub(super) base_type: Option<(Option<String>, String)>,
     /// Whether this type was derived by extension (true) or restriction (false).
     pub(super) derived_by_extension: Option<bool>,
+    /// A named base can prohibit schema derivations independently of
+    /// instance substitution blocking (§3.4.6).
+    pub(super) final_extension: bool,
+    pub(super) final_restriction: bool,
+    /// The parser can also store a compositor-free complex extension as
+    /// SimpleContent. Keep the explicit XML form for base checks (§3.4.2).
+    pub(super) explicit_simple_content: bool,
+    pub(super) extends_any_type: bool,
+    pub(super) simple_facets: FacetSet,
     /// Block constraint: blocks xsi:type substitution by these derivation methods.
     pub(super) block_extension: bool,
     pub(super) block_restriction: bool,
-    /// Unresolved model group reference (namespace, local_name) from xs:group ref.
-    /// Used to re-resolve after xs:redefine updates the group definition.
-    pub(super) group_ref: Option<(Option<String>, String)>,
-    /// Unresolved attribute group references (namespace, local_name) from xs:attributeGroup ref.
-    /// Used to re-resolve after xs:redefine updates the attribute group definition.
-    pub(super) attribute_group_refs: Vec<(Option<String>, String)>,
+    /// Precomputed inheritance-resolved validation cache (populated at build
+    /// time). A `OnceLock` so it can be attached through the shared `Arc` of
+    /// an inline type: every clone of that `Arc` then sees the same cache.
+    /// Left empty for an inline type whose cache holds content particles;
+    /// that cache lives in `XsdValidator::inline_caches` instead.
+    pub(super) cache: OnceLock<Arc<ComplexTypeCache>>,
 }
 
 /// Content model for a complex type.
@@ -318,7 +922,7 @@ pub(crate) enum ContentModel {
     Empty,
     Sequence(Vec<Particle>, u64, MaxOccurs), // particles, min_occurs, max_occurs
     Choice(Vec<Particle>, u64, MaxOccurs),   // particles, min_occurs, max_occurs
-    All(Vec<Particle>),
+    All(Vec<Particle>, u64),                 // particles, min_occurs (max_occurs is always 1)
     SimpleContent(Box<TypeRef>),
     /// Any content (xs:anyType). Placeholder for future xs:anyType handling.
     #[allow(dead_code)]
@@ -361,13 +965,17 @@ pub(crate) enum MaxOccurs {
 /// Used in complex type definitions and attribute group definitions.
 #[derive(Debug, Clone)]
 pub(crate) struct AttributeDecl {
+    /// Expanded group members already carry their author's QName bindings.
+    pub(super) from_group: bool,
+    /// Cloning a group preserves the component's identity (§3.17.6.1).
+    pub(super) origin: Arc<()>,
     pub(super) name: String,
     pub(super) namespace: Option<String>,
     pub(super) type_ref: TypeRef,
     pub(super) required: bool,
-    /// Default value (parsed for spec completeness; not yet enforced during validation).
-    #[allow(dead_code)]
-    pub(super) default: Option<String>,
+    /// Absent on a reference means use the global declaration's setting.
+    pub(super) inheritable: Option<bool>,
+    pub(super) value_constraint: Option<Box<ValueConstraint>>,
     pub(super) prohibited: bool,
     /// Whether this use came from `ref=` (a global attribute reference). Under
     /// chameleon include, ref'd no-namespace attributes move to the including
@@ -380,6 +988,15 @@ pub(crate) struct AttributeDecl {
     pub(super) qualified: bool,
 }
 
+/// Keep local members in declaration order. Restrictions and lists can
+/// reference the defining type by key without retaining recursive chains
+/// of owning pointers through inline members.
+#[derive(Debug, Clone)]
+pub(super) enum UnionMembers {
+    Local(Arc<Vec<TypeRef>>),
+    Named(QNameKey),
+}
+
 /// A simple type definition.
 ///
 /// Represents an XSD simple type (atomic, list, or union) with its base
@@ -389,14 +1006,23 @@ pub(crate) struct AttributeDecl {
 pub(crate) struct SimpleTypeDef {
     pub(super) name: Option<String>,
     pub(super) base: BuiltInType,
-    pub(super) facets: Vec<Facet>,
+    pub(super) facets: FacetSet,
+    /// Union members in schema order (§3.16.2.4), shared by restrictions.
+    /// For lists this describes the item union, applied to each token.
+    pub(super) union_members: Option<Box<UnionMembers>>,
+    /// True for lists and unions containing a list, which cannot be list items.
+    pub(super) contains_list: bool,
+    pub(super) final_extension: bool,
+    pub(super) final_union: bool,
+    pub(super) final_list: bool,
+    pub(super) final_restriction: bool,
     /// Whether this type is a list type (items separated by whitespace).
     pub(super) is_list: bool,
     /// For list types, the built-in type of each item.
     pub(super) item_type: Option<BuiltInType>,
-    /// For list types with an inline `<xs:list><xs:simpleType>` item type,
-    /// facets declared directly on that inline item simple type.
-    pub(super) item_facets: Vec<Facet>,
+    /// Keep the anonymous item distinct from its restriction base. The
+    /// two derivation steps have different final constraints (§3.16.6.2).
+    pub(super) inline_item: Option<Box<SimpleTypeDef>>,
     /// Non-builtin base type expanded QName `(namespace, local_name)`.
     /// Validated acyclic and resolvable during schema build, then retained so
     /// validation walks inherited facets via base links without duplicating
@@ -464,6 +1090,34 @@ pub(crate) enum BuiltInType {
     AnySimpleType,
 }
 
+/// Preserve restriction boundaries when an anonymous base is flattened.
+/// The instance validator can still scan one contiguous slice.
+#[derive(Debug, Clone, Default)]
+pub(super) struct FacetSet {
+    pub(super) values: Vec<Facet>,
+    pub(super) steps: Vec<FacetStep>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FacetStep {
+    pub(super) start: usize,
+    pub(super) fixed: Vec<String>,
+}
+
+impl std::ops::Deref for FacetSet {
+    type Target = [Facet];
+    fn deref(&self) -> &[Facet] {
+        &self.values
+    }
+}
+impl<'a> IntoIterator for &'a FacetSet {
+    type Item = &'a Facet;
+    type IntoIter = std::slice::Iter<'a, Facet>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// Facets for restricting simple types.
 ///
 /// Each variant represents a different constraining facet from XSD Part 2.
@@ -474,8 +1128,9 @@ pub(crate) enum Facet {
     MinLength(usize),
     MaxLength(usize),
     Length(usize),
-    Pattern(String),
-    Enumeration(Vec<String>),
+    /// Alternatives within one restriction step (Datatypes §4.3.4).
+    Pattern(std::sync::Arc<[(String, crate::xsd_regex::XsdRegex)]>),
+    Enumeration(Vec<ValueConstraint>),
     MinInclusive(String),
     MaxInclusive(String),
     MinExclusive(String),
@@ -499,4 +1154,48 @@ pub(crate) enum WhiteSpaceHandling {
     Preserve,
     Replace,
     Collapse,
+}
+
+/// Built-in declarations from XSD 1.1 Part 1 §3.2.7. Explicit references
+/// need the same type at schema construction, assessment and atomization.
+pub(super) fn xsi_attribute(name: &str) -> Option<&'static AttributeDecl> {
+    use BuiltInType::{AnyURI, Boolean, QName};
+    static DECLS: std::sync::LazyLock<[AttributeDecl; 4]> = std::sync::LazyLock::new(|| {
+        let locations = TypeRef::Inline(Arc::new(TypeDef::Simple(SimpleTypeDef {
+            name: None,
+            base: BuiltInType::AnySimpleType,
+            facets: FacetSet::default(),
+            is_list: true,
+            item_type: Some(AnyURI),
+            contains_list: true,
+            union_members: None,
+            final_extension: false,
+            final_union: false,
+            final_list: false,
+            final_restriction: false,
+            inline_item: None,
+            base_type_ref: None,
+            item_type_ref: None,
+        })));
+        [
+            ("type", TypeRef::BuiltIn(QName)),
+            ("nil", TypeRef::BuiltIn(Boolean)),
+            ("noNamespaceSchemaLocation", TypeRef::BuiltIn(AnyURI)),
+            ("schemaLocation", locations),
+        ]
+        .map(|(name, type_ref)| AttributeDecl {
+            origin: Arc::new(()),
+            name: name.into(),
+            namespace: Some(super::XSI_NAMESPACE.into()),
+            type_ref,
+            required: false,
+            inheritable: None,
+            value_constraint: None,
+            prohibited: false,
+            qualified: true,
+            is_ref: false,
+            from_group: false,
+        })
+    });
+    DECLS.iter().find(|attr| attr.name == name)
 }

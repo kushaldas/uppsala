@@ -6,6 +6,15 @@ default:
 test:
     cargo test
 
+# Run independent correctness properties, composition and storage checks
+test-review:
+    cargo test --test review_properties --test xsd_composition
+    cargo test --lib review_ -- --nocapture
+
+# Re-run the former open cases as regular regressions.
+review-open:
+    cargo test --no-fail-fast --lib --test review_properties --test xsd_composition review_ -- --nocapture
+
 # Run focused parser/scanner/namespace tests
 test-core:
     cargo check
@@ -49,9 +58,9 @@ test-pull:
 test-w3c-xml:
     cargo test --test w3c_xmlconf -- --nocapture
 
-# Run W3C XML Schema Test Suite - all suites (~20156 tests)
+# Run W3C XML Schema Test Suite - all selected suites (20,629 instances)
 test-w3c-xsd:
-    cargo test --test w3c_xsts -- --nocapture
+    cargo test --test w3c_xsts
 
 # Run NIST Datatypes tests (~19217 tests)
 test-nist:
