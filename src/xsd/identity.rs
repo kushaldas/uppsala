@@ -21,6 +21,7 @@ use crate::namespace::build_resolver_for_node;
 /// Keep the effective type, not a reconstruction based on the element's
 /// name. Local declarations and xsi:type can give siblings different types.
 pub(super) struct AssessedElement {
+    pub(super) content: Option<super::types::ContentKind>,
     pub(super) kind: Option<SimpleValueKind>,
     pub(super) nilled: bool,
     pub(super) nillable: bool,
@@ -70,11 +71,7 @@ impl XsdValidator {
             union,
         } = kind;
         let normalized = apply_whitespace_normalization(text, ws);
-        let ValueContext {
-            node,
-            fixed: supplied,
-            ..
-        } = context;
+        let node = context.node;
         let resolver = std::cell::LazyCell::new(|| build_resolver_for_node(doc, node));
         let context = context.with_resolver(&resolver);
         if let Some(members) = union {
@@ -87,18 +84,12 @@ impl XsdValidator {
                 return selected(&normalized, context);
             }
             let mut keys = Vec::new();
-            for (index, token) in crate::parser::xml_tokens(&normalized).enumerate() {
-                keys.extend(selected(
-                    token,
-                    ValueContext {
-                        item: index,
-                        ..context
-                    },
-                )?);
+            for token in crate::parser::xml_tokens(&normalized) {
+                keys.extend(selected(token, context)?);
             }
             return Some(keys);
         }
-        let atomic = |(index, token): (usize, &str)| {
+        let atomic = |token: &str| {
             use BuiltInType::*;
             let ty = item.as_ref().unwrap_or(base);
             let other = |value| AtomicKey::Other(std::mem::discriminant(ty), value);
@@ -111,17 +102,8 @@ impl XsdValidator {
                 Boolean => AtomicKey::Boolean(matches!(token, "true" | "1")),
                 QName | NOTATION => {
                     let notation = matches!(ty, NOTATION);
-                    if let Some(value) = supplied {
-                        // Never borrow a missing schema binding from the instance.
-                        let (ns, local) = value.qnames.get(index)?.as_ref()?;
-                        return Some(AtomicKey::Name(notation, ns.clone(), local.clone()));
-                    }
-                    let resolver = context.resolver?.get();
-                    let (ns, local) = match token.split_once(':') {
-                        Some((prefix, local)) => (Some(resolver.resolve(prefix)?), local),
-                        None => (resolver.resolve_default(), token),
-                    };
-                    AtomicKey::Name(notation, ns.map(|s| s.to_string()), local.to_string())
+                    let (ns, local) = context.expanded_name(token)?;
+                    AtomicKey::Name(notation, ns.map(str::to_owned), local.to_owned())
                 }
                 String | NormalizedString | Token | Language | Name | NCName | NMTOKEN | ID
                 | IDREF | ENTITY | AnySimpleType => AtomicKey::Text(token.to_string()),
@@ -153,11 +135,10 @@ impl XsdValidator {
         };
         Some(if item.is_some() {
             crate::parser::xml_tokens(&normalized)
-                .enumerate()
                 .map(atomic)
                 .collect::<Option<Vec<_>>>()?
         } else {
-            vec![atomic((context.item, &normalized))?]
+            vec![atomic(&normalized)?]
         })
     }
 

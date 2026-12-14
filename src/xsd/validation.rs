@@ -2065,6 +2065,7 @@ impl XsdValidator {
             scope.elements.insert(
                 node,
                 super::identity::AssessedElement {
+                    content: None,
                     kind: self.simple_value_kind(type_ref, type_def),
                     nilled,
                     nillable: decl.is_some_and(|d| d.nillable),
@@ -2354,7 +2355,6 @@ impl XsdValidator {
                     Some(value) == self.typed_value(doc, expected, &fixed.text, declared)
                 });
         }
-        let node = context.node;
         let (base, item) = (&declared.base, &declared.item);
         let text = apply_whitespace_normalization(text, &actual.ws);
         let fixed_text = apply_whitespace_normalization(&fixed.text, &declared.ws);
@@ -2362,25 +2362,16 @@ impl XsdValidator {
             item.as_ref().unwrap_or(base),
             BuiltInType::QName | BuiltInType::NOTATION
         ) {
-            // Compare expanded names: the instance's bindings against the
-            // ones that were in scope at the schema declaration.
-            let resolver = build_resolver_for_node(doc, node);
+            // Compare names in lockstep without materializing either list.
+            let resolver = std::cell::LazyCell::new(|| build_resolver_for_node(doc, context.node));
+            let left = context.with_resolver(&resolver);
+            let right = ValueContext::new(context.node, Some(fixed));
             let mut actual = crate::parser::xml_tokens(&text);
-            for expected in &fixed.qnames {
-                let (Some(token), Some((expected_ns, expected_local))) = (actual.next(), expected)
-                else {
+            for expected in crate::parser::xml_tokens(&fixed_text) {
+                let Some(name) = right.expanded_name(expected) else {
                     return false;
                 };
-                let (ns, local) = match token.split_once(':') {
-                    Some((prefix, local)) => match resolver.resolve(prefix) {
-                        Some(uri) => (Some(uri.as_ref()), local),
-                        None => return false,
-                    },
-                    None => (resolver.resolve_default().map(|uri| uri.as_ref()), token),
-                };
-                if local != expected_local
-                    || ns.filter(|uri| !uri.is_empty()) != expected_ns.as_deref()
-                {
+                if actual.next().and_then(|token| left.expanded_name(token)) != Some(name) {
                     return false;
                 }
             }
@@ -2488,6 +2479,7 @@ impl XsdValidator {
             .as_mut()
             .and_then(|scope| scope.elements.get_mut(&node))
         {
+            element.content = Some(cache.content_kind);
             element.attributes = Some(Arc::clone(&cache.effective_attributes));
             element.skip_wildcard_attributes = cache
                 .effective_wildcard
@@ -4513,11 +4505,7 @@ impl XsdValidator {
                 }
 
                 let lexical = Self::lexical_type(item_bt, &item_ref_chain);
-                for (index, item) in items.iter().enumerate() {
-                    let context = ValueContext {
-                        item: index,
-                        ..context
-                    };
+                for item in &items {
                     if let Some(members) = self.union_members(st) {
                         self.validate_union(item, members, doc, context, errors);
                     } else {
@@ -4631,8 +4619,8 @@ impl XsdValidator {
             }
         };
         if kind.item.is_some() {
-            for (item, token) in crate::parser::xml_tokens(text).enumerate() {
-                selected(token, ValueContext { item, ..ctx });
+            for token in crate::parser::xml_tokens(text) {
+                selected(token, ctx);
             }
         } else {
             selected(text, ctx);

@@ -211,7 +211,7 @@ impl<'a> Rules<'a> {
                                 name,
                                 &ValueConstraint {
                                     text: text.to_owned(),
-                                    qnames: Vec::new(),
+                                    bindings: Default::default(),
                                     is_fixed: false,
                                 },
                             )?;
@@ -364,11 +364,12 @@ impl XsdValidator {
                 if st.base == BuiltInType::NOTATION
                     && !st.is_list
                     && st.union_members.is_none()
-                    && !value
-                        .qnames
-                        .first()
-                        .and_then(Option::as_ref)
-                        .is_some_and(|q| self.notations.contains(q))
+                    && !ValueContext::new(node, Some(value))
+                        .expanded_name(value.text.trim_matches(crate::parser::is_xml_whitespace))
+                        .is_some_and(|(ns, local)| {
+                            self.notations
+                                .contains(&(ns.map(str::to_owned), local.to_owned()))
+                        })
                 {
                     return Err(XmlError::validation(format!(
                         "Undeclared NOTATION '{}' in enumeration facet",

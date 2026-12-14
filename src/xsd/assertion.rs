@@ -2,17 +2,22 @@
 //! XPath 2.0 tests. Reject unsupported syntax, functions and variables at
 //! schema construction, including references in short-circuited branches.
 //! General comparisons use assessed values or the untyped operands of
-//! §3.12 type alternatives. Scalar expressions retain XPath engine conversions.
+//! §3.12 type alternatives. Scalar expressions use XPath 2.0 conversions.
+
+mod eval;
+mod numeric;
 
 use std::{collections::HashMap, mem::discriminant, sync::Arc};
 
 use crate::dom::{Document, NodeId, NodeKind, QName};
 use crate::error::{ValidationError, XmlError, XmlResult};
-use crate::xpath::{string_value_of_node, Comparison, CompiledXPath, EvalBudget, Peer, XPathValue};
+use crate::xpath::{string_value_of_node, Comparison, CompiledXPath};
 
 use super::builtins::ValueContext;
 use super::identity::{AtomicKey, IdentityScope};
-use super::types::{BuiltInType, ComplexTypeCache, ComplexTypeDef, SegList, XsdValidator};
+use super::types::{
+    BuiltInType, ComplexTypeCache, ComplexTypeDef, ContentKind, SegList, XsdValidator,
+};
 use super::SchemaAttributes;
 
 #[derive(Debug, Clone)]
@@ -52,48 +57,39 @@ impl XPathTest {
     /// The caller supplies the isolated XPath tree for this particular host.
     pub(super) fn evaluate(&self, doc: &Document, node: NodeId) -> XmlResult<bool> {
         // Type alternatives see the unassessed attributes (Structures §3.12.4).
-        self.evaluate_with_values(doc, node, &HashMap::new())
+        self.evaluate_with_values(doc, node, &Assessment::default())
     }
 
     fn evaluate_with_values(
         &self,
         doc: &Document,
         node: NodeId,
-        values: &HashMap<NodeId, Vec<AtomicKey>>,
+        values: &Assessment,
     ) -> XmlResult<bool> {
-        let operand = |id| match values.get(&id) {
-            Some(keys) => Operand::Assessed(keys),
-            None => Operand::Untyped(string_value_of_node(doc, id)),
-        };
-        let compare = |a, b: Peer<'_>, op, budget: &EvalBudget| {
-            if values.get(&a).is_some_and(Vec::is_empty)
-                || matches!(b, Peer::Node(id) if values.get(&id).is_some_and(Vec::is_empty))
-            {
-                return Ok(false);
-            }
-            let left = operand(a);
-            let right = match b {
-                Peer::Node(id) => operand(id),
-                Peer::Scalar(value) => Operand::Scalar(value),
-            };
-            // The evaluator charged for the first pair. Charge extra
-            // list items only as visited, sharing the expression budget.
-            let mut first = true;
-            for l in left.items() {
-                for r in right.items() {
-                    if !first {
-                        budget.charge(1)?;
-                    }
-                    first = false;
-                    if xpath_atomic_compare(l, r, op)? {
-                        return Ok(true);
-                    }
-                }
-            }
-            Ok(false)
-        };
         self.compiled
-            .evaluate_xsd_test(doc, node, &self.namespaces, &compare)
+            .evaluate_xsd_test(doc, node, &self.namespaces, values)
+    }
+}
+
+/// XPath 2.0 §2.5.2. Untyped nodes have no entry. Empty content and nilled
+/// elements have zero items. Only atomization observes an undefined value.
+#[derive(Default)]
+struct Assessment(HashMap<NodeId, TypedValue>);
+
+enum TypedValue {
+    Items(Vec<AtomicKey>),
+    Undefined,
+}
+
+impl Assessment {
+    fn operand(&self, doc: &Document, id: NodeId) -> XmlResult<Operand<'_>> {
+        match self.0.get(&id) {
+            Some(TypedValue::Items(keys)) => Ok(Operand::Assessed(keys)),
+            Some(TypedValue::Undefined) => Err(XmlError::xpath(
+                "FOTY0012: element-only content has no typed value",
+            )),
+            None => Ok(Operand::Untyped(string_value_of_node(doc, id))),
+        }
     }
 }
 
@@ -115,7 +111,7 @@ impl ComplexTypeDef {
 enum Operand<'a> {
     Assessed(&'a [AtomicKey]),
     Untyped(String),
-    Scalar(&'a XPathValue),
+    Scalar(Atom<'a>),
 }
 
 impl Operand<'_> {
@@ -123,15 +119,7 @@ impl Operand<'_> {
         let (keys, single): (&[AtomicKey], _) = match self {
             Self::Assessed(keys) => (keys, None),
             Self::Untyped(text) => (&[], Some(Atom::Untyped(text))),
-            Self::Scalar(value) => (
-                &[],
-                Some(match value {
-                    XPathValue::String(text) => Atom::Text(text),
-                    XPathValue::Boolean(flag) => Atom::Boolean(*flag),
-                    XPathValue::Number(n) => Atom::Double(*n),
-                    XPathValue::NodeSet(_) => unreachable!(),
-                }),
-            ),
+            Self::Scalar(value) => (&[], Some(*value)),
         };
         keys.iter().map(Atom::from_key).chain(single)
     }
@@ -145,7 +133,7 @@ enum Atom<'a> {
     Text(&'a str),
     Boolean(bool),
     Decimal(&'a str),
-    Float(&'a str),
+    Float(f32),
     Double(f64),
     Other(&'a AtomicKey),
 }
@@ -157,7 +145,9 @@ impl<'a> Atom<'a> {
             AtomicKey::Boolean(x) => Self::Boolean(*x),
             AtomicKey::Decimal(x) => Self::Decimal(x),
             AtomicKey::Other(t, x) if *t == discriminant(&BuiltInType::AnyURI) => Self::Text(x),
-            AtomicKey::Other(t, x) if *t == discriminant(&BuiltInType::Float) => Self::Float(x),
+            AtomicKey::Other(t, x) if *t == discriminant(&BuiltInType::Float) => {
+                Self::Float(x.parse().unwrap_or(f32::NAN))
+            }
             AtomicKey::Other(t, x) if *t == discriminant(&BuiltInType::Double) => {
                 Self::Double(x.parse().unwrap_or(f64::NAN))
             }
@@ -194,13 +184,14 @@ fn xpath_atomic_compare(left: Atom<'_>, right: Atom<'_>, op: Comparison) -> XmlR
         (Text(a), Text(b)) => Some(a.cmp(b)),
         (Boolean(a), Boolean(b)) => Some(a.cmp(&b)),
         (Decimal(a), Decimal(b)) => super::decimal::compare_decimal_strings(a, b),
-        (Float(a), Float(b) | Decimal(b)) | (Decimal(a), Float(b)) => {
-            super::builtins::compare_facet_values(a, b, &BuiltInType::Float)
-        }
-        // A float key already contains the value rounded to single precision.
+        (Float(a), Float(b)) => a.partial_cmp(&b),
+        (Float(a), Decimal(b)) => a.partial_cmp(&b.parse().unwrap_or(f32::NAN)),
+        (Decimal(a), Float(b)) => a.parse::<f32>().unwrap_or(f32::NAN).partial_cmp(&b),
         (Double(a), Double(b)) => a.partial_cmp(&b),
-        (Double(a), Decimal(b) | Float(b)) => a.partial_cmp(&b.parse().unwrap_or(f64::NAN)),
-        (Decimal(a) | Float(a), Double(b)) => a.parse::<f64>().unwrap_or(f64::NAN).partial_cmp(&b),
+        (Float(a), Double(b)) => f64::from(a).partial_cmp(&b),
+        (Double(a), Float(b)) => a.partial_cmp(&f64::from(b)),
+        (Double(a), Decimal(b)) => a.partial_cmp(&b.parse().unwrap_or(f64::NAN)),
+        (Decimal(a), Double(b)) => a.parse::<f64>().unwrap_or(f64::NAN).partial_cmp(&b),
         (Other(a), Other(b)) => {
             use AtomicKey::{Name, Temporal};
             let comparable = match (a, b) {
@@ -284,16 +275,18 @@ impl XsdValidator {
         tree.detach(root);
         // §3.13.4.1. Atomize assessed nodes for comparisons without
         // rewriting their lexical values (which string() must still see).
-        let mut values = HashMap::new();
+        let mut values = Assessment::default();
         for (source, copy, element) in assessed {
             let attrs = element.attributes.as_deref();
-            if element.nilled {
-                values.insert(copy, Vec::new());
+            if element.nilled || element.content == Some(ContentKind::Empty) {
+                values.0.insert(copy, TypedValue::Items(Vec::new()));
+            } else if element.content == Some(ContentKind::ElementOnly) {
+                values.0.insert(copy, TypedValue::Undefined);
             } else if let Some(kind) = &element.kind {
                 let ctx = ValueContext::new(source, element.supplied.as_deref());
                 if let Some(keys) = self.typed_value(doc, ctx, &tree.text_content_deep(copy), kind)
                 {
-                    values.insert(copy, keys);
+                    values.0.insert(copy, TypedValue::Items(keys));
                 }
             }
             for &id in tree.get_attribute_nodes(copy) {
@@ -322,7 +315,7 @@ impl XsdValidator {
                     .filter(|_| doc.get_attribute_exact(source, ns, local).is_none());
                 let ctx = ValueContext::new(source, fixed);
                 if let Some(keys) = self.typed_value(doc, ctx, text, &kind) {
-                    values.insert(id, keys);
+                    values.0.insert(id, TypedValue::Items(keys));
                 }
             }
         }

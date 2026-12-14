@@ -505,8 +505,8 @@ fn review_literal_comparison_truth_table() {
             }
         }
     }
-    // Type alternatives use the XPath evaluator without the typed-node
-    // callback. The empty attribute sequence must select the default.
+    // Type alternatives see unassessed attributes. An empty attribute
+    // sequence must select the default.
     let v = build(
         r#"<xs:complexType name="N"><xs:simpleContent><xs:extension base="xs:int">
         <xs:attribute name="kind"/></xs:extension></xs:simpleContent></xs:complexType>

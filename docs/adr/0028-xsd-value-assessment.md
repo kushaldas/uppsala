@@ -36,7 +36,7 @@ For XPath general comparisons, test the requested relation on each pair.
 A recorded empty typed value yields no pairs even when its peer is
 unassessed. Propagate incomparable assessed types as an evaluation error
 so negation cannot turn the error into a successful assertion. Preserve
-XPath 1.0 whole-set conversion for boolean comparisons. See [XPath 2.0
+XPath 1.0 whole-set conversion for public boolean comparisons. See [XPath 2.0
 general comparisons](https://www.w3.org/TR/xpath20/#id-general-comparisons)
 and [XPath 1.0 section 3.4](https://www.w3.org/TR/1999/REC-xpath-19991116/#booleans).
 
@@ -44,8 +44,25 @@ and [XPath 1.0 section 3.4](https://www.w3.org/TR/1999/REC-xpath-19991116/#boole
 
 The validator can repeat member selection when recording IDs. Keeping
 selection independent of side effects prevents rejected alternatives from
-leaking bindings. The assertion evaluator still supports a subset of XPath.
-The typed comparison callback covers assessed node pairs. Ordinary scalar
-conversions remain in the XPath engine.
+leaking bindings. Each schema literal retains its text and a shared snapshot
+of its in-scope namespaces. Resolve names when the selected datatype requires
+them, including individual union members. The space for bindings depends on
+the number and lengths of in-scope prefixes and URIs. Adding words to a
+string does not add bindings.
+
+Assertions and type alternatives use a subset of XPath 2.0. They share the
+public path engine, with typed evaluation for predicates and scalar
+expressions. Type alternatives see unassessed attributes. Keep integer and
+decimal literals exact through comparison, addition, subtraction and
+multiplication. Promote for float or double operands and explicit conversions.
+Compare two strings by Unicode code point. Public XPath and XSLT keep their
+XPath 1.0 number conversions. See [XPath 2.0 sections 3.1.1 and
+3.4](https://www.w3.org/TR/xpath20/#id-arithmetic).
+
+An empty or nilled element contributes no atomic items. Element-only
+content raises FOTY0012 when atomized. Node selection, effective boolean
+value and explicit string access remain available. Mixed and unassessed
+elements supply untyped atomic text. See [XPath 2.0 section
+2.5.2](https://www.w3.org/TR/xpath20/#id-typed-value).
 
 Run `cargo test --test review_properties --test xpath_conformance --test xsd_union --test xsd_assertions --test xsd_identity`.

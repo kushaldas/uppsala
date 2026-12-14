@@ -215,28 +215,14 @@ impl XsdValidator {
                 .filter(|v| v.is_fixed)
             {
                 let kind = self.simple_value_kind(ty, self.resolve_type(ty));
-                let same = match &kind {
-                    Some(super::validation::SimpleValueKind {
-                        base: bt,
-                        item,
-                        union: None,
-                        ..
-                    }) if matches!(
-                        item.as_ref().unwrap_or(bt),
-                        BuiltInType::QName | BuiltInType::NOTATION
-                    ) =>
-                    {
-                        value.qnames == fixed.qnames
-                    }
-                    _ => self.fixed_value_matches(
-                        doc,
-                        ValueContext::new(root, Some(value)),
-                        &value.text,
-                        kind.as_ref(),
-                        fixed,
-                        kind.as_ref(),
-                    ),
-                };
+                let same = self.fixed_value_matches(
+                    doc,
+                    ValueContext::new(root, Some(value)),
+                    &value.text,
+                    kind.as_ref(),
+                    fixed,
+                    kind.as_ref(),
+                );
                 if !value.is_fixed || !same {
                     return Err(XmlError::validation(format!(
                         "Conflicting fixed constraint on attribute '{}'",

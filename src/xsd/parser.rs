@@ -59,13 +59,17 @@ fn schema_value(
     value: &str,
     is_fixed: bool,
 ) -> super::types::ValueConstraint {
-    let resolver = std::cell::LazyCell::new(|| build_resolver_for_node(doc, node));
+    let resolver = build_resolver_for_node(doc, node);
     super::types::ValueConstraint {
         is_fixed,
         text: value.to_string(),
-        qnames: crate::parser::xml_tokens(value)
-            .map(|token| resolve_in_scope(&resolver, token, "value constraint").ok())
-            .collect(),
+        bindings: std::sync::Arc::new(
+            resolver
+                .in_scope_namespaces()
+                .into_iter()
+                .map(|(prefix, uri)| (prefix.to_owned(), uri.to_owned()))
+                .collect(),
+        ),
     }
 }
 

@@ -462,7 +462,6 @@ impl<'a, F: FnOnce() -> NamespaceResolver<'a>> ValueResolver
 pub(super) struct ValueContext<'a> {
     pub(super) node: NodeId,
     pub(super) fixed: Option<&'a ValueConstraint>,
-    pub(super) item: usize,
     // A list lends its lazy namespace environment to item facets, union
     // trials and recursive atomization. No cache outlives the value.
     pub(super) resolver: Option<&'a dyn ValueResolver>,
@@ -473,7 +472,6 @@ impl<'a> ValueContext<'a> {
         Self {
             node,
             fixed,
-            item: 0,
             resolver: None,
         }
     }
@@ -485,29 +483,34 @@ impl<'a> ValueContext<'a> {
         }
     }
 
-    /// Resolve a prefix for lexical validation and QName length facets.
+    /// Borrow the binding from the declaration or the value-local resolver.
     /// A failed schema lookup must never fall back to instance bindings.
-    fn namespace_length(self, doc: &Document, prefix: &str) -> Option<usize> {
-        if let Some(fixed) = self.fixed {
-            let (ns, _) = fixed.qnames.get(self.item)?.as_ref()?;
-            return Some(ns.as_ref().map_or(0, |uri| uri.chars().count()));
+    fn namespace(self, prefix: &str) -> Option<&'a str> {
+        if let Some(value) = self.fixed {
+            return value.namespace(prefix);
         }
-        let local;
-        let resolver = if let Some(cache) = self.resolver {
-            cache.get()
-        } else {
-            local = build_resolver_for_node(doc, self.node);
-            &local
-        };
+        let resolver = self.resolver?.get();
         if prefix.is_empty() {
-            Some(
-                resolver
-                    .resolve_default()
-                    .map_or(0, |uri| uri.chars().count()),
-            )
+            Some(resolver.resolve_default().map_or("", |uri| uri.as_ref()))
         } else {
-            resolver.resolve(prefix).map(|uri| uri.chars().count())
+            resolver.resolve(prefix).map(|uri| uri.as_ref())
         }
+    }
+
+    pub(super) fn expanded_name(self, token: &str) -> Option<(Option<&'a str>, &str)> {
+        let (prefix, local) = token.split_once(':').unwrap_or(("", token));
+        let uri = self.namespace(prefix)?;
+        Some(((!uri.is_empty()).then_some(uri), local))
+    }
+
+    fn namespace_length(self, doc: &Document, prefix: &str) -> Option<usize> {
+        let local = std::cell::LazyCell::new(|| build_resolver_for_node(doc, self.node));
+        Some(
+            self.with_resolver(&local)
+                .namespace(prefix)?
+                .chars()
+                .count(),
+        )
     }
 }
 

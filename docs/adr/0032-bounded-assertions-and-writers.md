@@ -21,6 +21,13 @@ success and type errors. An exhausted budget produces an assertion error.
 This limits comparisons per expression. The cost of comparing the values
 and the memory needed for atomization still depend on the input.
 
+Use the same budget for arithmetic in predicates and other XSD tests.
+Charge each atomic item in a sum. For decimal addition and subtraction,
+charge the sum of the operand text lengths. For multiplication, charge
+their product before allocating working digits. This bounds the nested
+digit loops and keeps temporary storage linear in the operand lengths.
+Short-circuited branches incur no arithmetic charge.
+
 Use one iterative depth-first traversal for formatting, compact bytes and
 namespace repair. Save open ancestors and indentation state, then unwind
 before visiting a sibling. A fragment stops at its original root. A

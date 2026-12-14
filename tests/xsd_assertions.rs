@@ -347,3 +347,179 @@ fn review_r19_list_against_untyped_text() {
         &[("<r a='0 10'>2</r>", true), ("<r a='0 10'>10</r>", false)],
     );
 }
+
+fn expression_schema(content: &str, test: &str) -> String {
+    format!(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="r"><xs:complexType>{content}<xs:assert test="{test}"/>
+        </xs:complexType></xs:element></xs:schema>"#
+    )
+}
+
+fn assertion_error(content: &str, test: &str, xml: &str, diagnostic: &str) {
+    let schema = expression_schema(content, test);
+    let validator = XsdValidator::from_schema(&parse(&schema).unwrap()).unwrap();
+    let errors = validator.validate(&parse(xml).unwrap());
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("Assertion") && e.message.contains(diagnostic)),
+        "{test} {errors:?}"
+    );
+}
+
+#[test]
+fn xsd_exact_literals_and_decimal_results() {
+    let attr = "<xs:attribute name='n' type='xs:integer'/>";
+    check(
+        &expression_schema(attr, "@n = 9007199254740993"),
+        &[
+            ("<r n='9007199254740992'/>", false),
+            ("<r n='9007199254740993'/>", true),
+        ],
+    );
+    check(
+        &expression_schema(attr, "9007199254740993 != @n and @n + 1 = 9007199254740993"),
+        &[("<r n='9007199254740992'/>", true)],
+    );
+    check(&expression_schema("", "1 != 1.0000000000000001 and 0.1 + .2 = .3 and -1.25 * .02 = -.025 and 0.3 - .1 = .2 and round(-1.5) = -1 and floor(9007199254740993.9) = 9007199254740993 and ceiling(-1.1) = -1"),
+        &[("<r/>",true)]);
+    for (ty, value, literal) in [
+        ("float", "16777216", "16777217"),
+        ("double", "9007199254740992", "9007199254740993"),
+    ] {
+        check(
+            &expression_schema(&attr.replace("integer", ty), &format!("@n = {literal}")),
+            &[(&format!("<r n='{value}'/>"), true)],
+        );
+    }
+}
+
+#[test]
+fn xsd_numeric_operands_and_predicates() {
+    let child = "<xs:sequence><xs:element name='n' type='xs:double' maxOccurs='2'/></xs:sequence>";
+    check(&expression_schema(child, "n + 1 = 101 and n - 1 = 99 and n * 2 = 200 and -n = -100 and sum(n) = 100 and number(n) = 100 and exists(n[. + 1 = 101]) and empty(n[1.0000000000000001])"),
+        &[("<r><n>1E2</n></r>",true),("<r><n>99</n></r>",false)]);
+    assertion_error(
+        child,
+        "not(n + 1 = 4)",
+        "<r><n>1</n><n>2</n></r>",
+        "XPTY0004",
+    );
+    let list = "<xs:attribute name='n'><xs:simpleType><xs:list itemType='xs:int'/></xs:simpleType></xs:attribute>";
+    check(
+        &expression_schema(list, "sum(@n) = 3"),
+        &[("<r n='1 2'/>", true), ("<r n=''/>", false)],
+    );
+    for expr in ["@n + 1 = 2", "number(@n) = 1", "round(@n) = 1"] {
+        assertion_error(list, expr, "<r n='1 2'/>", "XPTY0004");
+    }
+    assertion_error(
+        "<xs:attribute name='n' type='xs:string'/>",
+        "@n + 1 = 2",
+        "<r n='1'/>",
+        "XPTY0004",
+    );
+}
+
+#[test]
+fn xsd_scalar_strings_and_alternatives() {
+    check(
+        &expression_schema(
+            "",
+            "'a' &lt; 'b' and '10' &lt; '2' and 'b' >= 'a' and not('ä' &lt; 'z')",
+        ),
+        &[("<r/>", true)],
+    );
+    assertion_error("", "not('1' != 1)", "<r/>", "XPTY0004");
+    check(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r">
+        <xs:alternative test="'a' &lt; 'b' and 9007199254740993 != 9007199254740992" type="xs:string"/>
+        <xs:alternative type="xs:int"/></xs:element></xs:schema>"#,
+        &[("<r>word</r>", true)],
+    );
+}
+
+#[test]
+fn xsd_atomization_is_lazy_and_distinguishes_content_kinds() {
+    let model = "<xs:sequence><xs:element name='child' nillable='true'><xs:complexType>
+        <xs:sequence><xs:element name='leaf' type='xs:string'/></xs:sequence>
+        </xs:complexType></xs:element></xs:sequence>";
+    let xml = "<r><child><leaf>ok</leaf></child></r>";
+    for expr in [
+        "child = 'ok'",
+        "not(child = 'no')",
+        "child = child",
+        "child + 1 = 3",
+        "number(child) = 3",
+        "sum(child) = 3",
+    ] {
+        assertion_error(model, expr, xml, "FOTY0012");
+    }
+    check(
+        &expression_schema(
+            model,
+            "exists(child) and string(child) = 'ok' and (true() or child = 'ok')",
+        ),
+        &[(xml, true)],
+    );
+    check(
+        &expression_schema(
+            &model.replace("<xs:complexType>", "<xs:complexType mixed='true'>"),
+            "child = 'ok'",
+        ),
+        &[(xml, true)],
+    );
+    check(
+        &expression_schema(model, "not(child = '') and string(child) = ''"),
+        &[(
+            "<r><child xmlns:i='http://www.w3.org/2001/XMLSchema-instance' i:nil='true'/></r>",
+            true,
+        )],
+    );
+    check(
+        &expression_schema(
+            "<xs:sequence><xs:element name='child'><xs:complexType/></xs:element></xs:sequence>",
+            "not(child = '') and string(child) = ''",
+        ),
+        &[("<r><child/></r>", true)],
+    );
+}
+
+#[test]
+fn xsd_decimal_work_shares_the_expression_budget() {
+    let literal = "9".repeat(300);
+    let product = format!("{literal} * {literal} > 0");
+    check(&expression_schema("", &product), &[("<r/>", true)]);
+    assertion_error("", &format!("{product} and {product}"), "<r/>", "budget");
+    check(
+        &expression_schema("", &format!("{product} or {product}")),
+        &[("<r/>", true)],
+    );
+}
+
+#[test]
+fn xsd_arithmetic_matches_scaled_integers() {
+    fn scaled(value: i64, places: u32) -> String {
+        let d = 10i64.pow(places);
+        let sign = if value < 0 { "-" } else { "" };
+        format!(
+            "{sign}{}.{:0width$}",
+            value.abs() / d,
+            value.abs() % d,
+            width = places as usize
+        )
+    }
+    for a in [-1234, -10, -1, 0, 7, 100, 9999] {
+        for b in [-999, -5, 0, 1, 10, 1234] {
+            let (x, y) = (scaled(a, 2), scaled(b, 1));
+            let test = format!(
+                "{x} + {y} = {} and {x} - {y} = {} and {x} * {y} = {}",
+                scaled(a + b * 10, 2),
+                scaled(a - b * 10, 2),
+                scaled(a * b, 3)
+            );
+            check(&expression_schema("", &test), &[("<r/>", true)]);
+        }
+    }
+}

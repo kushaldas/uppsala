@@ -334,12 +334,14 @@ pub(super) fn check_facets(
                 // A union can select a non-QName member for an unbound token.
                 if !union && matches!(item.unwrap_or(base), QName | NOTATION) {
                     for value in values {
-                        // A scalar must supply exactly one name. A list can
-                        // be empty, and each token has its own saved binding.
-                        if (!list && value.qnames.len() != 1)
-                            || value.qnames.iter().any(Option::is_none)
-                            || !crate::parser::xml_tokens(&value.text)
-                                .all(crate::writer::is_valid_xml_qname)
+                        let mut tokens = crate::parser::xml_tokens(&value.text);
+                        if (!list && crate::parser::xml_tokens(&value.text).count() != 1)
+                            || tokens.any(|token| {
+                                !crate::writer::is_valid_xml_qname(token)
+                                    || value
+                                        .namespace(token.split_once(':').map_or("", |(p, _)| p))
+                                        .is_none()
+                            })
                         {
                             return Err(XmlError::validation(format!(
                                 "Invalid QName or unbound prefix in enumeration '{}'",

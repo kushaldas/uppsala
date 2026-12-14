@@ -851,3 +851,29 @@ fn review_r19_enumerated_notation_list_uses_item_bindings() {
         <xs:element name='r'><xs:complexType><xs:attribute name='a' type='L' fixed='gif gif'/></xs:complexType></xs:element>",
         &[("<r a='gif gif'/>", true), ("<r xmlns:p='urn:p' a='gif p:gif'/>", false)]);
 }
+
+#[test]
+fn literal_bindings_follow_the_declaration_through_fixed_and_supplied_values() {
+    let schema = "<xs:attribute name='code' type='xs:QName' fixed='p:x'/>
+        <xs:element name='r'><xs:complexType>
+        <xs:attribute ref='code' xmlns:q='urn:p' fixed='q:x'/>
+        <xs:attribute name='other' xmlns='urn:p' type='xs:QName' default='x'/>
+        <xs:assert test='@code = @other'/>
+        </xs:complexType></xs:element>";
+    check(
+        schema,
+        &[
+            ("<r xmlns:q='urn:shadow'/>", true),
+            ("<r xmlns:a='urn:p' code='a:x' other='a:x'/>", true),
+            ("<r xmlns:p='urn:wrong' code='p:x'/>", false),
+            ("<r other='x'/>", false),
+        ],
+    );
+    let error = build(&schema.replace("xmlns:q='urn:p'", "xmlns:q='urn:other'"))
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("Conflicting fixed constraint"),
+        "{error}"
+    );
+}

@@ -881,3 +881,16 @@ fn review_r19_id_tokenizes_each_node_in_a_set() {
     let xml = "<r><a>x\u{a0}y</a><a>z</a><n xml:id='x'/><n xml:id='y'/><n xml:id='z'/></r>";
     assert!(parse_and_eval(xml, "count(id(a)) = 1").to_boolean());
 }
+
+#[test]
+fn public_xpath_grouped_operators_keep_xpath_one_conversions() {
+    for expr in [
+        "true() and (false() or (true()))",
+        "6 div (1 + 2) = 2 and 5 mod (2) = 1",
+        "9007199254740992 = 9007199254740993",
+        "not('a' < 'b') and '10' > '2'",
+        "not(number(@n) = 100) and not(@n + 1 = 101)",
+    ] {
+        assert!(parse_and_eval("<r n='1E2'/>", expr).to_boolean(), "{expr}");
+    }
+}

@@ -230,3 +230,39 @@ fn review_r19_list_resolvers_across_assessments() {
         }
     }
 }
+
+#[test]
+fn schema_literal_storage_depends_on_bindings_not_words() {
+    for n in SIZES {
+        let words = "word ".repeat(n);
+        for kind in ["default", "fixed"] {
+            let v = build(&format!(
+                "<xs:element name='r' type='xs:string' {kind}='{words}'/>"
+            ));
+            let value = v
+                .elements
+                .values()
+                .next()
+                .unwrap()
+                .value_constraint
+                .as_ref()
+                .unwrap();
+            assert_eq!(value.bindings.len(), 4);
+            assert!(std::sync::Arc::ptr_eq(
+                &value.bindings,
+                &value.clone().bindings
+            ));
+        }
+        let v = build(&format!(
+            "<xs:simpleType name='T'><xs:restriction base='xs:string'>
+            <xs:enumeration value='{words}'/></xs:restriction></xs:simpleType>"
+        ));
+        let super::super::types::TypeDef::Simple(st) = v.types.values().next().unwrap() else {
+            panic!()
+        };
+        let super::super::types::Facet::Enumeration(values) = &st.facets[0] else {
+            panic!()
+        };
+        assert_eq!(values[0].bindings.len(), 4);
+    }
+}

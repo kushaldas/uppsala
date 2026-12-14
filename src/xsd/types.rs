@@ -128,10 +128,20 @@ pub(crate) struct ValueConstraint {
     pub(super) is_fixed: bool,
     /// The attribute value as written.
     pub(super) text: String,
-    /// Each whitespace-separated token of `text` read as a QName in the
-    /// declaration's namespace context (`None` when it is not one). Used
-    /// when the declared type is, or lists, `xs:QName`.
-    pub(super) qnames: Vec<Option<(Option<String>, String)>>,
+    /// Types can be resolved after composition. Save the environment once,
+    /// without interpreting the literal as a sequence of names.
+    pub(super) bindings: Arc<std::collections::BTreeMap<String, String>>,
+}
+
+impl ValueConstraint {
+    /// An absent default namespace is legal. A missing explicit prefix is not.
+    pub(super) fn namespace(&self, prefix: &str) -> Option<&str> {
+        if prefix.is_empty() {
+            Some(self.bindings.get("").map_or("", String::as_str))
+        } else {
+            self.bindings.get(prefix).map(String::as_str)
+        }
+    }
 }
 
 /// §3.11.2. A reference reuses the original selector and field bindings
