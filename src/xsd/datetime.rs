@@ -85,24 +85,101 @@ fn parse_duration(s: &str) -> Option<Duration<'_>> {
     })
 }
 
+const START: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+const REFERENCE_MONTHS: [u32; 4] = [1696 * 12 + 8, 1697 * 12 + 1, 1903 * 12 + 2, 1903 * 12 + 6];
+
+/// XSD 1.1 Datatypes §3.3.6. Compare the endpoints at all four
+/// reference dates. A tie at just one date also makes the order partial.
+pub(super) fn compare_durations(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let a = parse_duration(a)?;
+    let b = parse_duration(b)?;
+    if a.negative != b.negative {
+        return Some(b.negative.cmp(&a.negative));
+    }
+    let compare = |month| {
+        let x = a.elapsed_seconds(month);
+        let y = b.elapsed_seconds(month);
+        let order = x
+            .len()
+            .cmp(&y.len())
+            .then_with(|| x.iter().rev().cmp(y.iter().rev()))
+            .then_with(|| a.fraction.cmp(b.fraction));
+        if a.negative {
+            order.reverse()
+        } else {
+            order
+        }
+    };
+    let [first, rest @ ..] = REFERENCE_MONTHS;
+    let order = compare(first);
+    rest.into_iter()
+        .all(|m| compare(m) == order)
+        .then_some(order)
+}
+
+impl Duration<'_> {
+    /// Absolute elapsed whole seconds, least significant digit first.
+    /// Each reference is day one, so month addition never clips the day.
+    /// Split off full Gregorian cycles to keep the residual date in range
+    /// even for arbitrarily many digits of years or months.
+    fn elapsed_seconds(&self, start: u32) -> Vec<u32> {
+        fn day(index: u32) -> u32 {
+            let prev = index / 12 - 1;
+            let month = index % 12;
+            prev * 365 + prev / 4 - prev / 100
+                + prev / 400
+                + START[month as usize]
+                + u32::from(month >= 2 && is_leap_year(prev + 1))
+        }
+        let mut cycles: Vec<_> = self.month_digits().collect();
+        let mut rest = 0;
+        for digit in cycles.iter_mut().rev() {
+            let n = rest * 10 + *digit;
+            *digit = n / 4800;
+            rest = n % 4800;
+        }
+        let end = if self.negative {
+            start - rest
+        } else {
+            start + rest
+        };
+        let mut carry = u64::from(day(end).abs_diff(day(start))) * 86400;
+        let mut seconds = self.second_digits();
+        let mut result = Vec::new();
+        for digit in cycles {
+            carry +=
+                u64::from(digit) * 146097 * 86400 + u64::from(seconds.next().unwrap_or_default());
+            result.push((carry % 10) as u32);
+            carry /= 10;
+        }
+        for digit in seconds {
+            carry += u64::from(digit);
+            result.push((carry % 10) as u32);
+            carry /= 10;
+        }
+        while carry > 0 {
+            result.push((carry % 10) as u32);
+            carry /= 10;
+        }
+        while result.last() == Some(&0) {
+            result.pop();
+        }
+        result
+    }
+}
+
 pub(crate) fn is_valid_duration(s: &str) -> bool {
     parse_duration(s).is_some()
 }
 
-/// Compare calendar months separately from elapsed seconds. The decimal
-/// fraction is exact and cannot carry into the whole seconds.
+/// Use the same four-date relation for equality and bounds (§3.3.6.1).
 pub(super) fn durations_equal(a: &str, b: &str) -> bool {
-    let (Some(a), Some(b)) = (parse_duration(a), parse_duration(b)) else {
-        return false;
-    };
-    a.negative == b.negative
-        && a.fraction == b.fraction
-        && a.month_digits().eq(b.month_digits())
-        && a.second_digits().eq(b.second_digits())
+    compare_durations(a, b) == Some(std::cmp::Ordering::Equal)
 }
 
-/// Hashable counterpart of durations_equal. Digits are stored least
-/// significant first, with separators so months and seconds never mix.
+/// Encode the four displacements with one common sign and exact fraction.
+/// Calendar components alone would distinguish P400Y from P146097D.
 pub(super) fn duration_key(text: &str) -> Option<String> {
     let d = parse_duration(text)?;
     let mut key = String::new();
@@ -110,9 +187,10 @@ pub(super) fn duration_key(text: &str) -> Option<String> {
         key.push('-');
     }
     let digit = |n: u32| char::from(b'0' + n as u8);
-    key.extend(d.month_digits().map(digit));
-    key.push('/');
-    key.extend(d.second_digits().map(digit));
+    for month in REFERENCE_MONTHS {
+        key.extend(d.elapsed_seconds(month).into_iter().map(digit));
+        key.push('/');
+    }
     key.push('.');
     key.push_str(d.fraction);
     Some(key)
@@ -307,7 +385,6 @@ fn calendar_year(year: &str) -> u32 {
 
 /// Number of days preceding a validated date in its year.
 pub(super) fn days_before_date(year: &str, month: u32, day: u32) -> u32 {
-    const START: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
     START[month as usize - 1] + day - 1 + u32::from(month > 2 && is_leap_year(calendar_year(year)))
 }
 

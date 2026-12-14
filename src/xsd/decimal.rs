@@ -7,9 +7,9 @@
 
 use std::cmp::Ordering;
 
-/// Compare two values for ordering. First tries numeric decimal comparison;
-/// if either value is not a pure decimal, falls back to lexicographic comparison.
-/// This handles date/time types like gMonthDay (--MM-DD), date, dateTime, etc.
+/// Compare validated decimal or year digits numerically. Retain the lexical
+/// fallback for callers comparing unvalidated values. Ordered facets use
+/// compare_decimal_strings directly so invalid numerals remain unordered.
 pub(crate) fn compare_values(a: &str, b: &str) -> Ordering {
     compare_decimal_strings(a, b).unwrap_or_else(|| a.cmp(b))
 }
@@ -18,8 +18,7 @@ pub(crate) fn compare_values(a: &str, b: &str) -> Ordering {
 ///
 /// Returns `true` for strings like "123", "-45.67", "+0.5", "0".
 /// Returns `false` for empty strings, strings with multiple dots, or non-numeric characters.
-fn is_decimal_string(s: &str) -> bool {
-    let s = s.trim();
+pub(super) fn is_decimal_string(s: &str) -> bool {
     if s.is_empty() {
         return false;
     }
@@ -52,7 +51,7 @@ fn is_decimal_string(s: &str) -> bool {
 /// - Leading zeros in integer parts
 /// - Trailing zeros in fractional parts
 /// - Negative zero equals positive zero
-fn compare_decimal_strings(a: &str, b: &str) -> Option<Ordering> {
+pub(super) fn compare_decimal_strings(a: &str, b: &str) -> Option<Ordering> {
     let a = a.trim();
     let b = b.trim();
 

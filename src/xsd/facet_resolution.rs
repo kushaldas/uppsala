@@ -131,7 +131,7 @@ pub(super) fn resolve_named_simple_types(
     Ok(resolved)
 }
 
-fn list_builtin(bt: &BuiltInType) -> bool {
+pub(super) fn list_builtin(bt: &BuiltInType) -> bool {
     matches!(
         bt,
         BuiltInType::NMTOKENS | BuiltInType::IDREFS | BuiltInType::ENTITIES
@@ -320,6 +320,11 @@ pub(super) fn check_facets(
         let (name, allowed) = match facet {
             Facet::Pattern(_) => continue,
             Facet::Enumeration(values) => {
+                if atomic && *base == Boolean {
+                    return Err(XmlError::validation(
+                        "Invalid enumeration facet for boolean",
+                    ));
+                }
                 // A union can select a non-QName member for an unbound token.
                 if !union && matches!(item.unwrap_or(base), QName | NOTATION) {
                     for value in values {

@@ -20,33 +20,25 @@ use super::datetime::{
 use super::decimal::compare_values;
 use super::types::{BuiltInType, Facet, ValueConstraint, WhiteSpaceHandling};
 
-/// Check if a string is a valid NCName (non-colonized name).
-pub(crate) fn is_valid_ncname(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    let first = s.chars().next().unwrap();
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
-    }
-    s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+pub(crate) use crate::writer::is_valid_xml_ncname as is_valid_ncname;
+
+// XML 1.0 productions [4], [4a], [5] and [7]. A token has no special
+// first character, and both Name and Nmtoken allow colons.
+fn is_valid_xml_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(crate::parser::is_name_start_char)
+        && chars.all(crate::parser::is_name_char)
 }
 
-/// Check if a string is a valid XML Name (allows colons, unlike NCName).
-/// NameStartChar = letter | '_' | ':'
-/// NameChar = NameStartChar | digit | '.' | '-'
-/// Covers MS tests: Name001/004/005/006/014/017/018
-fn is_valid_xml_name(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    let first = s.chars().next().unwrap();
-    if !(first.is_ascii_alphabetic() || first == '_' || first == ':') {
-        return false;
-    }
-    s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+fn is_nmtoken(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(crate::parser::is_name_char)
+}
+
+// Datatypes §§3.4.21–24 permit a minus sign only on zero.
+fn unsigned_lexical(text: &str) -> &str {
+    text.strip_prefix('-')
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b == b'0'))
+        .unwrap_or(text)
 }
 
 /// Whether a type carries an XSD timezone/fractional-second lexical form whose
@@ -83,7 +75,7 @@ const DAY: i64 = 86_400;
 const MAX_TZ_OFFSET_SECONDS: i64 = 14 * 3_600;
 const G_TYPE_REFERENCE_YEAR: &str = "1972";
 
-fn compare_facet_values(
+pub(super) fn compare_facet_values(
     value: &str,
     facet_value: &str,
     base_type: &BuiltInType,
@@ -93,7 +85,18 @@ fn compare_facet_values(
         let right = temporal_key(facet_value, base_type)?;
         compare_temporal_instants(&left, &right)
     } else {
-        Some(compare_values(value, facet_value))
+        match base_type {
+            BuiltInType::Float => value
+                .parse::<f32>()
+                .ok()?
+                .partial_cmp(&facet_value.parse().ok()?),
+            BuiltInType::Double => value
+                .parse::<f64>()
+                .ok()?
+                .partial_cmp(&facet_value.parse().ok()?),
+            BuiltInType::Duration => super::datetime::compare_durations(value, facet_value),
+            _ => super::decimal::compare_decimal_strings(value, facet_value),
+        }
     }
 }
 
@@ -495,6 +498,8 @@ pub(super) fn validate_builtin_value(
     // ·lexical representation· before all other facet checks and type validation.
     let ws_mode = whitespace_for_type(bt);
     let normalized = apply_whitespace_normalization(text, &ws_mode);
+    // Collapse removes only XML whitespace. A further str::trim would
+    // silently accept non-XML separators such as U+00A0 around numbers.
     let text: &str = normalized.as_ref();
 
     match bt {
@@ -504,8 +509,7 @@ pub(super) fn validate_builtin_value(
         | BuiltInType::NormalizedString
         | BuiltInType::Token => {}
         BuiltInType::Boolean => {
-            let v = text.trim();
-            if !matches!(v, "true" | "false" | "1" | "0") {
+            if !matches!(text, "true" | "false" | "1" | "0") {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid boolean", text),
                     line: Some(doc.node_line(node)),
@@ -515,29 +519,7 @@ pub(super) fn validate_builtin_value(
         }
         // MS tests: decimal019-022/025 — reject scientific notation, INF, NaN
         BuiltInType::Decimal => {
-            let v = text.trim();
-            // XSD decimal lexical space: [+-]?digit+(.digit+)?
-            // Must NOT accept scientific notation (E/e), INF, NaN
-            let valid = {
-                let s = if v.starts_with('+') || v.starts_with('-') {
-                    &v[1..]
-                } else {
-                    v
-                };
-                if s.is_empty() {
-                    false
-                } else if let Some(dot_pos) = s.find('.') {
-                    let integer_part = &s[..dot_pos];
-                    let frac_part = &s[dot_pos + 1..];
-                    // Integer part can be empty if there's a fractional part (e.g., ".5")
-                    // but at least one of integer or fractional must be non-empty
-                    (integer_part.is_empty() || integer_part.chars().all(|c| c.is_ascii_digit()))
-                        && !frac_part.is_empty()
-                        && frac_part.chars().all(|c| c.is_ascii_digit())
-                } else {
-                    s.chars().all(|c| c.is_ascii_digit())
-                }
-            };
+            let valid = super::decimal::is_decimal_string(text);
             if !valid {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid decimal", text),
@@ -546,26 +528,14 @@ pub(super) fn validate_builtin_value(
                 });
             }
         }
-        // MS tests: float018/022-026, double018/022-026 — case-sensitive special values
+        // Datatypes §§3.3.4.2 and 3.3.5.2. Rust accepts additional
+        // spellings of infinity and NaN. Only delegate ordinary numerals.
         BuiltInType::Float | BuiltInType::Double => {
-            let v = text.trim();
-            let valid = if v == "INF" || v == "-INF" || v == "NaN" {
-                true
-            } else if v.eq_ignore_ascii_case("inf")
-                || v.eq_ignore_ascii_case("nan")
-                || v.eq_ignore_ascii_case("-nan")
-                || v.eq_ignore_ascii_case("+nan")
-                || v == "+INF"
-                || v == "+inf"
-                || v == "infinity"
-                || v == "+infinity"
-                || v == "-infinity"
-                || v.eq_ignore_ascii_case("infinity")
-            {
-                false
-            } else {
-                v.parse::<f64>().is_ok()
-            };
+            let valid = matches!(text, "INF" | "+INF" | "-INF" | "NaN")
+                || (text
+                    .bytes()
+                    .all(|c| matches!(c, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'))
+                    && text.parse::<f64>().is_ok());
             if !valid {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid float/double", text),
@@ -575,8 +545,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::Integer => {
-            let v = text.trim();
-            if v.parse::<i128>().is_err() {
+            if text.parse::<i128>().is_err() {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid integer", text),
                     line: Some(doc.node_line(node)),
@@ -585,8 +554,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::Long => {
-            let v = text.trim();
-            if v.parse::<i64>().is_err() {
+            if text.parse::<i64>().is_err() {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid long", text),
                     line: Some(doc.node_line(node)),
@@ -595,8 +563,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::Int => {
-            let v = text.trim();
-            if v.parse::<i32>().is_err() {
+            if text.parse::<i32>().is_err() {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid int", text),
                     line: Some(doc.node_line(node)),
@@ -605,8 +572,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::Short => {
-            let v = text.trim();
-            if v.parse::<i16>().is_err() {
+            if text.parse::<i16>().is_err() {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid short", text),
                     line: Some(doc.node_line(node)),
@@ -615,8 +581,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::Byte => {
-            let v = text.trim();
-            if v.parse::<i8>().is_err() {
+            if text.parse::<i8>().is_err() {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid byte", text),
                     line: Some(doc.node_line(node)),
@@ -624,61 +589,48 @@ pub(super) fn validate_builtin_value(
                 });
             }
         }
-        BuiltInType::NonNegativeInteger => {
-            let v = text.trim();
-            match v.parse::<i128>() {
-                Ok(n) if n >= 0 => {}
-                _ => {
-                    errors.push(ValidationError {
-                        message: format!("'{}' is not a valid nonNegativeInteger", text),
-                        line: Some(doc.node_line(node)),
-                        column: Some(doc.node_column(node)),
-                    });
-                }
+        BuiltInType::NonNegativeInteger => match text.parse::<i128>() {
+            Ok(n) if n >= 0 => {}
+            _ => {
+                errors.push(ValidationError {
+                    message: format!("'{}' is not a valid nonNegativeInteger", text),
+                    line: Some(doc.node_line(node)),
+                    column: Some(doc.node_column(node)),
+                });
             }
-        }
-        BuiltInType::PositiveInteger => {
-            let v = text.trim();
-            match v.parse::<i128>() {
-                Ok(n) if n > 0 => {}
-                _ => {
-                    errors.push(ValidationError {
-                        message: format!("'{}' is not a valid positiveInteger", text),
-                        line: Some(doc.node_line(node)),
-                        column: Some(doc.node_column(node)),
-                    });
-                }
+        },
+        BuiltInType::PositiveInteger => match text.parse::<i128>() {
+            Ok(n) if n > 0 => {}
+            _ => {
+                errors.push(ValidationError {
+                    message: format!("'{}' is not a valid positiveInteger", text),
+                    line: Some(doc.node_line(node)),
+                    column: Some(doc.node_column(node)),
+                });
             }
-        }
-        BuiltInType::NonPositiveInteger => {
-            let v = text.trim();
-            match v.parse::<i128>() {
-                Ok(n) if n <= 0 => {}
-                _ => {
-                    errors.push(ValidationError {
-                        message: format!("'{}' is not a valid nonPositiveInteger", text),
-                        line: Some(doc.node_line(node)),
-                        column: Some(doc.node_column(node)),
-                    });
-                }
+        },
+        BuiltInType::NonPositiveInteger => match text.parse::<i128>() {
+            Ok(n) if n <= 0 => {}
+            _ => {
+                errors.push(ValidationError {
+                    message: format!("'{}' is not a valid nonPositiveInteger", text),
+                    line: Some(doc.node_line(node)),
+                    column: Some(doc.node_column(node)),
+                });
             }
-        }
-        BuiltInType::NegativeInteger => {
-            let v = text.trim();
-            match v.parse::<i128>() {
-                Ok(n) if n < 0 => {}
-                _ => {
-                    errors.push(ValidationError {
-                        message: format!("'{}' is not a valid negativeInteger", text),
-                        line: Some(doc.node_line(node)),
-                        column: Some(doc.node_column(node)),
-                    });
-                }
+        },
+        BuiltInType::NegativeInteger => match text.parse::<i128>() {
+            Ok(n) if n < 0 => {}
+            _ => {
+                errors.push(ValidationError {
+                    message: format!("'{}' is not a valid negativeInteger", text),
+                    line: Some(doc.node_line(node)),
+                    column: Some(doc.node_column(node)),
+                });
             }
-        }
+        },
         BuiltInType::UnsignedLong => {
-            let v = text.trim();
-            if v.parse::<u64>().is_err() {
+            if unsigned_lexical(text).parse::<u64>().is_err() {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid unsignedLong", text),
                     line: Some(doc.node_line(node)),
@@ -687,8 +639,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::UnsignedInt => {
-            let v = text.trim();
-            if v.parse::<u32>().is_err() {
+            if unsigned_lexical(text).parse::<u32>().is_err() {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid unsignedInt", text),
                     line: Some(doc.node_line(node)),
@@ -697,8 +648,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::UnsignedShort => {
-            let v = text.trim();
-            if v.parse::<u16>().is_err() {
+            if unsigned_lexical(text).parse::<u16>().is_err() {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid unsignedShort", text),
                     line: Some(doc.node_line(node)),
@@ -707,8 +657,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::UnsignedByte => {
-            let v = text.trim();
-            if v.parse::<u8>().is_err() {
+            if unsigned_lexical(text).parse::<u8>().is_err() {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid unsignedByte", text),
                     line: Some(doc.node_line(node)),
@@ -717,8 +666,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::DateTime => {
-            let v = text.trim();
-            if !is_valid_datetime(v) {
+            if !is_valid_datetime(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid dateTime", text),
                     line: Some(doc.node_line(node)),
@@ -727,8 +675,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::Date => {
-            let v = text.trim();
-            if !is_valid_date(v) {
+            if !is_valid_date(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid date", text),
                     line: Some(doc.node_line(node)),
@@ -737,8 +684,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::Time => {
-            let v = text.trim();
-            if !is_valid_time(v) {
+            if !is_valid_time(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid time", text),
                     line: Some(doc.node_line(node)),
@@ -754,8 +700,7 @@ pub(super) fn validate_builtin_value(
             // (this also allows whitespace-separated tokens that reach here as a single anyURI
             // value to validate). Strict mode
             // keeps the space check.
-            let v = text.trim();
-            if !lenient && v.contains(' ') {
+            if !lenient && text.contains(' ') {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid anyURI", text),
                     line: Some(doc.node_line(node)),
@@ -764,8 +709,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::NCName | BuiltInType::ID | BuiltInType::IDREF => {
-            let v = text.trim();
-            if !is_valid_ncname(v) {
+            if !is_valid_ncname(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid NCName/ID/IDREF", text),
                     line: Some(doc.node_line(node)),
@@ -775,11 +719,10 @@ pub(super) fn validate_builtin_value(
         }
         // MS tests: language008/010 — enforce [a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})* pattern
         BuiltInType::Language => {
-            let v = text.trim();
-            let valid = if v.is_empty() {
+            let valid = if text.is_empty() {
                 false
             } else {
-                let subtags: Vec<&str> = v.split('-').collect();
+                let subtags: Vec<&str> = text.split('-').collect();
                 if subtags[0].is_empty()
                     || subtags[0].len() > 8
                     || !subtags[0].chars().all(|c| c.is_ascii_alphabetic())
@@ -802,12 +745,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::NMTOKEN => {
-            let v = text.trim();
-            if v.is_empty()
-                || !v
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
-            {
+            if !is_nmtoken(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid NMTOKEN", text),
                     line: Some(doc.node_line(node)),
@@ -816,20 +754,15 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::NMTOKENS => {
-            let v = text.trim();
-            if v.is_empty() {
+            if text.is_empty() {
                 errors.push(ValidationError {
                     message: "NMTOKENS must contain at least one token".to_string(),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             } else {
-                for token in v.split_whitespace() {
-                    if token.is_empty()
-                        || !token.chars().all(|c| {
-                            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
-                        })
-                    {
+                for token in text.split(' ') {
+                    if !is_nmtoken(token) {
                         errors.push(ValidationError {
                             message: format!("'{}' is not a valid NMTOKEN in NMTOKENS", token),
                             line: Some(doc.node_line(node)),
@@ -840,15 +773,14 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::IDREFS => {
-            let v = text.trim();
-            if v.is_empty() {
+            if text.is_empty() {
                 errors.push(ValidationError {
                     message: "IDREFS must contain at least one IDREF".to_string(),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             } else {
-                for token in v.split_whitespace() {
+                for token in text.split(' ') {
                     if !is_valid_ncname(token) {
                         errors.push(ValidationError {
                             message: format!("'{}' is not a valid IDREF in IDREFS", token),
@@ -860,8 +792,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::NOTATION => {
-            let v = text.trim();
-            if !is_valid_ncname(v) {
+            if !is_valid_ncname(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid NOTATION value", text),
                     line: Some(doc.node_line(node)),
@@ -870,8 +801,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::ENTITY => {
-            let v = text.trim();
-            if !is_valid_ncname(v) {
+            if !is_valid_ncname(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid ENTITY value", text),
                     line: Some(doc.node_line(node)),
@@ -880,15 +810,14 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::ENTITIES => {
-            let v = text.trim();
-            if v.is_empty() {
+            if text.is_empty() {
                 errors.push(ValidationError {
                     message: "ENTITIES must contain at least one ENTITY".to_string(),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             } else {
-                for token in v.split_whitespace() {
+                for token in text.split(' ') {
                     if !is_valid_ncname(token) {
                         errors.push(ValidationError {
                             message: format!("'{}' is not a valid ENTITY in ENTITIES", token),
@@ -900,8 +829,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::Duration => {
-            let v = text.trim();
-            if !is_valid_duration(v) {
+            if !is_valid_duration(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid duration", text),
                     line: Some(doc.node_line(node)),
@@ -910,8 +838,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::GYear => {
-            let v = text.trim();
-            if !is_valid_gyear(v) {
+            if !is_valid_gyear(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid gYear", text),
                     line: Some(doc.node_line(node)),
@@ -920,8 +847,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::GYearMonth => {
-            let v = text.trim();
-            if !is_valid_gyearmonth(v) {
+            if !is_valid_gyearmonth(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid gYearMonth", text),
                     line: Some(doc.node_line(node)),
@@ -930,8 +856,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::GMonth => {
-            let v = text.trim();
-            if !is_valid_gmonth(v) {
+            if !is_valid_gmonth(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid gMonth", text),
                     line: Some(doc.node_line(node)),
@@ -940,8 +865,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::GMonthDay => {
-            let v = text.trim();
-            if !is_valid_gmonthday(v) {
+            if !is_valid_gmonthday(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid gMonthDay", text),
                     line: Some(doc.node_line(node)),
@@ -950,8 +874,7 @@ pub(super) fn validate_builtin_value(
             }
         }
         BuiltInType::GDay => {
-            let v = text.trim();
-            if !is_valid_gday(v) {
+            if !is_valid_gday(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid gDay", text),
                     line: Some(doc.node_line(node)),
@@ -961,8 +884,7 @@ pub(super) fn validate_builtin_value(
         }
         // MS tests: Name001/004/005/006/014/017/018
         BuiltInType::Name => {
-            let v = text.trim();
-            if !is_valid_xml_name(v) {
+            if !is_valid_xml_name(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid Name", text),
                     line: Some(doc.node_line(node)),
@@ -973,15 +895,14 @@ pub(super) fn validate_builtin_value(
         // MS tests: QName001/004/005/007/008/010/011
         // Note: NOTATION is handled above (validates as NCName, not full QName).
         BuiltInType::QName => {
-            let v = text.trim();
-            if !crate::writer::is_valid_xml_qname(v) {
+            if !crate::writer::is_valid_xml_qname(text) {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid QName", text),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
-            } else if let Some(colon_pos) = v.find(':') {
-                let prefix = &v[..colon_pos];
+            } else if let Some(colon_pos) = text.find(':') {
+                let prefix = &text[..colon_pos];
                 if context.namespace_length(doc, prefix).is_none() {
                     errors.push(ValidationError {
                         message: format!("QName prefix '{}' is not bound", prefix),
@@ -1058,7 +979,7 @@ pub(super) fn type_aware_length(
         BuiltInType::HexBinary => return hex_binary_length(text),
         BuiltInType::Base64Binary => return base64_binary_length(text),
         BuiltInType::QName => {
-            let trimmed = text.trim();
+            let trimmed = text.trim_matches(crate::parser::is_xml_whitespace);
             let (prefix, local) = trimmed.split_once(':').unwrap_or(("", trimmed));
             context.namespace_length(doc, prefix)? + local.chars().count()
         }
@@ -1125,62 +1046,54 @@ pub(super) fn validate_facet(
             }
         }
         Facet::Enumeration(_) => unreachable!("enumerations need the schema's typed value context"),
-        Facet::MinInclusive(min) => match compare_facet_values(text.trim(), min, base_type) {
+        Facet::MinInclusive(min) => match compare_facet_values(text, min, base_type) {
             Some(Ordering::Less) => {
                 errors.push(ValidationError {
-                    message: format!("Value '{}' is less than minInclusive {}", text.trim(), min),
+                    message: format!("Value '{}' is less than minInclusive {}", text, min),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             }
             Some(_) => {}
-            None => push_facet_compare_error("minInclusive", text.trim(), min, doc, node, errors),
+            None => push_facet_compare_error("minInclusive", text, min, doc, node, errors),
         },
-        Facet::MaxInclusive(max) => match compare_facet_values(text.trim(), max, base_type) {
+        Facet::MaxInclusive(max) => match compare_facet_values(text, max, base_type) {
             Some(Ordering::Greater) => {
                 errors.push(ValidationError {
-                    message: format!("Value '{}' exceeds maxInclusive {}", text.trim(), max),
+                    message: format!("Value '{}' exceeds maxInclusive {}", text, max),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             }
             Some(_) => {}
-            None => push_facet_compare_error("maxInclusive", text.trim(), max, doc, node, errors),
+            None => push_facet_compare_error("maxInclusive", text, max, doc, node, errors),
         },
-        Facet::MinExclusive(min) => match compare_facet_values(text.trim(), min, base_type) {
+        Facet::MinExclusive(min) => match compare_facet_values(text, min, base_type) {
             Some(Ordering::Less | Ordering::Equal) => {
                 errors.push(ValidationError {
-                    message: format!(
-                        "Value '{}' is not greater than minExclusive {}",
-                        text.trim(),
-                        min
-                    ),
+                    message: format!("Value '{}' is not greater than minExclusive {}", text, min),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             }
             Some(_) => {}
-            None => push_facet_compare_error("minExclusive", text.trim(), min, doc, node, errors),
+            None => push_facet_compare_error("minExclusive", text, min, doc, node, errors),
         },
-        Facet::MaxExclusive(max) => match compare_facet_values(text.trim(), max, base_type) {
+        Facet::MaxExclusive(max) => match compare_facet_values(text, max, base_type) {
             Some(Ordering::Greater | Ordering::Equal) => {
                 errors.push(ValidationError {
-                    message: format!(
-                        "Value '{}' is not less than maxExclusive {}",
-                        text.trim(),
-                        max
-                    ),
+                    message: format!("Value '{}' is not less than maxExclusive {}", text, max),
                     line: Some(doc.node_line(node)),
                     column: Some(doc.node_column(node)),
                 });
             }
             Some(_) => {}
-            None => push_facet_compare_error("maxExclusive", text.trim(), max, doc, node, errors),
+            None => push_facet_compare_error("maxExclusive", text, max, doc, node, errors),
         },
         Facet::TotalDigits(max_digits) => {
             // Datatypes §4.3.11 bounds both the integer coefficient and
             // the scale. In 0.01 the first fractional zero counts.
-            let value = text.trim().trim_start_matches(['+', '-']);
+            let value = text.trim_start_matches(['+', '-']);
             let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
             let digits = whole.trim_start_matches('0').len() + fraction.trim_end_matches('0').len();
             if digits > *max_digits {

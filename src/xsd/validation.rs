@@ -750,9 +750,7 @@ impl XsdValidator {
                 ));
             }
             if ct.derived_by_extension == Some(false) {
-                if matches!(ct.content, ContentModel::Empty)
-                    && !Self::content_emptiable(parent, cache)
-                {
+                if Self::model_emptiable(&ct.content) && !Self::content_emptiable(parent, cache) {
                     return Err(XmlError::validation(
                         "Empty restriction requires an emptiable base content model",
                     ));
@@ -4087,7 +4085,12 @@ impl XsdValidator {
         context: ValueContext<'_>,
         errors: &mut Vec<ValidationError>,
     ) {
-        let Some(kind) = self.content_value_kind(ct) else {
+        // The candidate is already normalized. Interpret literals
+        // using the immediate base even when this step tightens whiteSpace.
+        let ContentModel::SimpleContent(base) = &ct.content else {
+            return;
+        };
+        let Some(kind) = self.simple_value_kind(base, self.resolve_type(base)) else {
             return;
         };
         for facet in &ct.simple_facets {
@@ -4429,6 +4432,12 @@ impl XsdValidator {
                 .split(crate::parser::is_xml_whitespace)
                 .filter(|s| !s.is_empty())
                 .collect();
+
+            // Only the three built-in lists have an implicit minLength of
+            // one. A user-defined list of the same item type may be empty.
+            if items.is_empty() && super::facet_resolution::list_builtin(&st.base) {
+                validate_builtin_value(text, &st.base, doc, context, errors, self.lenient);
+            }
 
             // Validate each item against the item type
             if let Some(ref item_bt) = st.item_type {

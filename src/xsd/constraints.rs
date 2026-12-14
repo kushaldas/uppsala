@@ -24,6 +24,7 @@ impl XsdValidator {
         // maximal list once, avoiding quadratic walks down long chains.
         let mut models = std::collections::HashMap::new();
         let mut prefixes = std::collections::HashSet::new();
+        let rules = self.named_facet_rules(doc, root)?;
         for td in self.types.values() {
             if let TypeDef::Complex(ct) = td {
                 complex.push(ct);
@@ -39,6 +40,9 @@ impl XsdValidator {
 
         loop {
             while let Some(ct) = complex.pop() {
+                if ct.name.is_none() {
+                    self.check_complex_facets(doc, root, ct, &rules)?;
+                }
                 // ct-props-correct (§3.4.6.1) counts a shared use once
                 // even if two group references reach it.
                 let mut uses = std::collections::HashMap::new();
@@ -53,6 +57,9 @@ impl XsdValidator {
                     }
                 }
                 if let Some(base) = ct.base_type.as_ref().and_then(|k| self.types.get(k)) {
+                    if let TypeDef::Complex(parent) = base {
+                        self.check_particle_restriction(ct, parent)?;
+                    }
                     let blocked = match (ct.derived_by_extension, base) {
                         (Some(true), TypeDef::Simple(st)) => st.final_extension,
                         (Some(true), TypeDef::Complex(ct)) => ct.final_extension,
@@ -121,8 +128,11 @@ impl XsdValidator {
             for ty in std::iter::once(&decl.type_ref).chain(decl.alternatives.iter().map(|a| &a.ty))
             {
                 if let TypeRef::Inline(td) = ty {
-                    if let TypeDef::Complex(ct) = td.as_ref() {
-                        complex.push(ct);
+                    match td.as_ref() {
+                        TypeDef::Complex(ct) => complex.push(ct),
+                        TypeDef::Simple(st) => {
+                            self.check_simple_facets(doc, root, st, &rules)?;
+                        }
                     }
                 }
             }
@@ -149,19 +159,6 @@ impl XsdValidator {
                 }
             }
         }
-        // src-identity-constraint 5 requires the same category, even for
-        // key and unique, which have different missing-field semantics.
-        for (name, kind) in references {
-            let Some(target) = identities.get(name).filter(|c| &c.kind == kind) else {
-                return Err(XmlError::validation(format!(
-                    "Invalid identity constraint reference '{}'",
-                    name.1
-                )));
-            };
-            self.identities
-                .entry(name.clone())
-                .or_insert_with(|| (*target).clone());
-        }
         for attr in attrs {
             // The {type definition} of an attribute declaration is simple
             // (§3.2.1), even for attributes without a value constraint.
@@ -172,6 +169,11 @@ impl XsdValidator {
                     "Attribute '{}' requires a simple type",
                     attr.name
                 )));
+            }
+            if let TypeRef::Inline(td) = &attr.type_ref {
+                if let TypeDef::Simple(st) = td.as_ref() {
+                    self.check_simple_facets(doc, root, st, &rules)?;
+                }
             }
             context_defaults |= attr.inheritable == Some(true);
             let Some(value) = &attr.value_constraint else {
@@ -227,13 +229,26 @@ impl XsdValidator {
                 }
             }
         }
+        // src-identity-constraint 5 requires the same category, even for
+        // key and unique, which have different missing-field semantics.
+        for (name, kind) in references {
+            let Some(target) = identities.get(name).filter(|c| &c.kind == kind) else {
+                return Err(XmlError::validation(format!(
+                    "Invalid identity constraint reference '{}'",
+                    name.1
+                )));
+            };
+            self.identities
+                .entry(name.clone())
+                .or_insert_with(|| (*target).clone());
+        }
         self.has_context_defaults = context_defaults;
         Ok(())
     }
 
     /// cos-valid-simple-default and cos-valid-default. Use the same lexical
     /// and facet checks as instance validation, with the original QName bindings.
-    fn check_default(
+    pub(super) fn check_default(
         &self,
         doc: &Document,
         node: NodeId,
@@ -303,15 +318,20 @@ impl XsdValidator {
             return cache.all_min == Some(0)
                 || merged.segments().iter().all(Self::particle_is_nullable);
         }
-        match &ct.content {
+        // A compositor-free extension of anyType inherits its wildcard.
+        Self::model_emptiable(&ct.content)
+            || (matches!(ct.content, ContentModel::SimpleContent(_))
+                && cache.content_kind == ContentKind::Mixed)
+    }
+
+    pub(super) fn model_emptiable(content: &ContentModel) -> bool {
+        match content {
             ContentModel::Choice(ps, min, _) => *min == 0 || Self::choice_is_nullable(ps),
             ContentModel::Sequence(ps, min, _) | ContentModel::All(ps, min) => {
                 *min == 0 || ps.iter().all(Self::particle_is_nullable)
             }
             ContentModel::Empty | ContentModel::Any => true,
-            // A compositor-free extension of anyType inherits its
-            // optional wildcard. True simple content cannot become empty.
-            ContentModel::SimpleContent(_) => cache.content_kind == ContentKind::Mixed,
+            ContentModel::SimpleContent(_) => false,
         }
     }
 }

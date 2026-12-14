@@ -223,7 +223,7 @@ impl XsdValidator {
                 }
             }
         }
-        let compare = |a, b: Option<NodeId>, unequal| {
+        let compare = |a, b: Option<NodeId>, unequal, budget: &crate::xpath::EvalBudget| {
             let left = values.get(&a);
             let right = b.and_then(|id| values.get(&id));
             // An empty atomized sequence has no pairs even if the other
@@ -234,8 +234,15 @@ impl XsdValidator {
             let (Some(left), Some(right)) = (left, right) else {
                 return Ok(None);
             };
+            // XPath already charged one visit per node pair. Atomizing a
+            // list can expand that pair. Charge only items actually visited.
+            let mut first = true;
             for l in left {
                 for r in right {
+                    if !first {
+                        budget.charge(1)?;
+                    }
+                    first = false;
                     if unequal != xpath_atomic_equal(l, r)? {
                         return Ok(Some(true));
                     }

@@ -888,7 +888,7 @@ pub(crate) struct ComplexTypeDef {
     /// SimpleContent. Keep the explicit XML form for base checks (§3.4.2).
     pub(super) explicit_simple_content: bool,
     pub(super) extends_any_type: bool,
-    pub(super) simple_facets: Vec<Facet>,
+    pub(super) simple_facets: FacetSet,
     /// Block constraint: blocks xsi:type substitution by these derivation methods.
     pub(super) block_extension: bool,
     pub(super) block_restriction: bool,
@@ -994,7 +994,7 @@ pub(super) enum UnionMembers {
 pub(crate) struct SimpleTypeDef {
     pub(super) name: Option<String>,
     pub(super) base: BuiltInType,
-    pub(super) facets: Vec<Facet>,
+    pub(super) facets: FacetSet,
     /// Union members in schema order (§3.16.2.4), shared by restrictions.
     /// For lists this describes the item union, applied to each token.
     pub(super) union_members: Option<Box<UnionMembers>>,
@@ -1078,6 +1078,34 @@ pub(crate) enum BuiltInType {
     AnySimpleType,
 }
 
+/// Preserve restriction boundaries when an anonymous base is flattened.
+/// The instance validator can still scan one contiguous slice.
+#[derive(Debug, Clone, Default)]
+pub(super) struct FacetSet {
+    pub(super) values: Vec<Facet>,
+    pub(super) steps: Vec<FacetStep>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FacetStep {
+    pub(super) start: usize,
+    pub(super) fixed: Vec<String>,
+}
+
+impl std::ops::Deref for FacetSet {
+    type Target = [Facet];
+    fn deref(&self) -> &[Facet] {
+        &self.values
+    }
+}
+impl<'a> IntoIterator for &'a FacetSet {
+    type Item = &'a Facet;
+    type IntoIter = std::slice::Iter<'a, Facet>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// Facets for restricting simple types.
 ///
 /// Each variant represents a different constraining facet from XSD Part 2.
@@ -1124,7 +1152,7 @@ pub(super) fn xsi_attribute(name: &str) -> Option<&'static AttributeDecl> {
         let locations = TypeRef::Inline(Arc::new(TypeDef::Simple(SimpleTypeDef {
             name: None,
             base: BuiltInType::AnySimpleType,
-            facets: vec![],
+            facets: FacetSet::default(),
             is_list: true,
             item_type: Some(AnyURI),
             contains_list: true,

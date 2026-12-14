@@ -319,7 +319,7 @@ pub(crate) fn is_xml_whitespace(c: char) -> bool {
 }
 
 /// Check if a character is valid as the start of an XML Name.
-fn is_name_start_char(c: char) -> bool {
+pub(crate) fn is_name_start_char(c: char) -> bool {
     matches!(c,
         ':' | 'A'..='Z' | '_' | 'a'..='z' |
         '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' |
@@ -332,7 +332,7 @@ fn is_name_start_char(c: char) -> bool {
 }
 
 /// Check if a character is valid as a subsequent character in an XML Name.
-fn is_name_char(c: char) -> bool {
+pub(crate) fn is_name_char(c: char) -> bool {
     is_name_start_char(c)
         || matches!(c,
             '-' | '.' | '0'..='9' | '\u{B7}' |

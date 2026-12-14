@@ -1281,3 +1281,685 @@ fn review_r16_partial_order_at_year_boundary() {
     );
     instance(&v, &format!("<r>{b}-01-01T00:00:00Z</r>"), None);
 }
+
+// PR 83 round 17. Facets are schema components even on unused types.
+#[test]
+fn review_facet_literals_require_the_resolved_base() {
+    let types = "<xs:simpleType name='L'><xs:list itemType='xs:int'/></xs:simpleType>
+        <xs:simpleType name='U'><xs:union memberTypes='xs:int xs:boolean'/></xs:simpleType>
+        <xs:simpleType name='A'><xs:restriction base='xs:int'><xs:minInclusive value='10'/></xs:restriction></xs:simpleType>";
+    for (base, facet, value) in [
+        ("xs:boolean", "enumeration", "true"),
+        ("xs:boolean", "enumeration", "bogus"),
+        ("xs:int", "maxInclusive", "abc"),
+        ("xs:byte", "enumeration", "128"),
+        ("xs:date", "minInclusive", "2023-02-29"),
+        ("L", "enumeration", "1 bad"),
+        ("U", "enumeration", "bad"),
+        ("A", "enumeration", "9"),
+        ("A", "minInclusive", "8"),
+    ] {
+        let f = format!("<xs:{facet} value='{value}'/>");
+        let bodies=[
+            review_restriction(base,&f),
+            format!("<xs:simpleType name='T'><xs:restriction base='{base}'>{f}</xs:restriction></xs:simpleType>"),
+            format!("<xs:complexType name='B'><xs:simpleContent><xs:extension base='{base}'/></xs:simpleContent></xs:complexType>
+                <xs:complexType name='D'><xs:simpleContent><xs:restriction base='B'>{f}</xs:restriction></xs:simpleContent></xs:complexType>"),
+        ];
+        for body in bodies {
+            invalid_schema(&format!("{types}{body}"), &[&facet.to_lowercase()]);
+        }
+    }
+    let v = build(&format!(
+        "{types}{}",
+        review_restriction("U", "<xs:enumeration value='true'/>")
+    ))
+    .unwrap();
+    instance(&v, "<r>true</r>", None);
+    instance(&v, "<r>false</r>", Some("allowed values"));
+}
+
+#[test]
+fn review_fixed_and_monotone_facets() {
+    for flag in ["true", "1", "false"] {
+        let base = format!(
+            "<xs:simpleType name='A'><xs:restriction base='xs:string'>
+            <xs:maxLength value='10' fixed='{flag}'/></xs:restriction></xs:simpleType>
+            <xs:simpleType name='B'><xs:restriction base='A'/></xs:simpleType>"
+        );
+        for n in ["5", "010", "12"] {
+            let body = format!(
+                "{base}{}",
+                review_restriction("B", &format!("<xs:maxLength value='{n}'/>"))
+            );
+            if n == "12" || n == "5" && flag != "false" {
+                invalid_schema(&body, &["maxlength"]);
+            } else {
+                build(&body).unwrap();
+            }
+        }
+    }
+    for facets in [
+        "<xs:minLength value='3'/><xs:maxLength value='2'/>",
+        "<xs:length value='2'/><xs:minLength value='3'/>",
+    ] {
+        invalid_schema(&review_restriction("xs:string", facets), &["length"]);
+    }
+    invalid_schema(
+        &review_restriction(
+            "xs:int",
+            "<xs:minInclusive value='3'/><xs:maxExclusive value='3'/>",
+        ),
+        &["exclusive", "inclusive"],
+    );
+}
+
+#[test]
+fn review_ordered_numeric_and_duration_facets() {
+    for (ty, lower, below, equal, above) in [
+        ("float", "1E1", "2E0", "10", "11"),
+        ("double", "1E1", "2E0", "10", "11"),
+        ("duration", "P2D", "P1D", "PT48H", "P10D"),
+        ("duration", "-P2D", "-P10D", "-PT48H", "-P1D"),
+        ("duration", "P1Y", "P11M", "P12M", "P13M"),
+        ("duration", "PT0.01S", "PT.009S", "PT.010S", "PT.011S"),
+    ] {
+        for facet in [
+            "minInclusive",
+            "minExclusive",
+            "maxInclusive",
+            "maxExclusive",
+        ] {
+            let v = build(&review_restriction(
+                &format!("xs:{ty}"),
+                &format!("<xs:{facet} value='{lower}'/>"),
+            ))
+            .unwrap();
+            for (value, ok) in [
+                (below, facet.starts_with("max")),
+                (equal, facet.ends_with("Inclusive")),
+                (above, facet.starts_with("min")),
+            ] {
+                instance(
+                    &v,
+                    &format!("<r>{value}</r>"),
+                    (!ok).then_some(&facet.to_lowercase()),
+                );
+            }
+            if ty != "duration" {
+                instance(&v, "<r>NaN</r>", Some("cannot compare"));
+            }
+        }
+    }
+    for ty in ["float", "double"] {
+        let v = build(&review_restriction(
+            &format!("xs:{ty}"),
+            "<xs:maxInclusive value='16777216'/>",
+        ))
+        .unwrap();
+        instance(
+            &v,
+            "<r>16777217</r>",
+            (ty == "double").then_some("maxinclusive"),
+        );
+    }
+    let v = build(&review_restriction(
+        "xs:duration",
+        "<xs:maxInclusive value='P30D'/>",
+    ))
+    .unwrap();
+    instance(&v, "<r>P1M</r>", Some("cannot compare"));
+    instance(&v, "<r>P29D</r>", None);
+}
+
+#[test]
+fn review_typed_item_budget() {
+    for (op, full, early) in [("=", "b", "a"), ("!=", "a", "b")] {
+        let v=build(&format!("<xs:simpleType name='L'><xs:list itemType='xs:string'/></xs:simpleType>
+        <xs:element name='r'><xs:complexType><xs:attribute name='a' type='L'/><xs:attribute name='b' type='L'/>
+        <xs:assert test='@a {op} @b'/></xs:complexType></xs:element>")).unwrap();
+        for n in [128, 256, 512] {
+            let xml = |x: &str| {
+                format!(
+                    "<r a='{}' b='{}'/>",
+                    "a ".repeat(n),
+                    format!("{x} ").repeat(n)
+                )
+            };
+            instance(&v, &xml(early), None);
+            let e = errors(&v, &xml(full));
+            assert_eq!(e.len(), 1);
+            assert!(e[0].message.contains("Assertion"));
+            assert_eq!(e[0].message.contains("budget"), n * n > 100_000, "{e:?}");
+        }
+    }
+}
+
+#[test]
+fn review_nullable_restrictions_preserve_required_content() {
+    for min in [0, 1] {
+        let base=format!("<xs:group name='G'><xs:sequence/></xs:group>
+          <xs:complexType name='A'><xs:sequence><xs:element name='x' minOccurs='{min}'/></xs:sequence></xs:complexType>
+          <xs:complexType name='B'><xs:complexContent><xs:extension base='A'/></xs:complexContent></xs:complexType>");
+        for model in [
+            "<xs:group ref='G'/>",
+            "<xs:sequence><xs:element name='x' minOccurs='0'/></xs:sequence>",
+            "<xs:sequence minOccurs='0'><xs:element name='x'/></xs:sequence>",
+            "<xs:choice minOccurs='0'><xs:element name='x'/></xs:choice>",
+        ] {
+            let body=format!("{base}<xs:element name='r'><xs:complexType><xs:complexContent>
+                <xs:restriction base='B'>{model}</xs:restriction></xs:complexContent></xs:complexType></xs:element>");
+            if min == 1 {
+                invalid_schema(&body, &["emptiable"]);
+            } else {
+                instance(&build(&body).unwrap(), "<r/>", None);
+            }
+        }
+    }
+}
+
+#[test]
+fn review_production_wildcard_union() {
+    for (a, b) in [("##other", "##local"), ("##local", "##other")] {
+        let source=format!("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' xmlns:t='urn:t' targetNamespace='urn:t'>
+            <xs:complexType name='B'><xs:anyAttribute namespace='{a}' processContents='skip'/></xs:complexType>
+            <xs:complexType name='D'><xs:complexContent><xs:extension base='t:B'><xs:anyAttribute namespace='{b}' processContents='skip'/>
+            </xs:extension></xs:complexContent></xs:complexType><xs:element name='r' type='t:D'/></xs:schema>");
+        let v = XsdValidator::from_schema(&parse(&source).unwrap()).unwrap();
+        instance(
+            &v,
+            "<t:r xmlns:t='urn:t' xmlns:f='urn:f' x='y' f:x='y'/>",
+            None,
+        );
+        instance(&v, "<t:r xmlns:t='urn:t' t:x='y'/>", Some("wildcard"));
+    }
+}
+
+#[test]
+fn review_floating_lexical_space() {
+    for ty in ["xs:float", "xs:double"] {
+        let v = build(&review_restriction(ty, "<xs:maxInclusive value='+INF'/>")).unwrap();
+        for n in ["INF", "+INF", "-INF", "1.2E-3"] {
+            instance(&v, &format!("<r>{n}</r>"), None);
+        }
+        for n in ["-inf", "-Infinity", "+Infinity", "-NaN", "nan"] {
+            invalid_schema(
+                &review_restriction(ty, &format!("<xs:maxInclusive value='{n}'/>")),
+                &["maxinclusive"],
+            );
+            assert!(!accepts(&v, &format!("<r>{n}</r>")));
+        }
+    }
+}
+
+#[test]
+fn review_duration_cycles_and_partial_order() {
+    for zeros in [0, 45] {
+        let suffix = "0".repeat(zeros);
+        for sign in ["", "-"] {
+            let days = format!("{sign}P146097{suffix}D");
+            let years = format!("{sign}P400{suffix}Y");
+            let v = build(&review_restriction(
+                "xs:duration",
+                &format!("<xs:minInclusive value='{days}'/><xs:maxInclusive value='{days}'/>"),
+            ))
+            .unwrap();
+            instance(&v, &format!("<r>{years}</r>"), None);
+            assert!(!accepts(
+                &v,
+                &format!("<r>{years}T0.000000000000000001S</r>")
+            ));
+        }
+    }
+    let v = build(&review_restriction(
+        "xs:duration",
+        "<xs:minInclusive value='P1M'/>",
+    ))
+    .unwrap();
+    // Equal at July 1 but longer at February 1.
+    instance(&v, "<r>P31D</r>", Some("cannot compare"));
+    instance(&v, "<r>P32D</r>", None);
+}
+
+#[test]
+fn review_facet_inheritance_across_component_boundaries() {
+    let a="<xs:simpleType name='A'><xs:restriction base='xs:double'><xs:minExclusive value='1E1' fixed='1'/></xs:restriction></xs:simpleType>
+        <xs:complexType name='B'><xs:simpleContent><xs:extension base='A'/></xs:simpleContent></xs:complexType>";
+    for value in ["10", "11", "9"] {
+        let source=format!("{a}<xs:complexType name='C'><xs:simpleContent><xs:restriction base='B'><xs:minExclusive value='{value}'/></xs:restriction></xs:simpleContent></xs:complexType><xs:element name='r' type='C'/>");
+        if value == "10" {
+            let v = build(&source).unwrap();
+            instance(&v, "<r>10</r>", Some("minexclusive"));
+            instance(&v, "<r>11</r>", None);
+        } else {
+            invalid_schema(&source, &["minexclusive"]);
+        }
+    }
+    for body in [
+        "<xs:attribute name='a'><xs:simpleType><xs:restriction base='xs:int'><xs:enumeration value='bad'/></xs:restriction></xs:simpleType></xs:attribute>",
+        "<xs:simpleType name='U'><xs:union><xs:simpleType><xs:restriction base='xs:byte'><xs:enumeration value='128'/></xs:restriction></xs:simpleType></xs:union></xs:simpleType>",
+        "<xs:simpleType name='L'><xs:list><xs:simpleType><xs:restriction base='xs:int'><xs:enumeration value='bad'/></xs:restriction></xs:simpleType></xs:list></xs:simpleType>",
+        "<xs:simpleType name='Binary'><xs:restriction base='xs:base64Binary'><xs:enumeration value='M0SyLMT='/></xs:restriction></xs:simpleType>"
+    ]{invalid_schema(body,&["enumeration"]);}
+    let base="<xs:simpleType name='A'><xs:restriction base='xs:int'><xs:enumeration value='5'/><xs:enumeration value='7'/></xs:restriction></xs:simpleType>";
+    invalid_schema(
+        &format!(
+            "{base}{}",
+            review_restriction("A", "<xs:minInclusive value='6'/>")
+        ),
+        &["mininclusive"],
+    );
+    build(&format!(
+        "{base}{}",
+        review_restriction("A", "<xs:minInclusive value='5'/>")
+    ))
+    .unwrap();
+}
+
+#[test]
+fn review_deep_writer_fallback() {
+    use uppsala::{Document, Parser, QName};
+    // A small stack exercises the fallback even when parser limits are
+    // raised or bypassed. The deepest text exceeds the stream flush limit.
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let n = 512;
+            let text = "a".repeat(90_000);
+            let xml = format!("{}{}{}", "<x>".repeat(n), text, "</x>".repeat(n));
+            let compact = Parser::new()
+                .with_max_depth(n as u32 + 1)
+                .parse(&xml)
+                .unwrap();
+            let mut doc = Document::new();
+            let mut parent = doc.root();
+            for _ in 0..n {
+                let child = doc.create_element(QName::local("x"));
+                doc.append_child(parent, child);
+                parent = child;
+            }
+            let child = doc.create_text(text);
+            doc.append_child(parent, child);
+            for d in [&doc, &compact] {
+                for opts in [XmlWriteOptions::compact(), XmlWriteOptions::pretty("")] {
+                    let root = d.document_element().unwrap();
+                    let mut stream = Vec::new();
+                    d.write_node_standalone_to_writer(root, &opts, false, &mut stream)
+                        .unwrap();
+                    let mut bytes = Vec::new();
+                    d.write_node_standalone_bytes(root, &opts, false, &mut bytes);
+                    assert_eq!(stream, bytes);
+                    let mut formatted = String::new();
+                    d.write_node_to_with_options(d.root(), &mut formatted, &opts)
+                        .unwrap();
+                    assert_eq!(stream, formatted.as_bytes());
+                    assert_eq!(formatted.replace('\n', ""), xml);
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn review_builtin_list_minimum_survives_restriction() {
+    for base in ["xs:NMTOKENS", "xs:IDREFS", "xs:ENTITIES"] {
+        for (facet, value) in [
+            ("enumeration", ""),
+            ("minLength", "0"),
+            ("maxLength", "0"),
+            ("length", "0"),
+        ] {
+            invalid_schema(
+                &review_restriction(base, &format!("<xs:{facet} value='{value}'/>")),
+                &[&facet.to_lowercase()],
+            );
+        }
+        let v = build(&review_restriction(base, "<xs:maxLength value='2'/>")).unwrap();
+        instance(&v, "<r/>", Some("at least one"));
+    }
+    let body = "<xs:simpleType name='L'><xs:list itemType='xs:NMTOKEN'/></xs:simpleType>";
+    let v = build(&format!(
+        "{body}{}",
+        review_restriction("L", "<xs:enumeration value=''/>")
+    ))
+    .unwrap();
+    instance(&v, "<r/>", None);
+}
+
+#[test]
+fn review_numeric_facet_lexical_space() {
+    for token in [".", "&#xA0;1", "1&#xA0;"] {
+        invalid_schema(
+            &review_restriction("xs:decimal", &format!("<xs:maxInclusive value='{token}'/>")),
+            &["maxinclusive"],
+        );
+    }
+    let v = build(&review_restriction(
+        "xs:decimal",
+        "<xs:maxInclusive value='&#x9;1. '/>",
+    ))
+    .unwrap();
+    instance(&v, "<r>1.</r>", None);
+    instance(&v, "<r>1.1</r>", Some("maxinclusive"));
+    instance(&v, "<r>&#xA0;1</r>", Some("decimal"));
+}
+
+#[test]
+fn review_typed_comparisons_share_one_expression_budget() {
+    // Each search fits on its own. Only the second search can exhaust
+    // the expression's remaining visits.
+    let v = build(
+        "<xs:simpleType name='L'><xs:list itemType='xs:string'/></xs:simpleType>
+         <xs:element name='r'><xs:complexType>
+           <xs:attribute name='a' type='L'/><xs:attribute name='b' type='L'/>
+           <xs:attribute name='c' type='L'/>
+           <xs:assert test='@a = @b or @a = @c'/>
+         </xs:complexType></xs:element>",
+    )
+    .unwrap();
+    let xml = |c: &str| {
+        format!(
+            "<r a='{}' b='{}' c='{c}'/>",
+            "a ".repeat(256),
+            "b ".repeat(256)
+        )
+    };
+    instance(&v, &xml("a"), None);
+    let within = errors(&v, &xml(&"c ".repeat(128)));
+    assert_eq!(within.len(), 1);
+    assert_eq!(within[0].message, "Assertion '@a = @b or @a = @c' failed");
+    instance(&v, &xml(&"c ".repeat(256)), Some("budget"));
+}
+
+#[test]
+fn review_writer_restores_shadowed_bindings_at_fragment_boundaries() {
+    use uppsala::{Document, QName};
+    let mut doc = Document::new();
+    let root = doc.create_element(QName::full("p", "urn:a", "root"));
+    doc.append_child(doc.root(), root);
+    let branch = doc.create_element(QName::full("p", "urn:b", "branch"));
+    doc.append_child(root, branch);
+    let leaf = doc.create_element(QName::full("p", "urn:b", "leaf"));
+    doc.append_child(branch, leaf);
+    let sibling = doc.create_element(QName::full("p", "urn:a", "next"));
+    doc.append_child(root, sibling);
+    let expected = r#"<p:root xmlns:p="urn:a"><p:branch xmlns:p="urn:b"><p:leaf/></p:branch><p:next/></p:root>"#;
+    for opts in [XmlWriteOptions::compact(), XmlWriteOptions::pretty("")] {
+        let mut out = Vec::new();
+        doc.write_node_standalone_to_writer(root, &opts, false, &mut out)
+            .unwrap();
+        let xml = String::from_utf8(out).unwrap().replace('\n', "");
+        assert_eq!(xml, expected);
+        parse(&xml).unwrap();
+        let fragment = doc.node_to_xml_with_options(branch, &opts);
+        assert_eq!(
+            fragment.replace('\n', ""),
+            r#"<p:branch xmlns:p="urn:b"><p:leaf/></p:branch>"#
+        );
+    }
+}
+
+#[test]
+fn review_recheck_unsigned_zero() {
+    for ty in [
+        "unsignedByte",
+        "unsignedShort",
+        "unsignedInt",
+        "unsignedLong",
+    ] {
+        let v = build(&format!(
+            "<xs:element name='r' type='xs:{ty}' fixed='-00'/>"
+        ))
+        .unwrap();
+        for n in ["-00", "+0", "0"] {
+            instance(&v, &format!("<r>{n}</r>"), None);
+        }
+        let v = build(&review_restriction(
+            &format!("xs:{ty}"),
+            "<xs:minInclusive value='-00'/><xs:enumeration value='-0'/>",
+        ))
+        .unwrap();
+        instance(&v, "<r>0</r>", None);
+        for n in ["-1", "--0", "-"] {
+            instance(&v, &format!("<r>{n}</r>"), Some("not a valid unsigned"));
+        }
+    }
+}
+
+#[test]
+fn review_recheck_xml_name_classes() {
+    for ty in ["Name", "NCName", "NMTOKEN", "NMTOKENS"] {
+        let v = build(&review_restriction(
+            &format!("xs:{ty}"),
+            "<xs:enumeration value='é'/>",
+        ))
+        .unwrap();
+        instance(&v, "<r>é</r>", None);
+        let v = build(&format!("<xs:element name='r' type='xs:{ty}'/>")).unwrap();
+        for (text, ok) in [
+            ("名\u{301}", true),
+            ("\u{301}", ty.starts_with("NMTOKEN")),
+            ("a:b", ty != "NCName"),
+            ("名 é", ty == "NMTOKENS"),
+            ("?", false),
+        ] {
+            assert_eq!(accepts(&v, &format!("<r>{text}</r>")), ok, "{ty} {text}");
+        }
+    }
+}
+
+#[test]
+fn review_recheck_bounds_by_kind() {
+    for (side, next, last) in [("min", 11, 12), ("max", 9, 8)] {
+        for (old, new) in [("Inclusive", "Exclusive"), ("Exclusive", "Inclusive")] {
+            let pre = format!("<xs:simpleType name='A'><xs:restriction base='xs:int'><xs:{side}{old} fixed='true' value='10'/></xs:restriction></xs:simpleType>
+                <xs:simpleType name='B'><xs:restriction base='A'><xs:{side}{new} value='{next}'/></xs:restriction></xs:simpleType>");
+            build(&pre).unwrap();
+            invalid_schema(
+                &format!(
+                    "{pre}{}",
+                    review_restriction("B", &format!("<xs:{side}{old} value='{last}'/>"))
+                ),
+                &[side],
+            );
+        }
+    }
+}
+
+#[test]
+fn review_recheck_exclusive_empty_interval() {
+    let v = build(&review_restriction(
+        "xs:int",
+        "<xs:minExclusive value='2'/><xs:maxExclusive value='2'/>",
+    ))
+    .unwrap();
+    for n in [1, 2, 3] {
+        instance(&v, &format!("<r>{n}</r>"), Some("exclusive"));
+    }
+    invalid_schema(&format!("<xs:simpleType name='B'><xs:restriction base='xs:int'><xs:minExclusive value='2'/></xs:restriction></xs:simpleType>{}",review_restriction("B","<xs:maxExclusive value='2'/>")), &["max"]);
+}
+
+#[test]
+fn review_recheck_enumeration_base_whitespace() {
+    let ws = "<xs:whiteSpace value='collapse'/>";
+    let en = "<xs:enumeration value=' a '/>";
+    for f in [format!("{ws}{en}"), format!("{en}{ws}")] {
+        for body in [review_restriction("xs:string",&f),format!("<xs:complexType name='B'><xs:simpleContent><xs:extension base='xs:string'/></xs:simpleContent></xs:complexType><xs:complexType name='D'><xs:simpleContent><xs:restriction base='B'>{f}</xs:restriction></xs:simpleContent></xs:complexType><xs:element name='r' type='D'/>")] {
+            let v=build(&body).unwrap();
+            for text in ["a"," a "] {
+                instance(&v,&format!("<r>{text}</r>"),Some("allowed values"));
+            }
+        }
+    }
+    let v=build(&format!("<xs:element name='r'><xs:simpleType><xs:restriction><xs:simpleType><xs:restriction base='xs:string'>{ws}</xs:restriction></xs:simpleType>{en}</xs:restriction></xs:simpleType></xs:element>")).unwrap();
+    instance(&v, "<r>a</r>", None);
+}
+
+#[test]
+fn review_recheck_duration_cycles() {
+    for sign in ["", "-"] {
+        let a = format!("{sign}P400YT0.25S");
+        let b = format!("{sign}P146097DT0.250S");
+        for body in [
+            format!("<xs:element name='r' type='xs:duration' fixed='{a}'/>"),
+            review_restriction(
+                "xs:duration",
+                &format!("<xs:enumeration value='{a}'/><xs:maxInclusive value='{a}'/>"),
+            ),
+        ] {
+            let v = build(&body).unwrap();
+            instance(&v, &format!("<r>{b}</r>"), None);
+            assert!(!accepts(&v, &format!("<r>{sign}P146097DT0.251S</r>")));
+        }
+        let v=build("<xs:element name='r'><xs:complexType><xs:sequence><xs:element name='v' type='xs:duration' maxOccurs='2'/></xs:sequence></xs:complexType><xs:unique name='U'><xs:selector xpath='v'/><xs:field xpath='.'/></xs:unique></xs:element>").unwrap();
+        instance(
+            &v,
+            &format!("<r><v>{a}</v><v>{b}</v></r>"),
+            Some("duplicate"),
+        );
+        instance(&v, "<r><v>P1M</v><v>P30D</v></r>", None);
+    }
+}
+
+#[test]
+fn review_recheck_nonempty_particles() {
+    for group in ["sequence", "choice", "all"] {
+        let schema = |child: &str| {
+            format!("<xs:complexType name='B'><xs:{group}><xs:element name='x'/></xs:{group}></xs:complexType><xs:complexType name='D'><xs:complexContent><xs:restriction base='B'><xs:sequence>{child}</xs:sequence></xs:restriction></xs:complexContent></xs:complexType><xs:element name='r' type='D'/>")
+        };
+        for child in [
+            "<xs:element name='y'/>",
+            "<xs:element name='x' maxOccurs='2'/>",
+            "<xs:sequence maxOccurs='unbounded'><xs:element name='x'/></xs:sequence>",
+        ] {
+            invalid_schema(&schema(child), &["restriction"]);
+        }
+        let v = build(&schema(
+            "<xs:element name='x'/><xs:element name='y' minOccurs='0' maxOccurs='0'/>",
+        ))
+        .unwrap();
+        instance(&v, "<r><x/></r>", None);
+    }
+}
+
+#[test]
+fn review_recheck_enumeration_chain() {
+    let mut body=String::from("<xs:simpleType name='A0'><xs:restriction base='xs:int'><xs:pattern value='0[0-9]'/></xs:restriction></xs:simpleType>");
+    for i in 1..=128 {
+        body.push_str(&format!("<xs:simpleType name='A{i}'><xs:restriction base='A{}'><xs:enumeration value='01'/></xs:restriction></xs:simpleType>",i-1));
+    }
+    let v = build(&format!("{body}<xs:element name='r' type='A128'/>")).unwrap();
+    instance(&v, "<r>01</r>", None);
+    for value in ["1", "02"] {
+        invalid_schema(
+            &format!(
+                "{body}{}",
+                review_restriction("A128", &format!("<xs:enumeration value='{value}'/>"))
+            ),
+            &["enumeration"],
+        );
+    }
+}
+
+fn restricted_particles(base: &str, derived: &str) -> String {
+    format!(
+        "{base}<xs:complexType name='D'><xs:complexContent>
+        <xs:restriction base='B'>{derived}</xs:restriction>
+        </xs:complexContent></xs:complexType><xs:element name='r' type='D'/>"
+    )
+}
+
+#[test]
+fn review_recheck_inherited_particle_order() {
+    let base = "<xs:complexType name='A'><xs:sequence><xs:element name='x'/></xs:sequence></xs:complexType>
+        <xs:complexType name='B'><xs:complexContent><xs:extension base='A'><xs:sequence>
+        <xs:element name='y'/></xs:sequence></xs:extension></xs:complexContent></xs:complexType>";
+    let xy = "<xs:sequence><xs:element name='x'/><xs:element name='y'/></xs:sequence>";
+    let yx = "<xs:sequence><xs:element name='y'/><xs:element name='x'/></xs:sequence>";
+    let all = xy.replace("sequence", "all");
+    let v = build(&restricted_particles(base, xy)).unwrap();
+    instance(&v, "<r><x/><y/></r>", None);
+    for wider in [
+        yx,
+        &all,
+        "<xs:sequence><xs:element name='x' maxOccurs='2'/></xs:sequence>",
+    ] {
+        invalid_schema(&restricted_particles(base, wider), &["restriction"]);
+    }
+    let base = format!("<xs:complexType name='B'>{all}</xs:complexType>");
+    let v = build(&restricted_particles(&base, yx)).unwrap();
+    instance(&v, "<r><y/><x/></r>", None);
+}
+
+#[test]
+fn review_recheck_particle_choices_and_wildcards() {
+    let base = "<xs:complexType name='B'><xs:choice><xs:element name='x'/><xs:element name='y'/></xs:choice></xs:complexType>";
+    let x = "<xs:sequence><xs:element name='x'/></xs:sequence>";
+    let v = build(&restricted_particles(base, x)).unwrap();
+    instance(&v, "<r><x/></r>", None);
+    invalid_schema(
+        &restricted_particles(
+            base,
+            "<xs:sequence><xs:element name='x'/><xs:element name='y'/></xs:sequence>",
+        ),
+        &["restriction"],
+    );
+    let local = "<xs:complexType name='B'><xs:sequence><xs:any namespace='##local' processContents='lax'/></xs:sequence></xs:complexType>";
+    let v = build(&restricted_particles(local, x)).unwrap();
+    instance(&v, "<r><x/></r>", None);
+    invalid_schema(
+        &restricted_particles(&local.replace("##local", "##other"), x),
+        &["restriction"],
+    );
+    invalid_schema(
+        &restricted_particles(
+            local,
+            "<xs:sequence><xs:any namespace='##any'/></xs:sequence>",
+        ),
+        &["restriction"],
+    );
+    let head = "<xs:element name='h'/><xs:element name='m' substitutionGroup='h'/><xs:complexType name='B'><xs:sequence><xs:element ref='h'/></xs:sequence></xs:complexType>";
+    let member = "<xs:sequence><xs:element ref='m'/></xs:sequence>";
+    let v = build(&restricted_particles(head, member)).unwrap();
+    instance(&v, "<r><m/></r>", None);
+    invalid_schema(
+        &restricted_particles(
+            &head.replace("name='h'", "name='h' block='substitution'"),
+            member,
+        ),
+        &["restriction"],
+    );
+}
+
+#[test]
+fn review_recheck_enumeration_subset_preserves_types() {
+    for (pre, base, first, same, other) in [
+        ("", "xs:int", "01", "1", "2"),
+        ("", "xs:QName", "p:a", "q:a", "s:a"),
+        (
+            "<xs:simpleType name='L'><xs:list itemType='xs:int'/></xs:simpleType>",
+            "L",
+            "01 2",
+            "1 02",
+            "1 3",
+        ),
+        (
+            "<xs:simpleType name='U'><xs:union memberTypes='xs:int xs:string'/></xs:simpleType>",
+            "U",
+            "01",
+            "1",
+            "x",
+        ),
+    ] {
+        let schema = |value: &str| {
+            format!("{pre}<xs:simpleType name='A' xmlns:p='urn:a'><xs:restriction base='{base}'><xs:enumeration value='{first}'/></xs:restriction></xs:simpleType>
+          <xs:complexType name='B'><xs:simpleContent><xs:extension base='A'/></xs:simpleContent></xs:complexType>
+          <xs:complexType name='D' xmlns:q='urn:a' xmlns:s='urn:b'><xs:simpleContent><xs:restriction base='B'><xs:enumeration value='{value}'/></xs:restriction></xs:simpleContent></xs:complexType><xs:element name='r' type='D'/>")
+        };
+        let v = build(&schema(same)).unwrap();
+        instance(&v, &format!("<r xmlns:q='urn:a'>{same}</r>"), None);
+        invalid_schema(&schema(other), &["enumeration"]);
+    }
+}

@@ -66,6 +66,7 @@ mod wildcard;
 /// Built-in type validation, facet enforcement, and whitespace normalization.
 mod builtins;
 
+mod facet_constraints;
 /// Post-processing passes that resolve item-type facets for list types.
 mod facet_resolution;
 
@@ -92,6 +93,7 @@ mod composition;
 mod parser;
 
 mod constraints;
+mod particle_restriction;
 mod representation;
 
 /// Instance document validation: element, attribute, content model, and simple

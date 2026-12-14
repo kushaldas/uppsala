@@ -170,6 +170,10 @@ enum Exception {
     RootId,
     FixedId,
     YearZero,
+    PositiveInfinity,
+    Base64Padding,
+    TokenMinimum,
+    TokenMaximum,
     OfflineInclude,
 }
 
@@ -212,6 +216,41 @@ fn check_case(
                 "{id}: expected only root ID binding errors"
             );
         }
+        (Some(Exception::TokenMinimum), Ok(errors)) => {
+            assert!(
+                expected_valid && errors.is_empty(),
+                "{id}: expected one valid token after correcting minLength, got {errors:?}"
+            );
+        }
+        (Some(Exception::TokenMaximum), Ok(errors)) => {
+            assert!(
+                !expected_valid
+                    && errors.len() == 1
+                    && errors[0].message.contains("exceeds maxLength 0"),
+                "{id}: expected a maxLength failure after correcting the list base, got {errors:?}"
+            );
+        }
+        (Some(Exception::Base64Padding), Ok(errors)) => {
+            assert!(
+                !expected_valid
+                    && errors.len() == 1
+                    && errors[0].message.contains("allowed values"),
+                "{id}: expected enumeration failure after schema correction, got {errors:?}"
+            );
+        }
+        (Some(Exception::PositiveInfinity), Ok(errors)) => {
+            assert!(!expected_valid, "{id}: stale positive infinity exception");
+            let text = doc.text_content_deep(doc.document_element().unwrap());
+            assert_eq!(
+                text.split_ascii_whitespace().collect::<Vec<_>>(),
+                ["+INF"; 2],
+                "{id}: infinity fixture changed"
+            );
+            assert!(
+                errors.is_empty(),
+                "{id}: expected valid +INF under XSD 1.1, got {errors:?}"
+            );
+        }
         (Some(Exception::YearZero), Ok(errors)) => {
             // XSD 1.1 Datatypes §3.3.7.1 permits 0000 (1 BCE). Keep
             // both the complex and simple content witnesses in this case.
@@ -243,8 +282,34 @@ fn check_case(
     }
 }
 
+/// ADR 0031. Require both the original schema error and the instance
+/// verdict on the smallest correction. Never patch the corpus on disk.
+fn schema_correction(
+    exception: Option<Exception>,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    match exception? {
+        Exception::Base64Padding => Some((
+            "Invalid enumeration facet restriction",
+            "M0SyLMT=",
+            "M0SyLMQ=",
+        )),
+        Exception::TokenMinimum => Some((
+            "Invalid minLength facet restriction",
+            r#"<xsd:minLength value="0"/>"#,
+            r#"<xsd:minLength value="1"/>"#,
+        )),
+        Exception::TokenMaximum => Some((
+            "Invalid minLength and maxLength facet restriction",
+            r#"<xsd:restriction base="xsd:NMTOKENS">"#,
+            r#"<xsd:restriction><xsd:simpleType><xsd:list itemType="xsd:NMTOKEN"/></xsd:simpleType>"#,
+        )),
+        _ => None,
+    }
+}
+
 fn run_instances(suite: &Suite, mut exceptions: Exceptions) {
     let mut matched = 0;
+    let mut corrected_count = 0;
     let mut differences = 0;
     let mut skipped = 0;
     for group in suite.load() {
@@ -271,10 +336,32 @@ fn run_instances(suite: &Suite, mut exceptions: Exceptions) {
             // Even an invalid instance must parse and reach the validator.
             let xml = read(&case.path);
             let doc = parse(&case.path, &xml);
-            let outcome = validator.as_ref().map(|v| v.validate(&doc));
+            let outcome = if let Some((diagnostic, old, new)) = schema_correction(exception) {
+                assert!(
+                    matches!(&validator, Err(XmlError::Validation(e)) if e.message == diagnostic),
+                    "{id}: expected original schema failure {diagnostic}"
+                );
+                assert_eq!(
+                    source.matches(old).count(),
+                    1,
+                    "{id}: schema fixture changed"
+                );
+                let corrected = source.replace(old, new);
+                let schema = parse(&group.schema_path, &corrected);
+                let v = XsdValidator::from_schema_with_options(
+                    &schema,
+                    Some(&group.schema_path),
+                    options,
+                )
+                .unwrap();
+                Ok(v.validate(&doc))
+            } else {
+                validator.as_ref().map(|v| v.validate(&doc))
+            };
             check_case(&id, case.expected_valid, exception, &doc, outcome);
             match exception {
                 None => matched += 1,
+                Some(_) if schema_correction(exception).is_some() => corrected_count += 1,
                 Some(Exception::OfflineInclude) => skipped += 1,
                 Some(_) => differences += 1,
             }
@@ -285,7 +372,7 @@ fn run_instances(suite: &Suite, mut exceptions: Exceptions) {
         "unused {} exceptions: {exceptions:?}",
         suite.name
     );
-    println!("XSTS {}: {matched} catalog matches, {differences} XSD 1.1 differences, {skipped} offline skips", suite.name);
+    println!("XSTS {}: {matched} catalog matches, {corrected_count} corrected schemas, {differences} XSD 1.1 differences, {skipped} offline skips", suite.name);
 }
 
 #[test]
@@ -305,6 +392,27 @@ fn xsts_ms_datatypes() {
     run_instances(
         &MS,
         Exceptions::from([
+            (
+                "NMTOKENS_minLength001_1464/NMTOKENS_minLength001_1464.v",
+                Exception::TokenMinimum,
+            ),
+            (
+                "NMTOKENS_minLength004_1467/NMTOKENS_minLength004_1467.v",
+                Exception::TokenMinimum,
+            ),
+            (
+                "NMTOKENS_maxLength001_1468/NMTOKENS_maxLength001_1468.i",
+                Exception::TokenMaximum,
+            ),
+            (
+                "base64Binary_enumeration003_1321/base64Binary_enumeration003_1321.i",
+                Exception::Base64Padding,
+            ),
+            ("float018_1917/float018_1917.i", Exception::PositiveInfinity),
+            (
+                "double018_1956/double018_1956.i",
+                Exception::PositiveInfinity,
+            ),
             ("dateTime011_2008/dateTime011_2008.i", Exception::YearZero),
             ("dtZ107447_a_2245/dtZ107447_a_2245.i", Exception::FixedId),
             (

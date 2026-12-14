@@ -1930,7 +1930,7 @@ fn parse_axis_name(name: &str) -> XmlResult<Axis> {
 /// lexical comparison, including for unassessed nodes. Errors must survive
 /// negation and other expressions surrounding the comparison.
 pub(crate) type NodeComparison<'a> =
-    dyn Fn(NodeId, Option<NodeId>, bool) -> XmlResult<Option<bool>> + 'a;
+    dyn Fn(NodeId, Option<NodeId>, bool, &EvalBudget) -> XmlResult<Option<bool>> + 'a;
 
 struct EvalContext<'a, 'b> {
     compare_nodes: Option<&'a NodeComparison<'a>>,
@@ -1950,7 +1950,7 @@ struct EvalContext<'a, 'b> {
     budget: &'a EvalBudget,
 }
 
-struct EvalBudget {
+pub(crate) struct EvalBudget {
     /// Visits still available during this evaluation.
     remaining: Cell<usize>,
     /// The caller-configured cap, retained for stable diagnostics.
@@ -1965,7 +1965,7 @@ impl EvalBudget {
         }
     }
 
-    fn charge(&self, amount: usize) -> XmlResult<()> {
+    pub(crate) fn charge(&self, amount: usize) -> XmlResult<()> {
         let remaining = self.remaining.get();
         if amount > remaining {
             return Err(XmlError::xpath(format!(
@@ -2138,7 +2138,7 @@ fn xpath_compare(
                 let mut lexical = None;
                 for &b in rs {
                     let typed = match ctx.compare_nodes {
-                        Some(compare) => compare(a, Some(b), unequal)?,
+                        Some(compare) => compare(a, Some(b), unequal, ctx.budget)?,
                         None => None,
                     };
                     if typed.unwrap_or_else(|| {
@@ -2156,7 +2156,7 @@ fn xpath_compare(
         (NodeSet(ns), other) | (other, NodeSet(ns)) => {
             for &a in ns {
                 if let Some(compare) = ctx.compare_nodes {
-                    if let Some(matched) = compare(a, None, unequal)? {
+                    if let Some(matched) = compare(a, None, unequal, ctx.budget)? {
                         if matched {
                             return Ok(true);
                         }

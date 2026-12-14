@@ -20,11 +20,11 @@ instance names across groups. Read the metadata as XML and check the number
 of groups, distinct instance keys and distinct referenced files in each
 suite. The two parser implementations must agree on every referenced file.
 
-| Suite | Groups | Instances | Distinct files | Catalog matches | XSD 1.1 differences | Offline skips |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| NIST Datatypes | 3,953 | 19,217 | 23,170 | 18,957 | 260 | 0 |
-| Microsoft DataTypes | 2,247 | 1,213 | 3,118 | 1,210 | 2 | 1 |
-| Sun Combined | 52 | 199 | 251 | 199 | 0 | 0 |
+| Suite | Groups | Instances | Distinct files | Catalog matches | Corrected schemas | XSD 1.1 differences | Offline skips |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NIST Datatypes | 3,953 | 19,217 | 23,170 | 18,957 | 0 | 260 | 0 |
+| Microsoft DataTypes | 2,247 | 1,213 | 3,118 | 1,204 | 4 | 4 | 1 |
+| Sun Combined | 52 | 199 | 251 | 199 | 0 | 0 | 0 |
 
 Require successful XML parsing even when the instance is expected to fail
 schema validation. Check the catalog verdict for every ordinary case. Keep
@@ -63,6 +63,13 @@ assigns year zero to 1 BCE. Require both witnesses and successful validation.
 The regression tests `review_r16_date_lexical_space` and
 `review_r16_year_rollovers` cover adjacent years and reject extra leading
 zeros. See [ADR 0030](0030-xsd-facets-and-temporal-values.md).
+
+### Microsoft positive infinity and invalid facet declarations
+
+[ADR 0031](0031-facet-restrictions.md) lists the two positive infinity
+instances accepted under XSD 1.1 and the four schema corrections. A
+corrected case must first fail schema construction for the specified
+reason, then match the original instance verdict with the correction.
 
 ### Microsoft offline include
 

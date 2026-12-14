@@ -1602,8 +1602,7 @@ fn xsd_inline_base_restriction_enforces_both_enumerations() {
     // Regression (PR #79 review): an outer restriction's `<enumeration>` must
     // not merge into the inner anonymous base's `Facet::Enumeration`; both
     // constraints must be enforced (intersection, not union).
-    let schema = parse(
-        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    let source = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
              <xs:element name="color">
                <xs:simpleType>
                  <xs:restriction>
@@ -1631,9 +1630,14 @@ fn xsd_inline_base_restriction_enforces_both_enumerations() {
                  </xs:restriction>
                </xs:simpleType>
              </xs:element>
-           </xs:schema>"#,
-    )
-    .unwrap();
+           </xs:schema>"#;
+    // The outer enumeration contains green, outside the base value space.
+    let bad = parse(source).unwrap();
+    assert!(
+        matches!(uppsala::XsdValidator::from_schema(&bad),Err(uppsala::XmlError::Validation(e)) if e.message.contains("enumeration"))
+    );
+    let legal = source.replace(r#"<xs:enumeration value="green"/>"#, "");
+    let schema = parse(&legal).unwrap();
     let validator = uppsala::XsdValidator::from_schema(&schema).unwrap();
 
     assert!(validator
@@ -2247,10 +2251,10 @@ fn xsd_simple_type_effective_whitespace_applies_to_inherited_facets_and_attribut
                  <xs:pattern value="a b"/>
                </xs:restriction>
              </xs:simpleType>
-             <!-- Attempt to weaken whiteSpace on xs:token must stay collapse -->
-             <xs:simpleType name="TokenPreserveAttempt">
+             <!-- Restating the effective whiteSpace mode is valid. -->
+             <xs:simpleType name="TokenCollapse">
                <xs:restriction base="ShortToken">
-                 <xs:whiteSpace value="preserve"/>
+                 <xs:whiteSpace value="collapse"/>
                </xs:restriction>
              </xs:simpleType>
 
@@ -2258,7 +2262,7 @@ fn xsd_simple_type_effective_whitespace_applies_to_inherited_facets_and_attribut
              <xs:element name="collapsedShort" type="CollapsedShort"/>
              <xs:element name="replaced" type="ReplacedPattern"/>
              <xs:element name="listVal" type="TwoWordList"/>
-             <xs:element name="tokenAttempt" type="TokenPreserveAttempt"/>
+             <xs:element name="tokenCollapse" type="TokenCollapse"/>
              <xs:element name="attrs">
                <xs:complexType>
                  <xs:attribute name="collapsed" type="CollapsedShort"/>
@@ -2311,9 +2315,16 @@ fn xsd_simple_type_effective_whitespace_applies_to_inherited_facets_and_attribut
         .validate(&parse("<listVal>  a  c  </listVal>").unwrap())
         .is_empty());
 
-    // Derived type cannot weaken collapse back to preserve.
+    // A weakening must fail during schema construction.
+    let bad=parse(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:simpleType name="A"><xs:restriction base="xs:token"/></xs:simpleType>
+        <xs:simpleType name="B"><xs:restriction base="A"><xs:whiteSpace value="preserve"/></xs:restriction></xs:simpleType>
+        </xs:schema>"#).unwrap();
+    assert!(
+        matches!(uppsala::XsdValidator::from_schema(&bad),Err(uppsala::XmlError::Validation(e)) if e.message.contains("whiteSpace"))
+    );
     assert!(validator
-        .validate(&parse("<tokenAttempt>  a   b  </tokenAttempt>").unwrap())
+        .validate(&parse("<tokenCollapse>  a   b  </tokenCollapse>").unwrap())
         .is_empty());
 
     // Attribute callers (named, inline, derived whiteSpace, list) all normalize before facet checks.

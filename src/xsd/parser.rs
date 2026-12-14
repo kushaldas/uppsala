@@ -598,7 +598,7 @@ pub(super) fn parse_complex_type(
     let mut derived_by_extension: Option<bool> = None;
     let mut explicit_simple_content = false;
     let mut extends_any_type = false;
-    let mut simple_facets = Vec::new();
+    let mut simple_facets = super::types::FacetSet::default();
     // Explicit, inherited and default groups all use the same QName
     // resolution and wildcard intersection in this source document.
     let mut attribute_group_refs = std::collections::HashSet::new();
@@ -1350,7 +1350,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
 
     let name = elem.schema_attribute("name").map(|s| s.to_string());
     let mut base = BuiltInType::String;
-    let mut facets = Vec::new();
+    let mut facets = super::types::FacetSet::default();
     let mut is_list = false;
     let mut union_members = None;
     let final_set = elem
@@ -1471,7 +1471,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                                     inline_item = inner_st.inline_item;
                                     base_type_ref = inner_st.base_type_ref;
                                     item_type_ref = inner_st.item_type_ref;
-                                    facets.extend(inner_st.facets);
+                                    facets = inner_st.facets;
                                 }
                                 break;
                             }
@@ -1483,17 +1483,24 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                 // combining with any inherited inline-base facets so sibling
                 // `<enumeration>` elements merge with each other without
                 // merging into an inherited `Facet::Enumeration`.
+                let start = facets.len();
+                let mut fixed = Vec::new();
                 let mut own_facets = Vec::new();
+                let mut whitespace = None;
                 let mut patterns = Vec::new();
                 for facet_child in doc.children(child) {
                     if let Some(NodeKind::Element(facet_elem)) = doc.node_kind(facet_child) {
                         if !is_xs_element(facet_elem) {
                             continue;
                         }
+                        if facet_elem.schema_attribute("fixed").is_some_and(is_true) {
+                            fixed.push(facet_elem.name.local_name.to_string());
+                        }
                         let value = facet_elem.schema_attribute("value").unwrap_or("");
                         let value = match facet_elem.name.local_name.as_ref() {
                             "minLength" | "maxLength" | "length" | "totalDigits"
-                            | "fractionDigits" | "whiteSpace" => {
+                            | "fractionDigits" | "whiteSpace" | "minInclusive" | "maxInclusive"
+                            | "minExclusive" | "maxExclusive" => {
                                 value.trim_matches(crate::parser::is_xml_whitespace)
                             }
                             _ => value,
@@ -1552,9 +1559,7 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                                 }
                             }
                             "whiteSpace" => {
-                                // Place this step's whitespace rule after any
-                                // inline base and before its own enumerations.
-                                facets.push(Facet::WhiteSpace(match value.as_str() {
+                                whitespace = Some(Facet::WhiteSpace(match value.as_str() {
                                     "preserve" => WhiteSpaceHandling::Preserve,
                                     "replace" => WhiteSpaceHandling::Replace,
                                     "collapse" => WhiteSpaceHandling::Collapse,
@@ -1568,7 +1573,13 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                 if !patterns.is_empty() {
                     own_facets.push(Facet::Pattern(patterns.into()));
                 }
-                facets.extend(own_facets);
+                facets.values.extend(own_facets);
+                // Enumeration literals use the base type (§4.3.5.2).
+                // Only subsequent steps inherit this whitespace mode.
+                facets.values.extend(whitespace);
+                if facets.len() > start {
+                    facets.steps.push(super::types::FacetStep { start, fixed });
+                }
             }
         }
     }

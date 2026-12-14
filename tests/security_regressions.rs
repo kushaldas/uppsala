@@ -539,12 +539,15 @@ fn xsd_rejects_malformed_time_and_datetime_values() {
     assert!(!validate(schema, "<dt>2024-01-01T12:00:0é0+000</dt>").is_empty());
 }
 
+fn reject_invalid_maximum(schema: &str) {
+    let doc = parse(schema).unwrap();
+    assert!(
+        matches!(XsdValidator::from_schema(&doc),Err(uppsala::XmlError::Validation(e)) if e.message.contains("maxInclusive"))
+    );
+}
+
 #[test]
 fn xsd_datetime_facet_comparison_fails_closed_on_invalid_bounds() {
-    // Facet values (minInclusive/maxInclusive) are stored as raw strings and are
-    // not otherwise range-checked. A lexically-parseable but out-of-range bound
-    // (month 99, hour 99) must not yield a comparable ordering that silently
-    // accepts an instance value; the comparison must fail closed.
     let dt_schema = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
   <xs:element name="dt">
     <xs:simpleType>
@@ -554,10 +557,7 @@ fn xsd_datetime_facet_comparison_fails_closed_on_invalid_bounds() {
     </xs:simpleType>
   </xs:element>
 </xs:schema>"#;
-    assert!(
-        !validate(dt_schema, "<dt>2024-06-01T12:00:00Z</dt>").is_empty(),
-        "invalid dateTime facet bound must fail closed"
-    );
+    reject_invalid_maximum(dt_schema);
 
     let time_schema = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
   <xs:element name="t">
@@ -568,10 +568,7 @@ fn xsd_datetime_facet_comparison_fails_closed_on_invalid_bounds() {
     </xs:simpleType>
   </xs:element>
 </xs:schema>"#;
-    assert!(
-        !validate(time_schema, "<t>12:00:00Z</t>").is_empty(),
-        "invalid time facet bound must fail closed"
-    );
+    reject_invalid_maximum(time_schema);
 }
 
 #[test]
@@ -1833,9 +1830,6 @@ fn xslt_processing_instruction_target_accepts_unicode_ncname() {
 
 #[test]
 fn xsd_date_like_facet_comparison_fails_closed_on_invalid_bounds() {
-    // compare_facet_values must fail closed for out-of-range facet bounds on all
-    // date-like temporal types, not just xs:dateTime/xs:time. A raw lexical
-    // comparison of an invalid bound would otherwise silently accept instances.
     let gmonth_schema = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
   <xs:element name="m">
     <xs:simpleType>
@@ -1845,10 +1839,7 @@ fn xsd_date_like_facet_comparison_fails_closed_on_invalid_bounds() {
     </xs:simpleType>
   </xs:element>
 </xs:schema>"#;
-    assert!(
-        !validate(gmonth_schema, "<m>--06</m>").is_empty(),
-        "invalid gMonth facet bound must fail closed"
-    );
+    reject_invalid_maximum(gmonth_schema);
 
     let date_schema = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
   <xs:element name="d">
@@ -1859,10 +1850,7 @@ fn xsd_date_like_facet_comparison_fails_closed_on_invalid_bounds() {
     </xs:simpleType>
   </xs:element>
 </xs:schema>"#;
-    assert!(
-        !validate(date_schema, "<d>2024-06-01</d>").is_empty(),
-        "invalid date facet bound must fail closed"
-    );
+    reject_invalid_maximum(date_schema);
 }
 
 #[test]

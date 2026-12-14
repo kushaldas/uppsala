@@ -5069,6 +5069,54 @@ impl<'a> Document<'a> {
         Ok(())
     }
 
+    /// Depth-first writer shared by the namespace-repair, formatting and
+    /// compact byte paths. A start event returns the indentation policy
+    /// for its children, or None if it already emitted the entire subtree.
+    /// Keep only open ancestors, never the full set of pending siblings.
+    fn walk_serialization(
+        &self,
+        root: NodeId,
+        mut depth: usize,
+        mut indent: bool,
+        mut emit: impl FnMut(NodeId, usize, bool, Option<bool>) -> Result<Option<bool>, fmt::Error>,
+    ) -> fmt::Result {
+        let mut id = root;
+        let mut parents = Vec::new();
+        loop {
+            let document = self.node_kind_tag(id) == Some(KIND_DOCUMENT);
+            let descend = if document {
+                Some(indent)
+            } else {
+                emit(id, depth, indent, None)?
+            };
+            if let Some((child, child_indent)) =
+                descend.and_then(|ind| self.first_child(id).map(|child| (child, ind)))
+            {
+                parents.push((id, indent, document));
+                depth += usize::from(!document);
+                id = child;
+                indent = child_indent;
+                continue;
+            }
+            loop {
+                if id == root {
+                    return Ok(());
+                }
+                if let Some(sibling) = self.next_sibling(id) {
+                    id = sibling;
+                    break;
+                }
+                let (parent, outer, document) = parents.pop().expect("non-root has an open parent");
+                id = parent;
+                if !document {
+                    depth -= 1;
+                    emit(parent, depth, outer, Some(indent))?;
+                }
+                indent = outer;
+            }
+        }
+    }
+
     /// Zero-materialization, zero-per-element-allocation serializer for intact
     /// (unmutated) parsed `CompactTree` documents.
     #[allow(clippy::too_many_arguments)]
@@ -5083,190 +5131,185 @@ impl<'a> Document<'a> {
         extra_root_ns: &[(&str, &str)],
         ascii_charrefs: bool,
     ) -> fmt::Result {
-        let n = t.nodes[idx as usize];
-        match n.kind {
-            KIND_ELEMENT => {
-                // Delegate elements with reserved `xmlns:` prefix or any
-                // invalid element/attribute QName to `write_node_to` so
-                // namespace planning and sanitized-name deduplication run.
-                if !compact_elem_can_fast_write(t, n, self.input) {
-                    let nid = NodeId(idx as usize);
-                    let binds = self.ancestor_ns_bindings(nid);
-                    let scope = NsScope {
-                        parent: None,
-                        local: &binds,
-                    };
-                    return self.write_node_to(
-                        nid,
-                        out,
-                        opts,
-                        depth,
-                        indent_self,
-                        &scope,
-                        extra_root_ns,
-                        ascii_charrefs,
-                    );
-                }
-                let raw_name = t.elem_raw_name(n, self.input);
-                if indent_self {
-                    write_indent(out, opts, depth)?;
-                }
-                out.write_char('<')?;
-                out.write_str(raw_name)?;
-
-                // Emit stored namespace declarations (parsed XML guarantees uniqueness).
-                for &d in t.elem_ns_decls(idx, n) {
-                    let pfx = d.prefix_in(self.input, &t.owned_strings);
-                    let uri = if d.ns_id == NS_NONE {
-                        ""
-                    } else {
-                        t.namespaces[d.ns_id as usize].as_ref()
-                    };
-                    if pfx.is_empty() {
-                        out.write_str(" xmlns=\"")?;
-                    } else {
-                        out.write_str(" xmlns:")?;
-                        out.write_str(pfx)?;
-                        out.write_str("=\"")?;
-                    }
-                    write_escaped_attr(out, uri, ascii_charrefs)?;
-                    out.write_char('"')?;
-                }
-
-                // Emit attributes directly from `CompactTree::attrs`.
-                for &a in t.elem_attrs(n) {
-                    out.write_char(' ')?;
-                    out.write_str(a.raw_name_in(self.input, &t.owned_strings, t.edit_str()))?;
-                    out.write_str("=\"")?;
-                    write_escaped_attr(
-                        out,
-                        a.value_str(self.input, &t.owned_strings, t.edit_str()),
-                        ascii_charrefs,
-                    )?;
-                    out.write_char('"')?;
-                }
-
-                for &(prefix, uri) in extra_root_ns {
-                    out.write_str(" xmlns")?;
-                    if !prefix.is_empty() {
-                        out.write_char(':')?;
-                        out.write_str(prefix)?;
-                    }
-                    out.write_str("=\"")?;
-                    write_escaped_attr(out, uri, ascii_charrefs)?;
-                    out.write_char('"')?;
-                }
-
-                if n.first_child == IDX_NONE {
-                    if opts.expand_empty_elements {
-                        out.write_str("></")?;
-                        out.write_str(raw_name)?;
-                        out.write_char('>')?;
-                    } else {
-                        out.write_str("/>")?;
-                    }
-                } else {
-                    out.write_char('>')?;
-                    let element_only = opts.indent.is_some() && {
-                        let mut only = true;
-                        let mut c = n.first_child;
-                        while c != IDX_NONE {
-                            let ck = t.nodes[c as usize].kind;
-                            if ck == KIND_TEXT || ck == KIND_CDATA {
-                                only = false;
-                                break;
-                            }
-                            c = t.nodes[c as usize].next_sibling;
-                        }
-                        only
-                    };
-                    if element_only {
-                        out.write_char('\n')?;
-                    }
-                    let mut c = n.first_child;
-                    while c != IDX_NONE {
-                        self.write_compact_node_to(
-                            t,
-                            c,
-                            out,
-                            opts,
-                            depth + 1,
-                            element_only,
-                            &[],
-                            ascii_charrefs,
-                        )?;
-                        c = t.nodes[c as usize].next_sibling;
-                    }
-                    if element_only {
+        let root = NodeId(idx as usize);
+        self.walk_serialization(
+            root,
+            depth,
+            indent_self,
+            |id, depth, indent_self, closing| {
+                let idx = id.0 as u32;
+                let extra_root_ns = if id == root { extra_root_ns } else { &[] };
+                let n = t.nodes[idx as usize];
+                if let Some(indent_children) = closing {
+                    if indent_children {
                         write_indent(out, opts, depth)?;
                     }
                     out.write_str("</")?;
-                    out.write_str(raw_name)?;
+                    out.write_str(t.elem_raw_name(n, self.input))?;
                     out.write_char('>')?;
+                    if indent_self {
+                        out.write_char('\n')?;
+                    }
+                    return Ok(None);
                 }
-                if indent_self {
-                    out.write_char('\n')?;
+                match n.kind {
+                    KIND_ELEMENT => {
+                        // Delegate elements with reserved `xmlns:` prefix or any
+                        // invalid element/attribute QName to `write_node_to` so
+                        // namespace planning and sanitized-name deduplication run.
+                        if !compact_elem_can_fast_write(t, n, self.input) {
+                            let nid = NodeId(idx as usize);
+                            let binds = self.ancestor_ns_bindings(nid);
+                            let scope = NsScope {
+                                parent: None,
+                                local: &binds,
+                            };
+                            self.write_node_to(
+                                nid,
+                                out,
+                                opts,
+                                depth,
+                                indent_self,
+                                &scope,
+                                extra_root_ns,
+                                ascii_charrefs,
+                            )?;
+                            return Ok(None);
+                        }
+                        let raw_name = t.elem_raw_name(n, self.input);
+                        if indent_self {
+                            write_indent(out, opts, depth)?;
+                        }
+                        out.write_char('<')?;
+                        out.write_str(raw_name)?;
+
+                        // Emit stored namespace declarations (parsed XML guarantees uniqueness).
+                        for &d in t.elem_ns_decls(idx, n) {
+                            let pfx = d.prefix_in(self.input, &t.owned_strings);
+                            let uri = if d.ns_id == NS_NONE {
+                                ""
+                            } else {
+                                t.namespaces[d.ns_id as usize].as_ref()
+                            };
+                            if pfx.is_empty() {
+                                out.write_str(" xmlns=\"")?;
+                            } else {
+                                out.write_str(" xmlns:")?;
+                                out.write_str(pfx)?;
+                                out.write_str("=\"")?;
+                            }
+                            write_escaped_attr(out, uri, ascii_charrefs)?;
+                            out.write_char('"')?;
+                        }
+
+                        // Emit attributes directly from `CompactTree::attrs`.
+                        for &a in t.elem_attrs(n) {
+                            out.write_char(' ')?;
+                            out.write_str(a.raw_name_in(
+                                self.input,
+                                &t.owned_strings,
+                                t.edit_str(),
+                            ))?;
+                            out.write_str("=\"")?;
+                            write_escaped_attr(
+                                out,
+                                a.value_str(self.input, &t.owned_strings, t.edit_str()),
+                                ascii_charrefs,
+                            )?;
+                            out.write_char('"')?;
+                        }
+
+                        for &(prefix, uri) in extra_root_ns {
+                            out.write_str(" xmlns")?;
+                            if !prefix.is_empty() {
+                                out.write_char(':')?;
+                                out.write_str(prefix)?;
+                            }
+                            out.write_str("=\"")?;
+                            write_escaped_attr(out, uri, ascii_charrefs)?;
+                            out.write_char('"')?;
+                        }
+
+                        if n.first_child == IDX_NONE {
+                            if opts.expand_empty_elements {
+                                out.write_str("></")?;
+                                out.write_str(raw_name)?;
+                                out.write_char('>')?;
+                            } else {
+                                out.write_str("/>")?;
+                            }
+                        } else {
+                            out.write_char('>')?;
+                            let element_only = opts.indent.is_some() && {
+                                let mut only = true;
+                                let mut c = n.first_child;
+                                while c != IDX_NONE {
+                                    let ck = t.nodes[c as usize].kind;
+                                    if ck == KIND_TEXT || ck == KIND_CDATA {
+                                        only = false;
+                                        break;
+                                    }
+                                    c = t.nodes[c as usize].next_sibling;
+                                }
+                                only
+                            };
+                            if element_only {
+                                out.write_char('\n')?;
+                            }
+                            return Ok(Some(element_only));
+                        }
+                        if indent_self {
+                            out.write_char('\n')?;
+                        }
+                    }
+                    KIND_TEXT => {
+                        write_escaped_text(out, t.text_str(n, self.input), ascii_charrefs)?;
+                    }
+                    KIND_CDATA => {
+                        out.write_str("<![CDATA[")?;
+                        crate::writer::stream_split_cdata_content(
+                            t.text_str(n, self.input),
+                            |part| out.write_str(part),
+                        )?;
+                        out.write_str("]]>")?;
+                    }
+                    KIND_COMMENT => {
+                        if indent_self {
+                            write_indent(out, opts, depth)?;
+                        }
+                        out.write_str("<!--")?;
+                        crate::writer::stream_sanitize_comment_content(
+                            t.text_str(n, self.input),
+                            |part| out.write_str(part),
+                        )?;
+                        out.write_str("-->")?;
+                        if indent_self {
+                            out.write_char('\n')?;
+                        }
+                    }
+                    KIND_PI => {
+                        if indent_self {
+                            write_indent(out, opts, depth)?;
+                        }
+                        let target = t.pi_target_str(n, self.input);
+                        out.write_str("<?")?;
+                        out.write_str(&crate::writer::sanitize_pi_target(target))?;
+                        if let Some(data) = t.pi_data_str(n, self.input) {
+                            out.write_char(' ')?;
+                            crate::writer::stream_sanitize_pi_data(data, |part| {
+                                out.write_str(part)
+                            })?;
+                        }
+                        out.write_str("?>")?;
+                        if indent_self {
+                            out.write_char('\n')?;
+                        }
+                    }
+                    _ => {}
                 }
-            }
-            KIND_TEXT => {
-                write_escaped_text(out, t.text_str(n, self.input), ascii_charrefs)?;
-            }
-            KIND_CDATA => {
-                out.write_str("<![CDATA[")?;
-                crate::writer::stream_split_cdata_content(t.text_str(n, self.input), |part| {
-                    out.write_str(part)
-                })?;
-                out.write_str("]]>")?;
-            }
-            KIND_COMMENT => {
-                if indent_self {
-                    write_indent(out, opts, depth)?;
-                }
-                out.write_str("<!--")?;
-                crate::writer::stream_sanitize_comment_content(
-                    t.text_str(n, self.input),
-                    |part| out.write_str(part),
-                )?;
-                out.write_str("-->")?;
-                if indent_self {
-                    out.write_char('\n')?;
-                }
-            }
-            KIND_PI => {
-                if indent_self {
-                    write_indent(out, opts, depth)?;
-                }
-                let target = t.pi_target_str(n, self.input);
-                out.write_str("<?")?;
-                out.write_str(&crate::writer::sanitize_pi_target(target))?;
-                if let Some(data) = t.pi_data_str(n, self.input) {
-                    out.write_char(' ')?;
-                    crate::writer::stream_sanitize_pi_data(data, |part| out.write_str(part))?;
-                }
-                out.write_str("?>")?;
-                if indent_self {
-                    out.write_char('\n')?;
-                }
-            }
-            KIND_DOCUMENT => {
-                let mut c = n.first_child;
-                while c != IDX_NONE {
-                    self.write_compact_node_to(
-                        t,
-                        c,
-                        out,
-                        opts,
-                        depth,
-                        indent_self,
-                        &[],
-                        ascii_charrefs,
-                    )?;
-                    c = t.nodes[c as usize].next_sibling;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
+                Ok(None)
+            },
+        )
     }
 
     /// Monomorphized compact document serializer writing directly into `Vec<u8>`.
@@ -5823,226 +5866,213 @@ impl<'a> Document<'a> {
         extra_root_ns: &[(&str, &str)],
         ascii_charrefs: bool,
     ) {
-        let n = t.nodes[idx as usize];
-        match n.kind {
-            KIND_ELEMENT => {
-                if !compact_elem_can_fast_write(t, n, self.input) {
-                    let nid = NodeId(idx as usize);
-                    let binds = self.ancestor_ns_bindings(nid);
-                    let scope = NsScope {
-                        parent: None,
-                        local: &binds,
-                    };
-                    self.write_node_to(
-                        nid,
-                        &mut IoWriteAdapter { inner: out },
-                        opts,
-                        depth,
-                        indent_self,
-                        &scope,
-                        extra_root_ns,
-                        ascii_charrefs,
-                    )
-                    .expect("writing to a Vec is infallible");
-                    return;
-                }
-                let raw_name = t.elem_raw_name(n, self.input);
-                if indent_self {
-                    if let Some(ref indent) = opts.indent {
-                        let ib = indent.as_bytes();
-                        for _ in 0..depth {
-                            out.extend_from_slice(ib);
-                        }
-                    }
-                }
-                out.push(b'<');
-                out.extend_from_slice(raw_name.as_bytes());
-
-                // Stored namespace declarations.
-                for &d in t.elem_ns_decls(idx, n) {
-                    let pfx = d.prefix_in(self.input, &t.owned_strings);
-                    let uri = if d.ns_id == NS_NONE {
-                        ""
-                    } else {
-                        t.namespaces[d.ns_id as usize].as_ref()
-                    };
-                    if pfx.is_empty() {
-                        out.extend_from_slice(b" xmlns=\"");
-                    } else {
-                        out.extend_from_slice(b" xmlns:");
-                        out.extend_from_slice(pfx.as_bytes());
-                        out.extend_from_slice(b"=\"");
-                    }
-                    write_escaped_bytes(out, uri, true, ascii_charrefs);
-                    out.push(b'"');
-                }
-
-                // Attributes.
-                for &a in t.elem_attrs(n) {
-                    out.push(b' ');
-                    out.extend_from_slice(
-                        a.raw_name_in(self.input, &t.owned_strings, t.edit_str())
-                            .as_bytes(),
-                    );
-                    out.extend_from_slice(b"=\"");
-                    write_escaped_bytes(
-                        out,
-                        a.value_str(self.input, &t.owned_strings, t.edit_str()),
-                        true,
-                        ascii_charrefs,
-                    );
-                    out.push(b'"');
-                }
-
-                // Inherited root namespace declarations (appended at end of start
-                // tag, matching `open_tag_end` + `insert_str` byte-for-byte!).
-                for &(pfx, uri) in extra_root_ns {
-                    if pfx.is_empty() {
-                        out.extend_from_slice(b" xmlns=\"");
-                    } else {
-                        out.extend_from_slice(b" xmlns:");
-                        out.extend_from_slice(pfx.as_bytes());
-                        out.extend_from_slice(b"=\"");
-                    }
-                    write_escaped_bytes(out, uri, true, ascii_charrefs);
-                    out.push(b'"');
-                }
-
-                if n.first_child == IDX_NONE {
-                    if opts.expand_empty_elements {
-                        out.extend_from_slice(b"></");
-                        out.extend_from_slice(raw_name.as_bytes());
-                        out.push(b'>');
-                    } else {
-                        out.extend_from_slice(b"/>");
-                    }
-                } else {
-                    out.push(b'>');
-                    let element_only = opts.indent.is_some() && {
-                        let mut only = true;
-                        let mut c = n.first_child;
-                        while c != IDX_NONE {
-                            let ck = t.nodes[c as usize].kind;
-                            if ck == KIND_TEXT || ck == KIND_CDATA {
-                                only = false;
-                                break;
-                            }
-                            c = t.nodes[c as usize].next_sibling;
-                        }
-                        only
-                    };
-                    if element_only {
-                        out.push(b'\n');
-                    }
-                    let mut c = n.first_child;
-                    while c != IDX_NONE {
-                        self.write_compact_node_to_bytes(
-                            t,
-                            c,
-                            out,
-                            opts,
-                            depth + 1,
-                            element_only,
-                            &[],
-                            ascii_charrefs,
-                        );
-                        c = t.nodes[c as usize].next_sibling;
-                    }
-                    if element_only {
-                        if let Some(ref indent) = opts.indent {
-                            let ib = indent.as_bytes();
-                            for _ in 0..depth {
-                                out.extend_from_slice(ib);
-                            }
-                        }
+        let root = NodeId(idx as usize);
+        self.walk_serialization(
+            root,
+            depth,
+            indent_self,
+            |id, depth, indent_self, closing| {
+                let idx = id.0 as u32;
+                let extra_root_ns = if id == root { extra_root_ns } else { &[] };
+                let n = t.nodes[idx as usize];
+                if let Some(indent_children) = closing {
+                    if indent_children {
+                        write_indent(&mut IoWriteAdapter { inner: out }, opts, depth)?;
                     }
                     out.extend_from_slice(b"</");
-                    out.extend_from_slice(raw_name.as_bytes());
+                    out.extend_from_slice(t.elem_raw_name(n, self.input).as_bytes());
                     out.push(b'>');
+                    if indent_self {
+                        out.push(b'\n');
+                    }
+                    return Ok(None);
                 }
-                if indent_self {
-                    out.push(b'\n');
-                }
-            }
-            KIND_TEXT => {
-                write_escaped_bytes(out, t.text_str(n, self.input), false, ascii_charrefs);
-            }
-            KIND_CDATA => {
-                out.extend_from_slice(b"<![CDATA[");
-                let _ =
-                    crate::writer::stream_split_cdata_content(t.text_str(n, self.input), |part| {
-                        out.extend_from_slice(part.as_bytes());
+                match n.kind {
+                    KIND_ELEMENT => {
+                        if !compact_elem_can_fast_write(t, n, self.input) {
+                            let nid = NodeId(idx as usize);
+                            let binds = self.ancestor_ns_bindings(nid);
+                            let scope = NsScope {
+                                parent: None,
+                                local: &binds,
+                            };
+                            self.write_node_to(
+                                nid,
+                                &mut IoWriteAdapter { inner: out },
+                                opts,
+                                depth,
+                                indent_self,
+                                &scope,
+                                extra_root_ns,
+                                ascii_charrefs,
+                            )
+                            .expect("writing to a Vec is infallible");
+                            return Ok(None);
+                        }
+                        let raw_name = t.elem_raw_name(n, self.input);
+                        if indent_self {
+                            if let Some(ref indent) = opts.indent {
+                                let ib = indent.as_bytes();
+                                for _ in 0..depth {
+                                    out.extend_from_slice(ib);
+                                }
+                            }
+                        }
+                        out.push(b'<');
+                        out.extend_from_slice(raw_name.as_bytes());
 
-                        Ok::<(), std::convert::Infallible>(())
-                    });
-                out.extend_from_slice(b"]]>");
-            }
-            KIND_COMMENT => {
-                if indent_self {
-                    if let Some(ref indent) = opts.indent {
-                        let ib = indent.as_bytes();
-                        for _ in 0..depth {
-                            out.extend_from_slice(ib);
+                        // Stored namespace declarations.
+                        for &d in t.elem_ns_decls(idx, n) {
+                            let pfx = d.prefix_in(self.input, &t.owned_strings);
+                            let uri = if d.ns_id == NS_NONE {
+                                ""
+                            } else {
+                                t.namespaces[d.ns_id as usize].as_ref()
+                            };
+                            if pfx.is_empty() {
+                                out.extend_from_slice(b" xmlns=\"");
+                            } else {
+                                out.extend_from_slice(b" xmlns:");
+                                out.extend_from_slice(pfx.as_bytes());
+                                out.extend_from_slice(b"=\"");
+                            }
+                            write_escaped_bytes(out, uri, true, ascii_charrefs);
+                            out.push(b'"');
+                        }
+
+                        // Attributes.
+                        for &a in t.elem_attrs(n) {
+                            out.push(b' ');
+                            out.extend_from_slice(
+                                a.raw_name_in(self.input, &t.owned_strings, t.edit_str())
+                                    .as_bytes(),
+                            );
+                            out.extend_from_slice(b"=\"");
+                            write_escaped_bytes(
+                                out,
+                                a.value_str(self.input, &t.owned_strings, t.edit_str()),
+                                true,
+                                ascii_charrefs,
+                            );
+                            out.push(b'"');
+                        }
+
+                        // Inherited root namespace declarations (appended at end of start
+                        // tag, matching `open_tag_end` + `insert_str` byte-for-byte!).
+                        for &(pfx, uri) in extra_root_ns {
+                            if pfx.is_empty() {
+                                out.extend_from_slice(b" xmlns=\"");
+                            } else {
+                                out.extend_from_slice(b" xmlns:");
+                                out.extend_from_slice(pfx.as_bytes());
+                                out.extend_from_slice(b"=\"");
+                            }
+                            write_escaped_bytes(out, uri, true, ascii_charrefs);
+                            out.push(b'"');
+                        }
+
+                        if n.first_child == IDX_NONE {
+                            if opts.expand_empty_elements {
+                                out.extend_from_slice(b"></");
+                                out.extend_from_slice(raw_name.as_bytes());
+                                out.push(b'>');
+                            } else {
+                                out.extend_from_slice(b"/>");
+                            }
+                        } else {
+                            out.push(b'>');
+                            let element_only = opts.indent.is_some() && {
+                                let mut only = true;
+                                let mut c = n.first_child;
+                                while c != IDX_NONE {
+                                    let ck = t.nodes[c as usize].kind;
+                                    if ck == KIND_TEXT || ck == KIND_CDATA {
+                                        only = false;
+                                        break;
+                                    }
+                                    c = t.nodes[c as usize].next_sibling;
+                                }
+                                only
+                            };
+                            if element_only {
+                                out.push(b'\n');
+                            }
+                            return Ok(Some(element_only));
+                        }
+                        if indent_self {
+                            out.push(b'\n');
                         }
                     }
-                }
-                out.extend_from_slice(b"<!--");
-                let _ = crate::writer::stream_sanitize_comment_content(
-                    t.text_str(n, self.input),
-                    |part| {
-                        out.extend_from_slice(part.as_bytes());
+                    KIND_TEXT => {
+                        write_escaped_bytes(out, t.text_str(n, self.input), false, ascii_charrefs);
+                    }
+                    KIND_CDATA => {
+                        out.extend_from_slice(b"<![CDATA[");
+                        let _ = crate::writer::stream_split_cdata_content(
+                            t.text_str(n, self.input),
+                            |part| {
+                                out.extend_from_slice(part.as_bytes());
 
-                        Ok::<(), std::convert::Infallible>(())
-                    },
-                );
-                out.extend_from_slice(b"-->");
-                if indent_self {
-                    out.push(b'\n');
-                }
-            }
-            KIND_PI => {
-                if indent_self {
-                    if let Some(ref indent) = opts.indent {
-                        let ib = indent.as_bytes();
-                        for _ in 0..depth {
-                            out.extend_from_slice(ib);
+                                Ok::<(), std::convert::Infallible>(())
+                            },
+                        );
+                        out.extend_from_slice(b"]]>");
+                    }
+                    KIND_COMMENT => {
+                        if indent_self {
+                            if let Some(ref indent) = opts.indent {
+                                let ib = indent.as_bytes();
+                                for _ in 0..depth {
+                                    out.extend_from_slice(ib);
+                                }
+                            }
+                        }
+                        out.extend_from_slice(b"<!--");
+                        let _ = crate::writer::stream_sanitize_comment_content(
+                            t.text_str(n, self.input),
+                            |part| {
+                                out.extend_from_slice(part.as_bytes());
+
+                                Ok::<(), std::convert::Infallible>(())
+                            },
+                        );
+                        out.extend_from_slice(b"-->");
+                        if indent_self {
+                            out.push(b'\n');
                         }
                     }
-                }
-                let target = crate::writer::sanitize_pi_target(t.pi_target_str(n, self.input));
-                out.extend_from_slice(b"<?");
-                out.extend_from_slice(target.as_bytes());
-                if let Some(data) = t.pi_data_str(n, self.input) {
-                    out.push(b' ');
-                    let _ = crate::writer::stream_sanitize_pi_data(data, |part| {
-                        out.extend_from_slice(part.as_bytes());
+                    KIND_PI => {
+                        if indent_self {
+                            if let Some(ref indent) = opts.indent {
+                                let ib = indent.as_bytes();
+                                for _ in 0..depth {
+                                    out.extend_from_slice(ib);
+                                }
+                            }
+                        }
+                        let target =
+                            crate::writer::sanitize_pi_target(t.pi_target_str(n, self.input));
+                        out.extend_from_slice(b"<?");
+                        out.extend_from_slice(target.as_bytes());
+                        if let Some(data) = t.pi_data_str(n, self.input) {
+                            out.push(b' ');
+                            let _ = crate::writer::stream_sanitize_pi_data(data, |part| {
+                                out.extend_from_slice(part.as_bytes());
 
-                        Ok::<(), std::convert::Infallible>(())
-                    });
+                                Ok::<(), std::convert::Infallible>(())
+                            });
+                        }
+                        out.extend_from_slice(b"?>");
+                        if indent_self {
+                            out.push(b'\n');
+                        }
+                    }
+                    _ => {}
                 }
-                out.extend_from_slice(b"?>");
-                if indent_self {
-                    out.push(b'\n');
-                }
-            }
-            KIND_DOCUMENT => {
-                let mut c = n.first_child;
-                while c != IDX_NONE {
-                    self.write_compact_node_to_bytes(
-                        t,
-                        c,
-                        out,
-                        opts,
-                        depth,
-                        indent_self,
-                        &[],
-                        ascii_charrefs,
-                    );
-                    c = t.nodes[c as usize].next_sibling;
-                }
-            }
-            _ => {}
-        }
+                Ok(None)
+            },
+        )
+        .expect("writing to a Vec is infallible");
     }
 
     /// Collect the namespace bindings in scope at `id` from its ancestors (not
@@ -6082,309 +6112,317 @@ impl<'a> Document<'a> {
         extra_root_ns: &[(&str, &str)],
         ascii_charrefs: bool,
     ) -> fmt::Result {
-        let transient;
-        let kind = match &self.storage {
-            DocStorage::Compact(t) if id.0 < t.nodes.len() => {
-                transient = t.serialization_view(self.input, id.0);
-                Some(&transient)
-            }
-            _ => self.node_kind(id),
-        };
-        match kind {
-            Some(NodeKind::Element(elem)) => {
-                if indent_self {
-                    write_indent(out, opts, depth)?;
-                }
-                out.write_char('<')?;
-                // Namespace-aware serialization: alongside the element's stored
-                // declarations, synthesize any declarations needed so its own
-                // QName and its attributes' QNames resolve under the current
-                // scope (issue #2). For parsed documents the stored declarations
-                // already satisfy every QName, so nothing extra is emitted.
-                let (elem_name_override, attr_overrides, mut child_local) =
-                    plan_element_namespaces(elem, scope);
-                // The namespace emitter keeps the last binding for each prefix.
-                // Local declarations and repairs therefore shadow inherited ones.
-                let local_count = child_local.len();
-                if !extra_root_ns.is_empty() {
-                    child_local.splice(
-                        0..0,
-                        extra_root_ns
-                            .iter()
-                            .copied()
-                            .filter(|&(p, u)| serializable_ns_binding(p, u))
-                            .map(|(p, u)| (Cow::Borrowed(p), Cow::Borrowed(u))),
-                    );
-                }
-                let inherited_count = child_local.len() - local_count;
+        let root = id;
+        let mut bindings = Vec::new();
+        let mut names: Vec<(usize, Option<String>)> = Vec::new();
+        self.walk_serialization(
+            root,
+            depth,
+            indent_self,
+            |id, depth, indent_self, closing| {
+                let extra_root_ns = if id == root { extra_root_ns } else { &[] };
+                let transient;
+                let kind = match &self.storage {
+                    DocStorage::Compact(t) if id.0 < t.nodes.len() => {
+                        transient = t.serialization_view(self.input, id.0);
+                        Some(&transient)
+                    }
+                    _ => self.node_kind(id),
+                };
+                match kind {
+                    Some(NodeKind::Element(elem)) => {
+                        if let Some(indent_children) = closing {
+                            let (mark, name) = names.pop().expect("closing an open element");
+                            bindings.truncate(mark);
+                            if indent_children {
+                                write_indent(out, opts, depth)?;
+                            }
+                            out.write_str("</")?;
+                            write_element_name(out, elem, name.as_deref())?;
+                            out.write_char('>')?;
+                            if indent_self {
+                                out.write_char('\n')?;
+                            }
+                            return Ok(None);
+                        }
+                        let scope = &NsScope {
+                            parent: Some(scope),
+                            local: &bindings,
+                        };
+                        if indent_self {
+                            write_indent(out, opts, depth)?;
+                        }
+                        out.write_char('<')?;
+                        // Namespace-aware serialization: alongside the element's stored
+                        // declarations, synthesize any declarations needed so its own
+                        // QName and its attributes' QNames resolve under the current
+                        // scope (issue #2). For parsed documents the stored declarations
+                        // already satisfy every QName, so nothing extra is emitted.
+                        let (elem_name_override, attr_overrides, mut child_local) =
+                            if let DocStorage::Mutable(_) = &self.storage {
+                                plan_element_namespaces(self.element(id).unwrap(), scope)
+                            } else {
+                                // A compact serialization view expires at the end of
+                                // the event. Only its bindings outlive the start tag.
+                                let (name, attrs, local) = plan_element_namespaces(elem, scope);
+                                let owned = local
+                                    .into_iter()
+                                    .map(|(p, u)| {
+                                        (Cow::Owned(p.into_owned()), Cow::Owned(u.into_owned()))
+                                    })
+                                    .collect();
+                                (name, attrs, owned)
+                            };
+                        // The namespace emitter keeps the last binding for each prefix.
+                        // Local declarations and repairs therefore shadow inherited ones.
+                        let local_count = child_local.len();
+                        if !extra_root_ns.is_empty() {
+                            child_local.splice(
+                                0..0,
+                                extra_root_ns
+                                    .iter()
+                                    .copied()
+                                    .filter(|&(p, u)| serializable_ns_binding(p, u))
+                                    .map(|(p, u)| (Cow::Borrowed(p), Cow::Borrowed(u))),
+                            );
+                        }
+                        let inherited_count = child_local.len() - local_count;
 
-                // Emit the element name piecewise (prefix, ':', local) with the
-                // same sanitization safe_xml_qname applied to the joined string,
-                // so the common valid-name case allocates nothing. The override
-                // path (planner-synthesized names) still writes the built string.
-                match &elem_name_override {
-                    Some(name) => out.write_str(&crate::writer::safe_xml_qname(name))?,
-                    None => crate::writer::write_qname_sanitized(
-                        out,
-                        elem.name.prefix.as_deref(),
-                        &elem.name.local_name,
-                    )?,
-                }
-                // Track names already emitted for this start tag so sanitized
-                // programmatic attributes cannot collide into duplicate XML.
-                // Holds Cows: valid unique names (every parsed document) are
-                // recorded as borrows, so the tracking allocates nothing.
-                // Sized up front: one allocation per element instead of the
-                // 4/8/16 growth steps a `push` loop would take.
-                let mut seen_attrs: Vec<Cow<'_, str>> =
-                    Vec::with_capacity(child_local.len() + elem.attributes.len());
-                // Namespace declarations. `child_local` holds every binding this
-                // element introduces (stored + synthesized) in order; emit only
-                // the *last* binding per prefix so a synthesized override — e.g. an
-                // `xmlns=""` undeclaration — wins over a conflicting stored
-                // declaration instead of being dropped as a duplicate.
-                // Sanitized prefixes can also collide (two distinct invalid
-                // prefixes both collapse to `_`), which is disambiguated against
-                // names already emitted for this start tag so output re-parses.
-                //
-                // Precompute the last index per prefix so the "last binding wins"
-                // dedup is O(n) rather than O(n^2) in the number of bindings.
-                // A handful of bindings (the norm) is cheaper to scan than to
-                // hash; the map is only built past that.
-                let last_idx: Option<HashMap<&str, usize>> = if child_local.len() > 8 {
-                    let mut m = HashMap::with_capacity(child_local.len());
-                    for (i, (prefix, _)) in child_local.iter().enumerate() {
-                        m.insert(prefix.as_ref(), i);
-                    }
-                    Some(m)
-                } else {
-                    None
-                };
-                let mut inherited = Vec::new();
-                for i in (inherited_count..child_local.len()).chain(0..inherited_count) {
-                    let (prefix, uri) = &child_local[i];
-                    let shadowed = match &last_idx {
-                        Some(m) => m.get(prefix.as_ref()) != Some(&i),
-                        None => child_local[i + 1..].iter().any(|(p, _)| p == prefix),
-                    };
-                    if shadowed {
-                        continue; // shadowed by a later binding for the same prefix
-                    }
-                    let (prefix, uri) = (prefix.as_ref(), uri.as_ref());
-                    if prefix.is_empty() {
-                        // A default-namespace declaration has the fixed name
-                        // `xmlns`, which cannot be disambiguated; skip a
-                        // duplicate rather than emit a malformed document.
-                        if seen_attrs.iter().any(|name| name == "xmlns") {
-                            continue;
-                        }
-                        seen_attrs.push(Cow::Borrowed("xmlns"));
-                    } else {
-                        let safe = crate::writer::safe_xml_ncname(prefix).into_owned();
-                        let mut candidate = safe.clone();
-                        // Build the full `xmlns:<candidate>` name once per suffix
-                        // attempt and reuse it for the membership test and the
-                        // final push, rather than re-`format!`ing it inside the
-                        // predicate for every entry already in `seen_attrs`.
-                        let mut full = format!("xmlns:{}", candidate);
-                        let mut suffix = 1usize;
-                        while seen_attrs.iter().any(|name| name.as_ref() == full) {
-                            candidate = format!("{}_{}", safe, suffix);
-                            full = format!("xmlns:{}", candidate);
-                            suffix += 1;
-                        }
-                        seen_attrs.push(Cow::Owned(full));
-                    }
-                    let slot = seen_attrs.len() - 1;
-                    if i < inherited_count {
-                        inherited.push((slot, uri));
-                    } else {
-                        write_namespace_attribute(out, &seen_attrs[slot], uri, ascii_charrefs)?;
-                    }
-                }
-                // Attributes. A namespaced attribute without a usable prefix
-                // gets one via `attr_overrides` (see `plan_element_namespaces`).
-                // The common case (valid unprefixed name, no override -- the
-                // bulk of any parsed document) borrows straight from the
-                // element and allocates nothing; only prefixed attributes pay
-                // the `prefix:local` join, exactly as the old code did.
-                for (attr, override_name) in elem.attributes.iter().zip(attr_overrides.iter()) {
-                    out.write_char(' ')?;
-                    match override_name {
-                        Some(name) => {
-                            let aname = crate::writer::unique_safe_xml_qname(name, &mut seen_attrs);
-                            out.write_str(&aname)?;
-                        }
-                        None => match attr.name.prefix.as_deref() {
-                            None => {
-                                let aname = crate::writer::unique_safe_xml_qname(
-                                    &attr.name.local_name,
-                                    &mut seen_attrs,
-                                );
-                                out.write_str(&aname)?;
+                        // Emit the element name piecewise (prefix, ':', local) with the
+                        // same sanitization safe_xml_qname applied to the joined string,
+                        // so the common valid-name case allocates nothing. The override
+                        // path (planner-synthesized names) still writes the built string.
+                        write_element_name(out, elem, elem_name_override.as_deref())?;
+                        // Track names already emitted for this start tag so sanitized
+                        // programmatic attributes cannot collide into duplicate XML.
+                        // Holds Cows: valid unique names (every parsed document) are
+                        // recorded as borrows, so the tracking allocates nothing.
+                        // Sized up front: one allocation per element instead of the
+                        // 4/8/16 growth steps a `push` loop would take.
+                        let mut seen_attrs: Vec<Cow<'_, str>> =
+                            Vec::with_capacity(child_local.len() + elem.attributes.len());
+                        // Namespace declarations. `child_local` holds every binding this
+                        // element introduces (stored + synthesized) in order; emit only
+                        // the *last* binding per prefix so a synthesized override — e.g. an
+                        // `xmlns=""` undeclaration — wins over a conflicting stored
+                        // declaration instead of being dropped as a duplicate.
+                        // Sanitized prefixes can also collide (two distinct invalid
+                        // prefixes both collapse to `_`), which is disambiguated against
+                        // names already emitted for this start tag so output re-parses.
+                        //
+                        // Precompute the last index per prefix so the "last binding wins"
+                        // dedup is O(n) rather than O(n^2) in the number of bindings.
+                        // A handful of bindings (the norm) is cheaper to scan than to
+                        // hash; the map is only built past that.
+                        let last_idx: Option<HashMap<&str, usize>> = if child_local.len() > 8 {
+                            let mut m = HashMap::with_capacity(child_local.len());
+                            for (i, (prefix, _)) in child_local.iter().enumerate() {
+                                m.insert(prefix.as_ref(), i);
                             }
-                            Some(_) => {
-                                let joined = attr.name.prefixed_name().into_owned();
-                                let aname = crate::writer::unique_safe_xml_qname_owned(
-                                    joined,
-                                    &mut seen_attrs,
-                                );
-                                out.write_str(&aname)?;
+                            Some(m)
+                        } else {
+                            None
+                        };
+                        let mut inherited = Vec::new();
+                        for i in (inherited_count..child_local.len()).chain(0..inherited_count) {
+                            let (prefix, uri) = &child_local[i];
+                            let shadowed = match &last_idx {
+                                Some(m) => m.get(prefix.as_ref()) != Some(&i),
+                                None => child_local[i + 1..].iter().any(|(p, _)| p == prefix),
+                            };
+                            if shadowed {
+                                continue; // shadowed by a later binding for the same prefix
                             }
-                        },
-                    }
-                    out.write_str("=\"")?;
-                    write_escaped_attr(out, &attr.value, ascii_charrefs)?;
-                    out.write_char('"')?;
-                }
-                // Keep inherited declarations at the end of the opening tag,
-                // as on the compact byte and streaming paths.
-                for (slot, uri) in inherited {
-                    write_namespace_attribute(out, &seen_attrs[slot], uri, ascii_charrefs)?;
-                }
-                // Child scope: the inherited scope extended with the bindings this
-                // element introduced (stored + synthesized).
-                let child_scope = NsScope {
-                    parent: Some(scope),
-                    local: &child_local,
-                };
-                // Re-emit the element name for close tags with the same
-                // override/piecewise logic as the open tag above (the name is
-                // deterministic, so open and close always match).
-                let write_close_name = |out: &mut dyn fmt::Write| -> fmt::Result {
-                    match &elem_name_override {
-                        Some(name) => out.write_str(&crate::writer::safe_xml_qname(name)),
-                        None => crate::writer::write_qname_sanitized(
-                            out,
-                            elem.name.prefix.as_deref(),
-                            &elem.name.local_name,
-                        ),
-                    }
-                };
-                // Walk children via the sibling links rather than materialising
-                // a Vec per element per serialize.
-                if self.first_child(id).is_none() {
-                    if opts.expand_empty_elements {
-                        out.write_str("></")?;
-                        write_close_name(out)?;
-                        out.write_char('>')?;
-                    } else {
-                        out.write_str("/>")?;
-                    }
-                } else {
-                    out.write_char('>')?;
-                    // Determine if this is "element-only" content for pretty-printing.
-                    // If any child is text or CDATA, we treat it as mixed content
-                    // and do NOT insert newlines/indent (to preserve whitespace
-                    // semantics). Only probed when pretty-printing; the compact
-                    // path never pays this extra sibling walk.
-                    let element_only = opts.indent.is_some() && {
-                        let mut only = true;
-                        let mut c = self.first_child(id);
-                        while let Some(cid) = c {
-                            if matches!(self.node_kind_tag(cid), Some(KIND_TEXT | KIND_CDATA)) {
-                                only = false;
-                                break;
+                            let (prefix, uri) = (prefix.as_ref(), uri.as_ref());
+                            if prefix.is_empty() {
+                                // A default-namespace declaration has the fixed name
+                                // `xmlns`, which cannot be disambiguated; skip a
+                                // duplicate rather than emit a malformed document.
+                                if seen_attrs.iter().any(|name| name == "xmlns") {
+                                    continue;
+                                }
+                                seen_attrs.push(Cow::Borrowed("xmlns"));
+                            } else {
+                                let safe = crate::writer::safe_xml_ncname(prefix).into_owned();
+                                let mut candidate = safe.clone();
+                                // Build the full `xmlns:<candidate>` name once per suffix
+                                // attempt and reuse it for the membership test and the
+                                // final push, rather than re-`format!`ing it inside the
+                                // predicate for every entry already in `seen_attrs`.
+                                let mut full = format!("xmlns:{}", candidate);
+                                let mut suffix = 1usize;
+                                while seen_attrs.iter().any(|name| name.as_ref() == full) {
+                                    candidate = format!("{}_{}", safe, suffix);
+                                    full = format!("xmlns:{}", candidate);
+                                    suffix += 1;
+                                }
+                                seen_attrs.push(Cow::Owned(full));
                             }
-                            c = self.next_sibling(cid);
+                            let slot = seen_attrs.len() - 1;
+                            if i < inherited_count {
+                                inherited.push((slot, uri));
+                            } else {
+                                write_namespace_attribute(
+                                    out,
+                                    &seen_attrs[slot],
+                                    uri,
+                                    ascii_charrefs,
+                                )?;
+                            }
                         }
-                        only
-                    };
-                    if element_only {
-                        out.write_char('\n')?;
+                        // Attributes. A namespaced attribute without a usable prefix
+                        // gets one via `attr_overrides` (see `plan_element_namespaces`).
+                        // The common case (valid unprefixed name, no override -- the
+                        // bulk of any parsed document) borrows straight from the
+                        // element and allocates nothing; only prefixed attributes pay
+                        // the `prefix:local` join, exactly as the old code did.
+                        for (attr, override_name) in
+                            elem.attributes.iter().zip(attr_overrides.iter())
+                        {
+                            out.write_char(' ')?;
+                            match override_name {
+                                Some(name) => {
+                                    let aname =
+                                        crate::writer::unique_safe_xml_qname(name, &mut seen_attrs);
+                                    out.write_str(&aname)?;
+                                }
+                                None => match attr.name.prefix.as_deref() {
+                                    None => {
+                                        let aname = crate::writer::unique_safe_xml_qname(
+                                            &attr.name.local_name,
+                                            &mut seen_attrs,
+                                        );
+                                        out.write_str(&aname)?;
+                                    }
+                                    Some(_) => {
+                                        let joined = attr.name.prefixed_name().into_owned();
+                                        let aname = crate::writer::unique_safe_xml_qname_owned(
+                                            joined,
+                                            &mut seen_attrs,
+                                        );
+                                        out.write_str(&aname)?;
+                                    }
+                                },
+                            }
+                            out.write_str("=\"")?;
+                            write_escaped_attr(out, &attr.value, ascii_charrefs)?;
+                            out.write_char('"')?;
+                        }
+                        // Keep inherited declarations at the end of the opening tag,
+                        // as on the compact byte and streaming paths.
+                        for (slot, uri) in inherited {
+                            write_namespace_attribute(out, &seen_attrs[slot], uri, ascii_charrefs)?;
+                        }
+                        // Walk children via the sibling links rather than materialising
+                        // a Vec per element per serialize.
+                        if self.first_child(id).is_none() {
+                            if opts.expand_empty_elements {
+                                out.write_str("></")?;
+                                write_element_name(out, elem, elem_name_override.as_deref())?;
+                                out.write_char('>')?;
+                            } else {
+                                out.write_str("/>")?;
+                            }
+                        } else {
+                            out.write_char('>')?;
+                            // Determine if this is "element-only" content for pretty-printing.
+                            // If any child is text or CDATA, we treat it as mixed content
+                            // and do NOT insert newlines/indent (to preserve whitespace
+                            // semantics). Only probed when pretty-printing; the compact
+                            // path never pays this extra sibling walk.
+                            let element_only = opts.indent.is_some() && {
+                                let mut only = true;
+                                let mut c = self.first_child(id);
+                                while let Some(cid) = c {
+                                    if matches!(
+                                        self.node_kind_tag(cid),
+                                        Some(KIND_TEXT | KIND_CDATA)
+                                    ) {
+                                        only = false;
+                                        break;
+                                    }
+                                    c = self.next_sibling(cid);
+                                }
+                                only
+                            };
+                            if element_only {
+                                out.write_char('\n')?;
+                            }
+                            names.push((bindings.len(), elem_name_override));
+                            bindings.extend(child_local);
+                            return Ok(Some(element_only));
+                        }
+                        // Trailing newline after the document element when pretty-printing
+                        if indent_self {
+                            out.write_char('\n')?;
+                        }
                     }
-                    let mut child = self.first_child(id);
-                    while let Some(cid) = child {
-                        self.write_node_to(
-                            cid,
-                            out,
-                            opts,
-                            depth + 1,
-                            element_only,
-                            &child_scope,
-                            &[],
-                            ascii_charrefs,
-                        )?;
-                        child = self.next_sibling(cid);
+                    Some(NodeKind::Text(text)) => {
+                        write_escaped_text(out, text, ascii_charrefs)?;
                     }
-                    if element_only {
-                        write_indent(out, opts, depth)?;
+                    Some(NodeKind::CData(text)) => {
+                        // F-15: split content containing `]]>` across adjacent
+                        // CDATA sections so attacker-crafted DOM nodes cannot
+                        // smuggle markup through the serializer.
+                        out.write_str("<![CDATA[")?;
+                        crate::writer::stream_split_cdata_content(text, |part| {
+                            out.write_str(part)
+                        })?;
+                        out.write_str("]]>")?;
                     }
-                    out.write_str("</")?;
-                    write_close_name(out)?;
-                    out.write_char('>')?;
+                    Some(NodeKind::Comment(text)) => {
+                        if indent_self {
+                            write_indent(out, opts, depth)?;
+                        }
+                        // F-13: pad consecutive dashes so content cannot break
+                        // XML 1.0 comment well-formedness and terminate the
+                        // comment early.
+                        out.write_str("<!--")?;
+                        crate::writer::stream_sanitize_comment_content(text, |part| {
+                            out.write_str(part)
+                        })?;
+                        out.write_str("-->")?;
+                        if indent_self {
+                            out.write_char('\n')?;
+                        }
+                    }
+                    Some(NodeKind::ProcessingInstruction(pi)) => {
+                        if indent_self {
+                            write_indent(out, opts, depth)?;
+                        }
+                        // F-14: rename a reserved `xml` target so the emitted PI
+                        // cannot collide with an XML declaration, and insert a
+                        // space between `?` and `>` in data so the PI cannot
+                        // terminate early.
+                        out.write_str("<?")?;
+                        out.write_str(&crate::writer::sanitize_pi_target(&pi.target))?;
+                        if let Some(data) = &pi.data {
+                            out.write_char(' ')?;
+                            crate::writer::stream_sanitize_pi_data(data, |part| {
+                                out.write_str(part)
+                            })?;
+                        }
+                        out.write_str("?>")?;
+                        if indent_self {
+                            out.write_char('\n')?;
+                        }
+                    }
+                    Some(NodeKind::Document | NodeKind::Attribute(_, _)) | None => {}
                 }
-                // Trailing newline after the document element when pretty-printing
-                if indent_self {
-                    out.write_char('\n')?;
-                }
-            }
-            Some(NodeKind::Text(text)) => {
-                write_escaped_text(out, text, ascii_charrefs)?;
-            }
-            Some(NodeKind::CData(text)) => {
-                // F-15: split content containing `]]>` across adjacent
-                // CDATA sections so attacker-crafted DOM nodes cannot
-                // smuggle markup through the serializer.
-                out.write_str("<![CDATA[")?;
-                crate::writer::stream_split_cdata_content(text, |part| out.write_str(part))?;
-                out.write_str("]]>")?;
-            }
-            Some(NodeKind::Comment(text)) => {
-                if indent_self {
-                    write_indent(out, opts, depth)?;
-                }
-                // F-13: pad consecutive dashes so content cannot break
-                // XML 1.0 comment well-formedness and terminate the
-                // comment early.
-                out.write_str("<!--")?;
-                crate::writer::stream_sanitize_comment_content(text, |part| out.write_str(part))?;
-                out.write_str("-->")?;
-                if indent_self {
-                    out.write_char('\n')?;
-                }
-            }
-            Some(NodeKind::ProcessingInstruction(pi)) => {
-                if indent_self {
-                    write_indent(out, opts, depth)?;
-                }
-                // F-14: rename a reserved `xml` target so the emitted PI
-                // cannot collide with an XML declaration, and insert a
-                // space between `?` and `>` in data so the PI cannot
-                // terminate early.
-                out.write_str("<?")?;
-                out.write_str(&crate::writer::sanitize_pi_target(&pi.target))?;
-                if let Some(data) = &pi.data {
-                    out.write_char(' ')?;
-                    crate::writer::stream_sanitize_pi_data(data, |part| out.write_str(part))?;
-                }
-                out.write_str("?>")?;
-                if indent_self {
-                    out.write_char('\n')?;
-                }
-            }
-            Some(NodeKind::Document) => {
-                let mut child = self.first_child(id);
-                while let Some(cid) = child {
-                    self.write_node_to(
-                        cid,
-                        out,
-                        opts,
-                        depth,
-                        indent_self,
-                        scope,
-                        &[],
-                        ascii_charrefs,
-                    )?;
-                    child = self.next_sibling(cid);
-                }
-            }
-            Some(NodeKind::Attribute(_, _)) => {
-                // Virtual attribute nodes are not serialized as children.
-            }
-            None => {}
-        }
-        Ok(())
+                Ok(None)
+            },
+        )
+    }
+}
+
+fn write_element_name(out: &mut dyn fmt::Write, elem: &Element, name: Option<&str>) -> fmt::Result {
+    match name {
+        Some(name) => out.write_str(&crate::writer::safe_xml_qname(name)),
+        None => crate::writer::write_qname_sanitized(
+            out,
+            elem.name.prefix.as_deref(),
+            &elem.name.local_name,
+        ),
     }
 }
 
