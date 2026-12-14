@@ -1963,3 +1963,369 @@ fn review_recheck_enumeration_subset_preserves_types() {
         invalid_schema(&schema(other), &["enumeration"]);
     }
 }
+
+// Structures §3.4.6.4. Keep the name and occurrence range unchanged.
+fn child_restriction(base: &str, derived: &str) -> String {
+    restricted_particles(
+        &format!("<xs:complexType name='B'><xs:sequence>{base}</xs:sequence></xs:complexType>"),
+        &format!("<xs:sequence>{derived}</xs:sequence>"),
+    )
+}
+
+#[test]
+fn review_child_binding_preserves_declaration() {
+    let int = "<xs:element name='x' type='xs:int'/>";
+    let string = "<xs:element name='x' type='xs:string'/>";
+    let short = "<xs:element name='x' type='xs:short'/>";
+    for (base, child, xml, error) in [
+        (int, string, "<r><x>bad</x></r>", "not a valid int"),
+        (
+            "<xs:element name='x' type='xs:IDREF'/>",
+            string,
+            "<r><x>missing</x></r>",
+            "no matching id",
+        ),
+        (
+            int,
+            "<xs:element name='x' type='xs:int' nillable='true'/>",
+            "<r xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'><x xsi:nil='true'/></r>",
+            "nillable",
+        ),
+        (
+            "<xs:element name='x' type='xs:int' fixed='1'/>",
+            int,
+            "<r><x>2</x></r>",
+            "fixed",
+        ),
+    ] {
+        let control = build(&format!(
+            "<xs:element name='r'><xs:complexType>
+                <xs:sequence>{base}</xs:sequence>
+            </xs:complexType></xs:element>"
+        ))
+        .unwrap();
+        instance(&control, xml, Some(error));
+        invalid_schema(&child_restriction(base, child), &["restriction"]);
+    }
+    let v = build(&child_restriction(int, short)).unwrap();
+    instance(&v, "<r><x>32767</x></r>", None);
+    instance(&v, "<r><x>32768</x></r>", Some("short"));
+}
+
+#[test]
+fn review_child_binding_preserves_typed_fixed_values_and_positions() {
+    let fixed = "<xs:element name='x' type='xs:int' fixed='01'/>";
+    let free = "<xs:element name='x' type='xs:int'/>";
+    let base = format!("{fixed}{free}");
+    build(&child_restriction(&base, &base.replace("01", "+1"))).unwrap();
+    for changed in [
+        format!("{free}{fixed}"),
+        base.replace("01", "2"),
+        base.replace("fixed", "default"),
+    ] {
+        invalid_schema(&child_restriction(&base, &changed), &["restriction"]);
+    }
+    let qname = "<xs:element xmlns:p='urn:a' name='x' type='xs:QName' fixed='p:v'/>";
+    build(&child_restriction(
+        qname,
+        "<xs:element xmlns:q='urn:a' name='x' type='xs:QName' fixed='q:v'/>",
+    ))
+    .unwrap();
+    invalid_schema(
+        &child_restriction(qname, &qname.replace("urn:a", "urn:b")),
+        &["restriction"],
+    );
+}
+
+#[test]
+fn review_child_binding_preserves_keys_blocks_and_alternatives() {
+    let key = "<xs:key name='k'><xs:selector xpath='.'/><xs:field xpath='@id'/></xs:key>";
+    let alt = "<xs:alternative test='true()' type='xs:int'/>";
+    let plain = "<xs:element name='x'/>";
+    for (base, kept, xml, diagnostic) in [
+        (
+            format!("<xs:element name='x'>{key}</xs:element>"),
+            "<xs:element name='x'><xs:key ref='k'/></xs:element>".to_owned(),
+            "<r><x/></r>",
+            "field value missing",
+        ),
+        (
+            format!("<xs:element name='x'>{alt}</xs:element>"),
+            format!("<xs:element name='x'>{alt}<xs:alternative type='xs:anyType'/></xs:element>"),
+            "<r><x>bad</x></r>",
+            "not a valid int",
+        ),
+    ] {
+        let v = build(&child_restriction(&base, &kept)).unwrap();
+        instance(&v, xml, Some(diagnostic));
+        invalid_schema(&child_restriction(&base, plain), &["restriction"]);
+    }
+    for method in ["extension", "restriction", "substitution"] {
+        let base = format!("<xs:element name='x' block='{method}'/>");
+        build(&child_restriction(
+            &base,
+            "<xs:element name='x' block='#all'/>",
+        ))
+        .unwrap();
+        invalid_schema(&child_restriction(&base, plain), &["restriction"]);
+    }
+}
+
+#[test]
+fn review_child_binding_uses_effective_declarations() {
+    let pre = "<xs:element name='h' abstract='true'/><xs:element name='x' substitutionGroup='h' type='xs:int'/>";
+    let bad = "<xs:element name='x' type='xs:string'/>";
+    let good = "<xs:element name='x'><xs:simpleType><xs:restriction base='xs:int'/></xs:simpleType></xs:element>";
+    for base in [
+        "<xs:element ref='h'/>",
+        "<xs:element ref='x'/>",
+        "<xs:any/>",
+        "<xs:any processContents='lax'/>",
+        "<xs:choice><xs:element ref='x'/><xs:any processContents='skip'/></xs:choice>",
+    ] {
+        build(&format!("{pre}{}", child_restriction(base, good))).unwrap();
+        invalid_schema(
+            &format!("{pre}{}", child_restriction(base, bad)),
+            &["restriction"],
+        );
+    }
+    invalid_schema(&child_restriction("<xs:any/>", bad), &["restriction"]);
+    build(&child_restriction("<xs:any processContents='lax'/>", bad)).unwrap();
+    let competing = "<xs:choice>
+        <xs:element name='x' type='xs:int'/><xs:any processContents='skip'/></xs:choice>";
+    build(&child_restriction(competing, competing)).unwrap();
+    invalid_schema(
+        &child_restriction(competing, "<xs:any processContents='skip'/>"),
+        &["restriction"],
+    );
+}
+
+#[test]
+fn review_child_binding_wildcard_strength() {
+    let any = |mode| format!("<xs:any processContents='{mode}'/>");
+    for (old, allowed) in [("strict", 1), ("lax", 2), ("skip", 3)] {
+        for (i, new) in ["strict", "lax", "skip"].into_iter().enumerate() {
+            let body = child_restriction(&any(old), &any(new));
+            if i < allowed {
+                let v = build(&body).unwrap();
+                instance(
+                    &v,
+                    "<r><x/></r>",
+                    (new == "strict").then_some("no element declaration"),
+                );
+            } else {
+                invalid_schema(&body, &["restriction"]);
+            }
+        }
+    }
+    let base = "<xs:complexType name='A'><xs:sequence><xs:any/></xs:sequence></xs:complexType>
+        <xs:complexType name='B'><xs:complexContent><xs:extension base='A'><xs:sequence>
+        <xs:any processContents='skip'/></xs:sequence></xs:extension></xs:complexContent></xs:complexType>";
+    let ok = "<xs:sequence><xs:any/><xs:any processContents='skip'/></xs:sequence>";
+    build(&restricted_particles(base, ok)).unwrap();
+    invalid_schema(
+        &restricted_particles(
+            base,
+            &ok.replace("<xs:any/>", "<xs:any processContents='lax'/>"),
+        ),
+        &["restriction"],
+    );
+    let choice = "<xs:choice>
+        <xs:any namespace='urn:a'/><xs:any namespace='urn:b' processContents='skip'/></xs:choice>";
+    let skip = "<xs:any namespace='urn:b' processContents='skip'/>";
+    build(&child_restriction(choice, skip)).unwrap();
+    invalid_schema(
+        &child_restriction(choice, &skip.replace("urn:b", "urn:a")),
+        &["restriction"],
+    );
+}
+
+#[test]
+fn review_assertion_text_runs() {
+    let v = build(
+        r#"<xs:element name='r'><xs:complexType mixed='true'>
+        <xs:sequence><xs:element name='x' type='xs:string' default=''/></xs:sequence>
+        <xs:assert test="count(text()) = 2 and text()[1] = 'ab' and text()[2] = ' c' and count(x/text()) = 0"/>
+        </xs:complexType></xs:element>"#,
+    ).unwrap();
+    for xml in [
+        "<r>ab<x/> c</r>",
+        "<r>a<![CDATA[b]]><x/> <!--i--><?p i?>c</r>",
+        "<r>a<!--i-->b<x><![CDATA[]]></x> <![CDATA[c]]></r>",
+    ] {
+        let mut doc = parse(xml).unwrap();
+        let root = doc.document_element().unwrap();
+        for compact in [true, false] {
+            if !compact {
+                doc.element_mut(root).unwrap();
+            }
+            assert_eq!(doc.is_compact(), compact);
+            let before = doc.to_xml();
+            let children = doc.children(root);
+            let errors = v.validate(&doc);
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(doc.to_xml(), before);
+            assert_eq!(doc.children(root), children);
+        }
+    }
+    instance(&v, "<r>ba<x/> c</r>", Some("assertion"));
+
+    let wrong = build(
+        r#"<xs:element name='r'><xs:complexType mixed='true'>
+        <xs:assert test="count(text()) = 2"/>
+    </xs:complexType></xs:element>"#,
+    )
+    .unwrap();
+    instance(&wrong, "<r>a<!--gap-->b</r>", Some("assertion"));
+}
+
+#[test]
+fn review_assertion_adjacent_constructed_text() {
+    let v = build(
+        r#"<xs:element name='r'><xs:complexType mixed='true'>
+        <xs:assert test="count(text()) = 1 and string-length(text()) = 4096"/>
+        </xs:complexType></xs:element>"#,
+    )
+    .unwrap();
+    let mut doc = parse("<r/>").unwrap();
+    let root = doc.document_element().unwrap();
+    for _ in 0..4096 {
+        let child = doc.create_text("x");
+        doc.append_child(root, child);
+    }
+    let errors = v.validate(&doc);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(doc.children_count(root), 4096);
+}
+
+#[test]
+fn review_signed_zero_facets() {
+    for name in [
+        "length",
+        "maxLength",
+        "minLength",
+        "fractionDigits",
+        "totalDigits",
+    ] {
+        let base = if name.ends_with("Digits") {
+            "xs:decimal"
+        } else {
+            "xs:string"
+        };
+        for value in ["-0", " -00 ", "+0", "-1", "-", "+-0", "+1"] {
+            let facet = format!("<xs:{name} value='{value}'/>");
+            let complex = format!(
+                "<xs:complexType name='B'><xs:simpleContent>
+                    <xs:extension base='{base}'/>
+                </xs:simpleContent></xs:complexType>
+                <xs:complexType name='D'><xs:simpleContent>
+                    <xs:restriction base='B'>{facet}</xs:restriction>
+                </xs:simpleContent></xs:complexType>
+                <xs:element name='r' type='D'/>"
+            );
+            for body in [review_restriction(base, &facet), complex] {
+                if matches!(value, "-1" | "-" | "+-0") || (name == "totalDigits" && value != "+1") {
+                    invalid_schema(&body, &[&name.to_lowercase()]);
+                    continue;
+                }
+                let v = build(&body).unwrap();
+                if value != "+1" && name != "minLength" {
+                    instance(
+                        &v,
+                        if name == "fractionDigits" {
+                            "<r>1.0</r>"
+                        } else {
+                            "<r/>"
+                        },
+                        None,
+                    );
+                    instance(&v, "<r>1.5</r>", Some(&name.to_lowercase()));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn review_signed_zero_fixed_minimum() {
+    let body = "<xs:simpleType name='B'><xs:restriction base='xs:string'>
+        <xs:minLength fixed='true' value='-00'/>
+    </xs:restriction></xs:simpleType>";
+    let restrict = |n| {
+        format!(
+            "{body}{}",
+            review_restriction("B", &format!("<xs:minLength value='{n}'/>"))
+        )
+    };
+    build(&restrict(0)).unwrap();
+    build(&restrict(1).replace("fixed='true'", "fixed='false'")).unwrap();
+    invalid_schema(&restrict(1), &["invalid minlength facet restriction"]);
+}
+
+#[test]
+fn review_child_binding_after_prefix() {
+    let prefix = "<xs:element name='z'/>";
+    let x = "<xs:element name='x' type='xs:int'/>";
+    let skip = "<xs:any processContents='skip'/>";
+    let base = format!("{prefix}<xs:choice>{x}{skip}</xs:choice>");
+    build(&child_restriction(&base, &base)).unwrap();
+    for child in [skip.to_string(), x.replace("xs:int", "xs:string")] {
+        invalid_schema(
+            &child_restriction(&base, &format!("{prefix}{child}")),
+            &["restriction"],
+        );
+    }
+
+    // Only the y branch reaches the wildcard. The x declaration after
+    // z cannot compete with it at this position.
+    let branch = format!("<xs:element name='y'/>{skip}");
+    let base = format!(
+        "<xs:choice><xs:sequence>{prefix}{x}</xs:sequence>
+        <xs:sequence>{branch}</xs:sequence></xs:choice>"
+    );
+    build(&child_restriction(&base, &branch)).unwrap();
+}
+
+#[test]
+fn review_child_binding_repetition_boundaries() {
+    let any = "<xs:any processContents='skip'/>";
+    let repeated = "<xs:any processContents='skip' minOccurs='3' maxOccurs='3'/>";
+    build(&child_restriction(&any.repeat(3), repeated)).unwrap();
+    invalid_schema(
+        &child_restriction(&format!("{any}<xs:any/>{any}"), repeated),
+        &["restriction"],
+    );
+
+    let base = "<xs:complexType name='B'><xs:all><xs:element name='x' type='xs:int'
+        maxOccurs='unbounded'/></xs:all></xs:complexType>";
+    let child = "<xs:sequence><xs:element name='x' type='xs:short'
+        maxOccurs='unbounded'/></xs:sequence>";
+    build(&restricted_particles(base, child)).unwrap();
+    invalid_schema(
+        &restricted_particles(base, &child.replace("short", "string")),
+        &["restriction"],
+    );
+}
+
+#[test]
+fn review_child_binding_mixed_fixed_uses_string_type() {
+    let base = "<xs:element name='x' fixed='1'/>";
+    let child = "<xs:element name='x' type='xs:token' fixed=' 1 '/>";
+    build(&child_restriction(base, child)).unwrap();
+    invalid_schema(
+        &child_restriction(base, "<xs:element name='x' type='xs:int' fixed='1'/>"),
+        &["restriction"],
+    );
+}
+
+#[test]
+fn review_child_binding_optional_prefix() {
+    let tail = "<xs:element name='y'/><xs:any processContents='skip'/>";
+    let prefix = "<xs:element name='z'/><xs:element name='x' type='xs:int'/>";
+    let base = format!("<xs:sequence minOccurs='0'>{prefix}</xs:sequence>{tail}");
+    build(&child_restriction(&base, tail)).unwrap();
+    invalid_schema(
+        &child_restriction(&base, &format!("{}{tail}", prefix.replace("int", "string"))),
+        &["restriction"],
+    );
+}

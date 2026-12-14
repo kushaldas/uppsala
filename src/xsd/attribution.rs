@@ -236,7 +236,7 @@ fn same_named_type(a: &TypeRef, b: &TypeRef) -> bool {
 
 /// Section 3.8.6.3 compares the tested alternatives in order and the
 /// effective default, which may be implicit in the declared type.
-fn same_type_table(a: &ElementDecl, b: &ElementDecl) -> bool {
+pub(super) fn same_type_table(a: &ElementDecl, b: &ElementDecl) -> bool {
     fn table(d: &ElementDecl) -> (&[TypeAlternative], &TypeRef) {
         match d.alternatives.split_last() {
             Some((last, rest)) if last.test.is_none() => (rest, &last.ty),

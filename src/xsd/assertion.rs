@@ -162,7 +162,7 @@ impl XsdValidator {
                     }
                 });
             }
-            if let Some(value) = supplied {
+            if let Some(value) = supplied.filter(|v| !v.text.is_empty()) {
                 let text = tree.create_text(value.text.clone());
                 tree.append_child_unchecked(copy, text);
             }
@@ -289,7 +289,18 @@ fn assertion_subtree<'a>(
                 pending[start..].reverse();
                 target
             }
-            Some(NodeKind::Text(s) | NodeKind::CData(s)) => tree.create_text(s.clone()),
+            // XDM §6.7.1: after omitting comments and PIs, adjacent
+            // character items form one nonempty text node per run.
+            Some(NodeKind::Text(s) | NodeKind::CData(s)) if !s.is_empty() => {
+                if let Some(NodeKind::Text(run)) = tree
+                    .last_child(parent)
+                    .and_then(|last| tree.node_kind_mut(last))
+                {
+                    run.to_mut().push_str(s);
+                    continue;
+                }
+                tree.create_text(s.clone())
+            }
             _ => continue,
         };
         tree.append_child_unchecked(parent, copy);

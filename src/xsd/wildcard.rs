@@ -6,7 +6,7 @@
 //! These are used by `AttributeWildcard` methods
 //! and by element wildcard validation in the validation module.
 
-use super::types::NamespaceConstraint;
+use super::types::{NamespaceConstraint, ProcessContents};
 
 /// Check if a namespace URI matches a wildcard namespace constraint.
 ///
@@ -44,6 +44,15 @@ pub(crate) fn wildcard_allows_namespace(
     }
 }
 
+/// §3.4.6.4 clauses 1–3, also used by attribute wildcards.
+pub(super) fn mode_subsumes(base: &ProcessContents, derived: &ProcessContents) -> bool {
+    use ProcessContents::{Lax, Skip, Strict};
+    matches!(
+        (base, derived),
+        (Skip, _) | (Lax, Lax | Strict) | (Strict, Strict)
+    )
+}
+
 /// A base extension accepts a union of constraints. For a finite
 /// restriction test every name. For a cofinite one the base must have a
 /// cofinite arm, and only its exclusions and the absent namespace need
@@ -52,11 +61,7 @@ pub(super) fn restricts(
     derived: &super::types::AttributeWildcard,
     base: &super::types::EffectiveWildcard,
 ) -> bool {
-    use super::types::ProcessContents::{Lax, Skip, Strict};
-    if matches!(
-        (&base.process_contents, &derived.process_contents),
-        (Strict, Lax | Skip) | (Lax, Skip)
-    ) {
+    if !mode_subsumes(&base.process_contents, &derived.process_contents) {
         return false;
     }
     namespace_subset(

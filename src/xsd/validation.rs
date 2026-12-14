@@ -289,6 +289,7 @@ pub(super) enum SubstitutionCheck {
     Member,
     Override,
     AttributeRestriction,
+    ElementRestriction,
 }
 
 /// Result of resolving an `xsi:type` attribute on an element.
@@ -1194,7 +1195,7 @@ impl XsdValidator {
     }
 
     #[inline]
-    fn lookup_element(&self, ns: Option<&str>, local: &str) -> Option<&ElementDecl> {
+    pub(super) fn lookup_element(&self, ns: Option<&str>, local: &str) -> Option<&ElementDecl> {
         Self::lookup_indexed(&self.elements, &self.elements_by_local, ns, local).map(|(_, v)| v)
     }
 
@@ -1455,25 +1456,54 @@ impl XsdValidator {
                 .or(replacement.value_constraint.as_deref())
                 .filter(|v| v.is_fixed)
                 .ok_or_else(changed)?;
-            let typed = |ty: &TypeRef, v: &ValueConstraint| {
-                let kind = self.simple_value_kind(ty, self.resolve_type(ty))?;
-                self.typed_value(
-                    schema,
-                    ValueContext {
-                        node: schema.root(),
-                        fixed: Some(v),
-                        item: 0,
-                    },
-                    &v.text,
-                    &kind,
-                )
-            };
-            let expected = typed(&inherited.type_ref, fixed).ok_or_else(changed)?;
-            if typed(&replacement.type_ref, value) != Some(expected) {
+            if !self.same_constraint_value(
+                schema,
+                &inherited.type_ref,
+                fixed,
+                &replacement.type_ref,
+                value,
+            ) {
                 return Err(changed());
             }
         }
         Ok(())
+    }
+
+    /// Both literals belong to schema declarations. In particular neither
+    /// QName can borrow a prefix binding from the other declaration.
+    pub(super) fn same_constraint_value(
+        &self,
+        schema: &Document,
+        base: &TypeRef,
+        fixed: &ValueConstraint,
+        derived: &TypeRef,
+        value: &ValueConstraint,
+    ) -> bool {
+        let typed = |ty, v: &ValueConstraint| {
+            let def = self.resolve_type(ty);
+            // §3.3.2.1: mixed content uses xs:string as its effective
+            // simple type. Equal lexical text need not mean equal values.
+            let kind = self.simple_value_kind(ty, def).or_else(|| {
+                if matches!(ty, TypeRef::BuiltIn(BuiltInType::AnyType))
+                    || matches!(def, Some(TypeDef::Complex(_)))
+                {
+                    self.simple_value_kind(&TypeRef::BuiltIn(BuiltInType::String), None)
+                } else {
+                    None
+                }
+            })?;
+            self.typed_value(
+                schema,
+                ValueContext {
+                    node: schema.root(),
+                    fixed: Some(v),
+                    item: 0,
+                },
+                &v.text,
+                &kind,
+            )
+        };
+        typed(base, fixed).is_some_and(|key| typed(derived, value) == Some(key))
     }
 
     /// Reuse the instance derivation walk for a schema-specified type.
@@ -1487,7 +1517,7 @@ impl XsdValidator {
         self.type_derives_from(ty, &head.type_ref, Some(head), check)
     }
 
-    fn type_derives_from(
+    pub(super) fn type_derives_from(
         &self,
         ty: &TypeRef,
         selected: &TypeRef,
@@ -1626,14 +1656,20 @@ impl XsdValidator {
             }
             XsiTypeResult::NotFound(name) => return Err(format!("xsi:type '{name}' not found")),
         };
-        // A restricted attribute has a governing type but no element
-        // declaration. An undeclared instance element has neither.
+        // For restrictions compare declared types directly. An element's
+        // block is checked separately (§3.4.6.4 clauses 4.4 and 4.5).
         let (mut block_ext, mut block_rst) = match decl {
             Some(d) if check == SubstitutionCheck::Affiliation => {
                 (d.final_extension, d.final_restriction)
             }
             Some(d) => (d.block_extension, d.block_restriction),
-            None if check == SubstitutionCheck::AttributeRestriction => (true, false),
+            None if matches!(
+                check,
+                SubstitutionCheck::AttributeRestriction | SubstitutionCheck::ElementRestriction
+            ) =>
+            {
+                (true, false)
+            }
             None => return Ok(()),
         };
         if let Some(TypeDef::Complex(ct)) = self.resolve_type(selected) {

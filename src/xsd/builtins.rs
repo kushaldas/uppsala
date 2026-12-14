@@ -35,7 +35,7 @@ fn is_nmtoken(s: &str) -> bool {
 }
 
 // Datatypes §§3.4.21–24 permit a minus sign only on zero.
-fn unsigned_lexical(text: &str) -> &str {
+pub(super) fn unsigned_lexical(text: &str) -> &str {
     text.strip_prefix('-')
         .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b == b'0'))
         .unwrap_or(text)

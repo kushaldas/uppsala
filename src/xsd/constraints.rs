@@ -58,7 +58,7 @@ impl XsdValidator {
                 }
                 if let Some(base) = ct.base_type.as_ref().and_then(|k| self.types.get(k)) {
                     if let TypeDef::Complex(parent) = base {
-                        self.check_particle_restriction(ct, parent)?;
+                        self.check_particle_restriction(doc, ct, parent)?;
                     }
                     let blocked = match (ct.derived_by_extension, base) {
                         (Some(true), TypeDef::Simple(st)) => st.final_extension,

@@ -493,6 +493,26 @@ fn forbid_occurrences(elem: &crate::dom::Element) -> XmlResult<()> {
     Ok(())
 }
 
+/// Parse numeric facets identically in representation checks and component
+/// construction. Only totalDigits has type positiveInteger (Datatypes §4.3).
+pub(super) fn numeric_facet(name: &str, value: &str) -> XmlResult<Option<Facet>> {
+    let make = match name {
+        "length" => Facet::Length,
+        "minLength" => Facet::MinLength,
+        "maxLength" => Facet::MaxLength,
+        "fractionDigits" => Facet::FractionDigits,
+        "totalDigits" => Facet::TotalDigits,
+        _ => return Ok(None),
+    };
+    let value = value.trim_matches(crate::parser::is_xml_whitespace);
+    let n = super::builtins::unsigned_lexical(value)
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| name != "totalDigits" || n > 0)
+        .ok_or_else(|| XmlError::validation(format!("Invalid xs:{name} value '{value}'")))?;
+    Ok(Some(make(n)))
+}
+
 /// Canonical digits of an xs:nonNegativeInteger, including signed zero.
 fn occurrence_digits<'a>(name: &str, value: &'a str) -> XmlResult<&'a str> {
     let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
@@ -1497,32 +1517,21 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                             fixed.push(facet_elem.name.local_name.to_string());
                         }
                         let value = facet_elem.schema_attribute("value").unwrap_or("");
-                        let value = match facet_elem.name.local_name.as_ref() {
-                            "minLength" | "maxLength" | "length" | "totalDigits"
-                            | "fractionDigits" | "whiteSpace" | "minInclusive" | "maxInclusive"
-                            | "minExclusive" | "maxExclusive" => {
+                        let name = facet_elem.name.local_name.as_ref();
+                        if let Some(facet) = numeric_facet(name, value)? {
+                            own_facets.push(facet);
+                            continue;
+                        }
+                        let value = match name {
+                            "whiteSpace" | "minInclusive" | "maxInclusive" | "minExclusive"
+                            | "maxExclusive" => {
                                 value.trim_matches(crate::parser::is_xml_whitespace)
                             }
                             _ => value,
                         }
                         .to_string();
 
-                        match facet_elem.name.local_name.as_ref() {
-                            "minLength" => {
-                                if let Ok(n) = value.parse() {
-                                    own_facets.push(Facet::MinLength(n));
-                                }
-                            }
-                            "maxLength" => {
-                                if let Ok(n) = value.parse() {
-                                    own_facets.push(Facet::MaxLength(n));
-                                }
-                            }
-                            "length" => {
-                                if let Ok(n) = value.parse() {
-                                    own_facets.push(Facet::Length(n));
-                                }
-                            }
+                        match name {
                             "pattern" => {
                                 let compiled = crate::xsd_regex::XsdRegex::compile(&value)
                                     .map_err(|e| {
@@ -1548,16 +1557,6 @@ pub(super) fn parse_simple_type(doc: &Document, node: NodeId) -> XmlResult<TypeD
                             "maxInclusive" => own_facets.push(Facet::MaxInclusive(value)),
                             "minExclusive" => own_facets.push(Facet::MinExclusive(value)),
                             "maxExclusive" => own_facets.push(Facet::MaxExclusive(value)),
-                            "totalDigits" => {
-                                if let Ok(n) = value.parse() {
-                                    own_facets.push(Facet::TotalDigits(n));
-                                }
-                            }
-                            "fractionDigits" => {
-                                if let Ok(n) = value.parse() {
-                                    own_facets.push(Facet::FractionDigits(n));
-                                }
-                            }
                             "whiteSpace" => {
                                 whitespace = Some(Facet::WhiteSpace(match value.as_str() {
                                     "preserve" => WhiteSpaceHandling::Preserve,

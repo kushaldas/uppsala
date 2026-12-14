@@ -464,15 +464,9 @@ fn check_facets(children: &[&Element]) -> XmlResult<()> {
         let Some(value) = e.schema_attribute("value") else {
             return Err(XmlError::validation(format!("Missing xs:{name} value")));
         };
+        super::parser::numeric_facet(name, value)?;
         let value = value.trim_matches(is_xml_whitespace);
-        let ok = match name {
-            "length" | "minLength" | "maxLength" | "fractionDigits" | "totalDigits" => value
-                .parse::<usize>()
-                .is_ok_and(|n| name != "totalDigits" || n > 0),
-            "whiteSpace" => matches!(value, "preserve" | "replace" | "collapse"),
-            _ => true,
-        };
-        if !ok {
+        if name == "whiteSpace" && !matches!(value, "preserve" | "replace" | "collapse") {
             return Err(XmlError::validation(format!(
                 "Invalid xs:{name} value '{value}'"
             )));
