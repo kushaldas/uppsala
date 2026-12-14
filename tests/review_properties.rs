@@ -2390,6 +2390,69 @@ fn review_child_binding_contiguous_and_strided_positions() {
     invalid_schema(&bad_rep, &["restriction"]);
 }
 
+// PR 83 r4917664475
+#[test]
+fn review_child_binding_repeated_base_positions() {
+    let a = "<xs:element name='a'/>";
+    let b = "<xs:element name='b'/>";
+    let ab = format!("{a}{b}");
+    let base = |n| format!("<xs:sequence minOccurs='{n}' maxOccurs='{n}'>{ab}</xs:sequence>");
+    let v = build(&child_restriction(&base(2), &ab.repeat(2))).unwrap();
+    instance(&v, "<r><a/><b/><a/><b/></r>", None);
+    let error = ["weakens an element or wildcard binding"];
+    invalid_schema(
+        &child_restriction(&base(2), &format!("{a}{a}{b}{b}")),
+        &error,
+    );
+
+    // Both endpoints of each run are legal. Only their interiors expose the gap.
+    let runs = "<xs:element name='a' minOccurs='3' maxOccurs='3'/>
+                <xs:element name='b' minOccurs='3' maxOccurs='3'/>";
+    invalid_schema(&child_restriction(&base(3), runs), &error);
+
+    let nested = format!(
+        "<xs:sequence minOccurs='2' maxOccurs='2'>{}</xs:sequence>",
+        base(2)
+    );
+    build(&child_restriction(&nested, &base(4))).unwrap();
+    invalid_schema(&child_restriction(&nested, &format!("{runs}{ab}")), &error);
+
+    // A larger derived stride can visit a subset of the base positions.
+    let unbounded = format!("<xs:sequence maxOccurs='unbounded'>{ab}</xs:sequence>");
+    let four = "<xs:sequence maxOccurs='18446744073709551615'>";
+    build(&child_restriction(
+        &unbounded,
+        &format!("{four}{ab}{ab}</xs:sequence>"),
+    ))
+    .unwrap();
+    invalid_schema(
+        &child_restriction(&unbounded, &format!("{four}{a}{a}{b}{b}</xs:sequence>")),
+        &error,
+    );
+}
+
+#[test]
+fn review_child_binding_repeated_base_wildcards() {
+    let skip = "<xs:any processContents='skip'/>";
+    let run = "<xs:any processContents='skip' minOccurs='6' maxOccurs='6'/>";
+    let base = |middle: &str| {
+        format!("<xs:sequence minOccurs='2' maxOccurs='2'>{skip}{middle}{skip}</xs:sequence>")
+    };
+    // Three different base particles together cover every offset.
+    build(&child_restriction(&base(skip), run)).unwrap();
+    for middle in [
+        "<xs:any processContents='strict'/>",
+        "<xs:choice><xs:element name='x'/><xs:any processContents='skip'/></xs:choice>",
+    ] {
+        let model = base(middle);
+        build(&child_restriction(&model, &model)).unwrap();
+        invalid_schema(
+            &child_restriction(&model, run),
+            &["weakens an element or wildcard binding"],
+        );
+    }
+}
+
 #[test]
 fn review_child_binding_shadowed_wildcards_across_prefixes_and_repeats() {
     let skip = "<xs:any processContents='skip'/>";
