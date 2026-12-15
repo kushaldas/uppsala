@@ -46,7 +46,7 @@ enum VisitStep {
 /// anonymous union members in the same graph as restriction and list edges,
 /// so indirect cycles fail during schema construction (§3.16.6.2).
 pub(super) fn resolve_named_simple_types(
-    types: &mut HashMap<TypeKey, TypeDef>,
+    types: &mut super::types::QNameMap<TypeDef>,
 ) -> XmlResult<HashMap<TypeKey, SimpleTypeMeta>> {
     let keys: Vec<_> = types
         .iter()

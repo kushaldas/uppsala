@@ -12,12 +12,209 @@ use std::sync::{Arc, OnceLock};
 
 use super::wildcard::{intersect_namespace_constraints, wildcard_allows_namespace};
 
-/// Type alias for substitution group maps: head element key -> vec of member element keys.
-pub(super) type SubstitutionGroupMap =
-    HashMap<(Option<String>, String), Vec<(Option<String>, String)>>;
+/// Sentinel for an unstamped or unresolved schema component index.
+pub(super) const UNRESOLVED_INDEX: u32 = u32::MAX;
 
-/// Index full names only. Definitions remain in their original maps.
-pub(super) type LocalNameIndex = HashMap<String, Vec<QNameKey>>;
+/// Component map keyed by [`QNameKey`] (`(Option<String>, String)`), backed by
+/// a dense `entries` table and indexed by local name so:
+/// - validation lookups by `(Option<&str>, &str)` do a single `HashMap` probe,
+/// - pre-stamped schema references (`resolved_ref` / `resolved_type`) resolve
+///   in O(1) via direct `entries[idx]` indexing with zero hashing.
+#[derive(Debug, Clone)]
+pub(crate) struct QNameMap<T> {
+    entries: Vec<(QNameKey, T)>,
+    by_local: HashMap<String, Vec<usize>>,
+}
+
+impl<T> Default for QNameMap<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> QNameMap<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            by_local: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.by_local.clear();
+    }
+
+    #[inline]
+    pub(crate) fn get_by_index(&self, idx: u32) -> Option<&T> {
+        if idx == UNRESOLVED_INDEX {
+            None
+        } else {
+            self.entries.get(idx as usize).map(|(_, v)| v)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_by_parts(&self, ns: Option<&str>, local: &str) -> Option<(&QNameKey, &T)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let indices = self.by_local.get(local)?;
+        for &idx in indices {
+            let (k, v) = &self.entries[idx];
+            if k.0.as_deref() == ns {
+                return Some((k, v));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, key: &QNameKey) -> Option<&T> {
+        self.get_by_parts(key.0.as_deref(), &key.1).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub(crate) fn get_key_value(&self, key: &QNameKey) -> Option<(&QNameKey, &T)> {
+        self.get_by_parts(key.0.as_deref(), &key.1)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, key: &QNameKey) -> Option<&mut T> {
+        let indices = self.by_local.get(&key.1)?;
+        for &idx in indices {
+            if self.entries[idx].0 .0 == key.0 {
+                return Some(&mut self.entries[idx].1);
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn contains_key(&self, key: &QNameKey) -> bool {
+        self.get(key).is_some()
+    }
+
+    pub(crate) fn insert(&mut self, key: QNameKey, value: T) -> Option<T> {
+        let indices = self.by_local.entry(key.1.clone()).or_default();
+        for &idx in indices.iter() {
+            if self.entries[idx].0 .0 == key.0 {
+                return Some(std::mem::replace(&mut self.entries[idx].1, value));
+            }
+        }
+        let idx = self.entries.len();
+        self.entries.push((key, value));
+        indices.push(idx);
+        None
+    }
+
+    pub(crate) fn insert_unique(&mut self, key: QNameKey, value: T) -> Result<(), String> {
+        let indices = self.by_local.entry(key.1.clone()).or_default();
+        if indices.iter().any(|&idx| self.entries[idx].0 .0 == key.0) {
+            return Err(key.1);
+        }
+        let idx = self.entries.len();
+        self.entries.push((key, value));
+        indices.push(idx);
+        Ok(())
+    }
+
+    pub(crate) fn remove(&mut self, key: &QNameKey) -> Option<T> {
+        let indices = self.by_local.get_mut(&key.1)?;
+        let pos = indices
+            .iter()
+            .position(|&idx| self.entries[idx].0 .0 == key.0)?;
+        let removed_idx = indices.swap_remove(pos);
+        if indices.is_empty() {
+            self.by_local.remove(&key.1);
+        }
+        let last_idx = self.entries.len() - 1;
+        let (_, val) = self.entries.swap_remove(removed_idx);
+        if removed_idx != last_idx {
+            let moved_local = &self.entries[removed_idx].0 .1;
+            if let Some(moved_indices) = self.by_local.get_mut(moved_local) {
+                for slot in moved_indices.iter_mut() {
+                    if *slot == last_idx {
+                        *slot = removed_idx;
+                        break;
+                    }
+                }
+            }
+        }
+        Some(val)
+    }
+
+    pub(crate) fn index_snapshot(&self) -> HashMap<String, Vec<(Option<String>, u32)>> {
+        let mut snap: HashMap<String, Vec<(Option<String>, u32)>> =
+            HashMap::with_capacity(self.by_local.len());
+        for (idx, (k, _)) in self.entries.iter().enumerate() {
+            if let Ok(u) = u32::try_from(idx) {
+                if u != UNRESOLVED_INDEX {
+                    snap.entry(k.1.clone()).or_default().push((k.0.clone(), u));
+                }
+            }
+        }
+        snap
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &QNameKey> {
+        self.entries.iter().map(|(k, _)| k)
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter().map(|(_, val)| val)
+    }
+
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.entries.iter_mut().map(|(_, val)| val)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&QNameKey, &T)> {
+        self.entries.iter().map(|(k, val)| (k, val))
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&QNameKey, &mut T)> {
+        self.entries.iter_mut().map(|(k, val)| (&*k, val))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries_for_local(&self, local: &str) -> Vec<&QNameKey> {
+        self.by_local
+            .get(local)
+            .map(|indices| indices.iter().map(|&idx| &self.entries[idx].0).collect())
+            .unwrap_or_default()
+    }
+}
+
+impl<T> std::ops::Index<&QNameKey> for QNameMap<T> {
+    type Output = T;
+
+    fn index(&self, key: &QNameKey) -> &Self::Output {
+        self.get(key).expect("no entry found for key")
+    }
+}
+
+impl<T> Extend<(QNameKey, T)> for QNameMap<T> {
+    fn extend<I: IntoIterator<Item = (QNameKey, T)>>(&mut self, iter: I) {
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
+    }
+}
+
+/// Type alias for substitution group maps: head element key -> vec of member element keys.
+pub(super) type SubstitutionGroupMap = QNameMap<Vec<(Option<String>, String)>>;
 
 /// An XSD validator that holds a compiled schema and validates documents against it.
 ///
@@ -27,13 +224,13 @@ pub(super) type LocalNameIndex = HashMap<String, Vec<QNameKey>>;
 /// method to check instance documents.
 pub struct XsdValidator {
     /// Top-level element declarations: (namespace_uri, local_name) -> ElementDecl
-    pub(super) elements: HashMap<(Option<String>, String), ElementDecl>,
+    pub(super) elements: QNameMap<ElementDecl>,
     /// Named type definitions: (namespace_uri, local_name) -> TypeDef
-    pub(super) types: HashMap<(Option<String>, String), TypeDef>,
+    pub(super) types: QNameMap<TypeDef>,
     /// Expanded names of notation declarations across the composed schema.
     pub(super) notations: HashSet<QNameKey>,
     /// Global attribute declarations: (namespace_uri, local_name) -> AttributeDecl
-    pub(super) global_attributes: HashMap<(Option<String>, String), AttributeDecl>,
+    pub(super) global_attributes: QNameMap<AttributeDecl>,
     /// Attribute group definitions: (namespace_uri, local_name) -> AttributeGroupDef
     pub(super) attribute_groups: HashMap<(Option<String>, String), AttributeGroupDef>,
     /// Model group definitions: (namespace_uri, local_name) -> ModelGroupDef
@@ -52,12 +249,6 @@ pub struct XsdValidator {
     /// accepts values containing spaces). Default `false` (strict, spec-faithful).
     /// See [`XsdValidator::set_lenient`].
     pub(super) lenient: bool,
-    /// Pre-indexed zero-allocation lookup tables populated once at the end of
-    /// schema construction (`state.depth == 0`).
-    pub(super) elements_by_local: LocalNameIndex,
-    pub(super) types_by_local: LocalNameIndex,
-    pub(super) global_attrs_by_local: LocalNameIndex,
-    pub(super) subst_by_local: LocalNameIndex,
     /// Validation caches of inline complex types whose cache holds content
     /// particles, keyed by the address of the type definition. Owned here
     /// rather than by the type so the particles (which own inline types) can
@@ -120,6 +311,10 @@ pub(crate) struct ElementDecl {
     pub(super) value_constraint: Option<Box<ValueConstraint>>,
     /// Identity constraints declared on this element.
     pub(super) identity_constraints: Vec<IdentityUse>,
+    /// Pre-stamped index into `XsdValidator::elements` when `is_ref` is true.
+    pub(super) resolved_ref: u32,
+    /// Pre-stamped index into `XsdValidator::types` when `type_ref` is `Named`.
+    pub(super) resolved_type: u32,
 }
 
 /// Schema-supplied value of an element, attribute declaration, or attribute use.
@@ -582,6 +777,8 @@ pub(crate) struct EffectiveAttrs {
     has_restriction: bool,
     active_len: usize,
     required_count: usize,
+    /// Bitmask of required attribute indices (`< 64`) when `!has_restriction`.
+    required_mask: u64,
     depth: usize,
 }
 
@@ -593,6 +790,7 @@ impl EffectiveAttrs {
             has_restriction: false,
             active_len: 0,
             required_count: 0,
+            required_mask: 0,
             depth: 0,
         })
     }
@@ -600,13 +798,23 @@ impl EffectiveAttrs {
     /// Root layer holding only active (`!prohibited`), deduplicated attributes.
     pub(super) fn root(own: Vec<AttributeDecl>) -> Arc<Self> {
         let active_len = own.len();
-        let required_count = own.iter().filter(|a| a.required).count();
+        let mut required_count = 0usize;
+        let mut required_mask = 0u64;
+        for (i, a) in own.iter().enumerate() {
+            if a.required {
+                required_count += 1;
+                if i < 64 {
+                    required_mask |= 1u64 << i;
+                }
+            }
+        }
         Arc::new(EffectiveAttrs {
             base: None,
             own,
             has_restriction: false,
             active_len,
             required_count,
+            required_mask,
             depth: usize::from(active_len != 0),
         })
     }
@@ -619,10 +827,25 @@ impl EffectiveAttrs {
         if base.active_len == 0 && !base.has_restriction {
             return Self::root(own);
         }
-        let added_req = own.iter().filter(|a| a.required).count();
+        let mut added_req = 0usize;
+        let mut required_mask = if base.has_restriction {
+            0
+        } else {
+            base.required_mask
+        };
+        let offset = base.active_len;
+        for (i, a) in own.iter().enumerate() {
+            if a.required {
+                added_req += 1;
+                if !base.has_restriction && offset + i < 64 {
+                    required_mask |= 1u64 << (offset + i);
+                }
+            }
+        }
         Arc::new(EffectiveAttrs {
             active_len: base.active_len + own.len(),
             required_count: base.required_count + added_req,
+            required_mask,
             has_restriction: base.has_restriction,
             depth: base.depth + 1,
             base: Some(Arc::clone(base)),
@@ -650,6 +873,7 @@ impl EffectiveAttrs {
             has_restriction: true,
             active_len,
             required_count,
+            required_mask: 0,
             depth: base.depth + 1,
         })
     }
@@ -662,6 +886,11 @@ impl EffectiveAttrs {
     #[inline]
     pub(super) fn has_required_attr(&self) -> bool {
         self.required_count > 0
+    }
+
+    #[inline]
+    pub(super) fn required_mask(&self) -> u64 {
+        self.required_mask
     }
 
     #[inline]
@@ -843,8 +1072,12 @@ pub(crate) struct ComplexTypeCache {
     pub(super) content_kind: ContentKind,
     /// Effective type of the simple value at this particular restriction step.
     pub(super) simple_value: Option<super::validation::SimpleValueKind>,
+    /// Whether `simple_value` can produce an ID, IDREF, or IDREFS token.
+    pub(super) may_have_id: bool,
     pub(super) effective_attributes: Arc<EffectiveAttrs>,
     pub(super) has_required_attr: bool,
+    /// Whether any effective non-required attribute can supply a default/fixed value.
+    pub(super) has_context_defaults: bool,
     pub(super) effective_wildcard: Option<Arc<EffectiveWildcard>>,
     pub(super) effective_particles: Option<Arc<SegList<Particle>>>,
     /// Minimum of an unordered content model, including inherited xs:all.
@@ -862,8 +1095,10 @@ impl ComplexTypeCache {
             assertions: None,
             content_kind: ContentKind::Empty,
             simple_value: None,
+            may_have_id: false,
             effective_attributes: EffectiveAttrs::empty(),
             has_required_attr: false,
+            has_context_defaults: false,
             effective_wildcard: None,
             effective_particles: None,
             all_min: None,
@@ -986,6 +1221,10 @@ pub(crate) struct AttributeDecl {
     /// chameleon include can move qualified local uses of a no-namespace
     /// module into the including schema's target namespace.
     pub(super) qualified: bool,
+    /// Pre-stamped index into `XsdValidator::global_attributes` when `is_ref` is true.
+    pub(super) resolved_ref: u32,
+    /// Pre-stamped index into `XsdValidator::types` when `type_ref` is `Named`.
+    pub(super) resolved_type: u32,
 }
 
 /// Keep local members in declaration order. Restrictions and lists can
@@ -1195,6 +1434,8 @@ pub(super) fn xsi_attribute(name: &str) -> Option<&'static AttributeDecl> {
             qualified: true,
             is_ref: false,
             from_group: false,
+            resolved_ref: UNRESOLVED_INDEX,
+            resolved_type: UNRESOLVED_INDEX,
         })
     });
     DECLS.iter().find(|attr| attr.name == name)
