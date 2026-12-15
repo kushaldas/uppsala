@@ -381,7 +381,12 @@ pub(super) fn process_schema_composition(
             redefines.push(child);
             state.replacements.push((id, child, dependency));
         }
-        let Some(contents) = contents else { continue };
+        let Some(contents) = contents else {
+            if kind == "import" {
+                state.record_imported_namespace(target.as_deref());
+            }
+            continue;
+        };
         let mut doc = crate::parse(&contents).map_err(|e| {
             XmlError::validation(format!(
                 "{kind} schema '{location}' is not well-formed: {e}"

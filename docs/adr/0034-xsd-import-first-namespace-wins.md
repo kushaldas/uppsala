@@ -86,3 +86,4 @@ Regression tests in [tests/xsd_composition.rs](../../tests/xsd_composition.rs):
 - `unloaded_import_hints_do_not_suppress_later_resolvable_import`
 - `first_resolvable_import_still_validates_target_and_well_formedness`
 - `imported_module_includes_remain_loaded_and_strict`
+- `cached_import_records_namespace_for_named_and_no_namespace_imports`
