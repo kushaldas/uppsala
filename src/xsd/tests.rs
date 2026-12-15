@@ -1668,7 +1668,7 @@ fn repeated_sequences_share_one_worker_team_per_validation() {
     )
     .unwrap();
     let mut validator = XsdValidator::from_schema(&schema).unwrap();
-    let key = &validator.types_by_local["Runs"][0];
+    let key = validator.types.entries_for_local("Runs")[0];
     assert!(validator.types.contains_key(key));
     let run = format!("{}<item>bad</item><end/>", "<item>1</item>".repeat(63));
     let xml = format!("<r>{}</r>", run.repeat(24));
@@ -1699,7 +1699,7 @@ fn xsi_type_uses_the_indexed_definition_and_exact_namespace() {
     let other = (Some("urn:other".to_string()), key.1.clone());
     validator.types.insert(other, validator.types[&key].clone());
     validator.finalize_validation_caches(&schema).unwrap();
-    assert_eq!(validator.types_by_local["Record"].len(), 2);
+    assert_eq!(validator.types.entries_for_local("Record").len(), 2);
     for (name, valid) in [
         ("Record", true),
         ("  Record ", true),

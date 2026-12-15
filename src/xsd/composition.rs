@@ -395,20 +395,12 @@ pub(super) fn process_schema_composition(
 /// Canonical paths have already removed repeated inclusions of the same
 /// resource. Two different documents cannot silently replace a component.
 pub(super) fn insert_component<T>(
-    map: &mut HashMap<super::types::QNameKey, T>,
+    map: &mut super::types::QNameMap<T>,
     key: super::types::QNameKey,
     component: T,
 ) -> XmlResult<()> {
-    match map.entry(key) {
-        std::collections::hash_map::Entry::Vacant(slot) => {
-            slot.insert(component);
-            Ok(())
-        }
-        std::collections::hash_map::Entry::Occupied(slot) => Err(XmlError::validation(format!(
-            "Duplicate schema component '{}'",
-            slot.key().1
-        ))),
-    }
+    map.insert_unique(key, component)
+        .map_err(|local| XmlError::validation(format!("Duplicate schema component '{}'", local)))
 }
 
 /// References follow the global declaration. A local declaration's form

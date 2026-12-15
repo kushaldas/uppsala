@@ -324,21 +324,80 @@ pub(crate) fn whitespace_for_type(bt: &BuiltInType) -> WhiteSpaceHandling {
     }
 }
 
+/// Bit-disjoint byte classes for single-pass `xs:base64Binary` validation.
+/// Because every class has a distinct bit set (none is 0), ORing eight entries
+/// equals `B64_DATA` if and only if all eight bytes are base64 alphabet chars.
+const B64_DATA: u8 = 0x01;
+const B64_WS: u8 = 0x02;
+const B64_PAD: u8 = 0x04;
+const B64_BAD: u8 = 0x80;
+
+const BASE64_LUT: [u8; 256] = {
+    let mut t = [B64_BAD; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = match i as u8 {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => B64_DATA,
+            b' ' | b'\t' | b'\n' | b'\r' => B64_WS,
+            b'=' => B64_PAD,
+            _ => B64_BAD,
+        };
+        i += 1;
+    }
+    t
+};
+
 /// Validate and count decoded octets in one pass. Only XML whitespace
 /// may separate base64 characters, including the padding characters.
 #[inline]
 fn base64_binary_length(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
     let mut non_ws = 0usize;
     let mut padding = 0u8;
-    let mut last = 0;
-    for b in text.bytes() {
-        match b {
-            b' ' | b'\t' | b'\n' | b'\r' => continue,
-            b'=' if padding < 2 => padding += 1,
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' if padding == 0 => last = b,
+    let mut last = 0u8;
+    while i < bytes.len() {
+        if padding == 0 {
+            while i + 8 <= bytes.len() {
+                let m = BASE64_LUT[bytes[i] as usize]
+                    | BASE64_LUT[bytes[i + 1] as usize]
+                    | BASE64_LUT[bytes[i + 2] as usize]
+                    | BASE64_LUT[bytes[i + 3] as usize]
+                    | BASE64_LUT[bytes[i + 4] as usize]
+                    | BASE64_LUT[bytes[i + 5] as usize]
+                    | BASE64_LUT[bytes[i + 6] as usize]
+                    | BASE64_LUT[bytes[i + 7] as usize];
+                if m != B64_DATA {
+                    break;
+                }
+                last = bytes[i + 7];
+                non_ws += 8;
+                i += 8;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+        }
+        let b = bytes[i];
+        i += 1;
+        match BASE64_LUT[b as usize] {
+            B64_DATA => {
+                if padding != 0 {
+                    return None;
+                }
+                last = b;
+                non_ws += 1;
+            }
+            B64_WS => {}
+            B64_PAD => {
+                if padding >= 2 {
+                    return None;
+                }
+                padding += 1;
+                non_ws += 1;
+            }
             _ => return None,
         }
-        non_ws += 1;
     }
     valid_base64_tail(non_ws, padding, last).then(|| non_ws / 4 * 3 - usize::from(padding))
 }
@@ -632,12 +691,49 @@ pub(super) fn validate_builtin_value(
         | BuiltInType::UnsignedShort
         | BuiltInType::UnsignedByte => {
             let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-            let (min, max) = integer_bounds(bt);
-            if digits.is_empty()
-                || !digits.bytes().all(|b| b.is_ascii_digit())
-                || min.is_some_and(|lo| compare_values(text, lo).is_lt())
-                || max.is_some_and(|hi| compare_values(text, hi).is_gt())
-            {
+            let valid = if digits.is_empty() {
+                false
+            } else if digits.len() <= 18 {
+                let mut acc: i64 = 0;
+                let mut ok = true;
+                for &b in digits.as_bytes() {
+                    let d = b.wrapping_sub(b'0');
+                    if d > 9 {
+                        ok = false;
+                        break;
+                    }
+                    acc = acc * 10 + i64::from(d);
+                }
+                if ok {
+                    let val = if text.starts_with('-') { -acc } else { acc };
+                    match bt {
+                        BuiltInType::Integer | BuiltInType::Long => true,
+                        BuiltInType::Int => {
+                            val >= i64::from(i32::MIN) && val <= i64::from(i32::MAX)
+                        }
+                        BuiltInType::Short => {
+                            val >= i64::from(i16::MIN) && val <= i64::from(i16::MAX)
+                        }
+                        BuiltInType::Byte => val >= i64::from(i8::MIN) && val <= i64::from(i8::MAX),
+                        BuiltInType::NonNegativeInteger | BuiltInType::UnsignedLong => val >= 0,
+                        BuiltInType::PositiveInteger => val >= 1,
+                        BuiltInType::NonPositiveInteger => val <= 0,
+                        BuiltInType::NegativeInteger => val <= -1,
+                        BuiltInType::UnsignedInt => val >= 0 && val <= i64::from(u32::MAX),
+                        BuiltInType::UnsignedShort => val >= 0 && val <= i64::from(u16::MAX),
+                        BuiltInType::UnsignedByte => val >= 0 && val <= i64::from(u8::MAX),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    false
+                }
+            } else {
+                let (min, max) = integer_bounds(bt);
+                digits.bytes().all(|b| b.is_ascii_digit())
+                    && !min.is_some_and(|lo| compare_values(text, lo).is_lt())
+                    && !max.is_some_and(|hi| compare_values(text, hi).is_gt())
+            };
+            if !valid {
                 let name = super::XsdValidator::builtin_type_name(bt).trim_start_matches("xs:");
                 errors.push(ValidationError {
                     message: format!("'{text}' is not a valid {name}"),
@@ -700,23 +796,14 @@ pub(super) fn validate_builtin_value(
         }
         // MS tests: language008/010 — enforce [a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})* pattern
         BuiltInType::Language => {
-            let valid = if text.is_empty() {
-                false
-            } else {
-                let subtags: Vec<&str> = text.split('-').collect();
-                if subtags[0].is_empty()
-                    || subtags[0].len() > 8
-                    || !subtags[0].chars().all(|c| c.is_ascii_alphabetic())
-                {
-                    false
-                } else {
-                    subtags[1..].iter().all(|sub| {
-                        !sub.is_empty()
-                            && sub.len() <= 8
-                            && sub.chars().all(|c| c.is_ascii_alphanumeric())
-                    })
-                }
-            };
+            let mut parts = text.split('-');
+            let valid = parts.next().is_some_and(|first| {
+                !first.is_empty()
+                    && first.len() <= 8
+                    && first.bytes().all(|b| b.is_ascii_alphabetic())
+            }) && parts.all(|sub| {
+                !sub.is_empty() && sub.len() <= 8 && sub.bytes().all(|b| b.is_ascii_alphanumeric())
+            });
             if !valid {
                 errors.push(ValidationError {
                     message: format!("'{}' is not a valid language tag", text),

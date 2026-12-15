@@ -1660,6 +1660,9 @@ impl<'a> Document<'a> {
                     return None;
                 }
                 for &a in t.elem_attrs(n) {
+                    if namespace_uri.is_some() && a.ns_id() == COMPACT_NS_NONE {
+                        continue;
+                    }
                     if a.local_name_in(self.input, &t.owned_strings, t.edit_str()) == local_name
                         && t.namespaces.get(a.ns_id() as usize).map(|uri| uri.as_ref())
                             == namespace_uri
@@ -1681,6 +1684,107 @@ impl<'a> Document<'a> {
                 _ => None,
             },
         }
+    }
+
+    /// Determine how `xsi:*` attributes can be located in this document:
+    /// - `None` when a compact document has no interned `uri` at all (skip all per-element checks)
+    /// - `Some(Some(id))` when a compact document interns `uri` at a single `ns_id` (1-compare filter)
+    /// - `Some(None)` when mutable storage or multiple interned IDs require URI comparison.
+    #[inline]
+    pub(crate) fn xsi_namespace_hint(&self, uri: &str) -> Option<Option<u16>> {
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let mut found: Option<u16> = None;
+                for (idx, u) in t.namespaces.iter().enumerate() {
+                    if u.as_ref() == uri {
+                        if found.is_some() {
+                            return Some(None);
+                        }
+                        found = u16::try_from(idx).ok();
+                        if found.is_none() {
+                            return Some(None);
+                        }
+                    }
+                }
+                found.map(Some)
+            }
+            DocStorage::Mutable(_) => Some(None),
+        }
+    }
+
+    /// Fetch `(xsi:nil, xsi:type)` in a single scan over `id`'s attributes,
+    /// using `single_ns_id` when available to skip all non-XSI attributes with
+    /// a single `u16` comparison.
+    #[inline]
+    pub(crate) fn get_xsi_nil_and_type(
+        &self,
+        id: NodeId,
+        xsi_ns: &str,
+        single_ns_id: Option<u16>,
+    ) -> (Option<&str>, Option<&str>) {
+        let mut nil = None;
+        let mut ty = None;
+        match &self.storage {
+            DocStorage::Compact(t) => {
+                let Some(&n) = t.nodes.get(id.0) else {
+                    return (None, None);
+                };
+                if n.kind != KIND_ELEMENT {
+                    return (None, None);
+                }
+                for &a in t.elem_attrs(n) {
+                    let is_xsi = match single_ns_id {
+                        Some(target_id) => a.ns_id() == target_id,
+                        None => {
+                            a.ns_id() != COMPACT_NS_NONE
+                                && t.namespaces.get(a.ns_id() as usize).map(|u| u.as_ref())
+                                    == Some(xsi_ns)
+                        }
+                    };
+                    if is_xsi {
+                        match a.local_name_in(self.input, &t.owned_strings, t.edit_str()) {
+                            "nil" if nil.is_none() => {
+                                nil = Some(a.value_str(self.input, &t.owned_strings, t.edit_str()));
+                                if ty.is_some() {
+                                    break;
+                                }
+                            }
+                            "type" if ty.is_none() => {
+                                ty = Some(a.value_str(self.input, &t.owned_strings, t.edit_str()));
+                                if nil.is_some() {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            DocStorage::Mutable(nodes) => {
+                if let Some(NodeKind::Element(e)) = nodes.get(id.0).map(|n| &n.kind) {
+                    for a in &e.attributes {
+                        if a.name.namespace_uri.as_deref() == Some(xsi_ns) {
+                            match a.name.local_name.as_ref() {
+                                "nil" if nil.is_none() => {
+                                    nil = Some(a.value.as_ref());
+                                    if ty.is_some() {
+                                        break;
+                                    }
+                                }
+                                "type" if ty.is_none() => {
+                                    ty = Some(a.value.as_ref());
+                                    if nil.is_some() {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (nil, ty)
     }
 
     /// Zero-materialization attribute value of a virtual XPath `Attribute` node.

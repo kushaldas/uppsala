@@ -54,6 +54,11 @@ pub(super) enum AtomicKey {
     Other(std::mem::Discriminant<BuiltInType>, String),
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TYPED_VALUE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl XsdValidator {
     /// Preserve the first successful member's value space, even for
     /// different members of one list. A union member may itself be a list.
@@ -64,6 +69,8 @@ impl XsdValidator {
         text: &str,
         kind: &SimpleValueKind,
     ) -> Option<Vec<AtomicKey>> {
+        #[cfg(test)]
+        TYPED_VALUE_CALLS.with(|c| c.set(c.get() + 1));
         let SimpleValueKind {
             base,
             ws,

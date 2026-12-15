@@ -404,7 +404,7 @@ impl XsdValidator {
             return;
         }
         let mut direct = std::collections::HashMap::<_, Vec<_>>::new();
-        for (key, decl) in &self.elements {
+        for (key, decl) in self.elements.iter() {
             for head in &decl.substitution_heads {
                 direct.entry(head).or_default().push(key);
             }
@@ -445,7 +445,7 @@ impl XsdValidator {
             }
         }
         let mut groups = std::mem::take(&mut self.substitution_groups);
-        for (key, members) in &mut groups {
+        for (key, members) in groups.iter_mut() {
             let head = &self.elements[key];
             members.retain(|member| {
                 !head.block_substitution

@@ -26,7 +26,7 @@ use super::is_xs_element;
 use super::parser::{
     parse_attribute_decl, parse_complex_type, parse_element_decl, parse_simple_type,
 };
-use super::types::{TypeDef, XsdValidator};
+use super::types::{QNameMap, TypeDef, XsdValidator};
 use super::SchemaAttributes;
 
 /// Datatype rules used for schema literals and subsequent instance validation.
@@ -317,20 +317,16 @@ impl XsdValidator {
         options: XsdOptions,
     ) -> XmlResult<Self> {
         let mut validator = XsdValidator {
-            elements: HashMap::new(),
-            types: HashMap::new(),
-            global_attributes: HashMap::new(),
+            elements: QNameMap::new(),
+            types: QNameMap::new(),
+            global_attributes: QNameMap::new(),
             notations: Default::default(),
             attribute_groups: HashMap::new(),
             model_groups: HashMap::new(),
             identities: HashMap::new(),
             enforce_qname_length_facets: options.enforce_qname_length_facets,
-            substitution_groups: HashMap::new(),
+            substitution_groups: QNameMap::new(),
             lenient: options.lenient,
-            elements_by_local: HashMap::new(),
-            types_by_local: HashMap::new(),
-            global_attrs_by_local: HashMap::new(),
-            subst_by_local: HashMap::new(),
             inline_caches: Default::default(),
             validation_threads: 0,
             has_context_defaults: false,

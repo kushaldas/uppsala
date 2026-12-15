@@ -28,7 +28,7 @@ use super::types::{
     AttributeDecl, AttributeGroupDef, AttributeWildcard, BuiltInType, ComplexTypeDef, ContentModel,
     ElementDecl, Facet, IdentityConstraint, IdentityConstraintKind, IdentityUse, MaxOccurs,
     ModelGroupDef, ModelGroupRef, NamespaceConstraint, Particle, ParticleKind, ProcessContents,
-    SimpleTypeDef, TypeDef, TypeRef, WhiteSpaceHandling,
+    QNameMap, SimpleTypeDef, TypeDef, TypeRef, WhiteSpaceHandling, UNRESOLVED_INDEX,
 };
 use super::SchemaAttributes;
 use super::{is_xs_element, XS_NAMESPACE};
@@ -217,6 +217,8 @@ pub(super) fn parse_element_decl(
         is_abstract: elem.schema_attribute("abstract").is_some_and(is_true),
         value_constraint: parse_value_constraint(doc, node, elem),
         identity_constraints: parse_identity_constraints(doc, node, schema_target_ns)?,
+        resolved_ref: UNRESOLVED_INDEX,
+        resolved_type: UNRESOLVED_INDEX,
     })
 }
 
@@ -977,7 +979,7 @@ pub(super) fn parse_attribute_group_def(
     doc: &Document,
     node: NodeId,
     target_ns: &Option<String>,
-    global_attributes: &HashMap<(Option<String>, String), AttributeDecl>,
+    global_attributes: &QNameMap<AttributeDecl>,
 ) -> XmlResult<AttributeGroupDef> {
     let mut attributes = Vec::new();
     let mut wildcard: Option<AttributeWildcard> = None;
@@ -1147,6 +1149,8 @@ fn parse_particles(
                                 is_abstract: false,
                                 value_constraint: None,
                                 identity_constraints: Vec::new(),
+                                resolved_ref: UNRESOLVED_INDEX,
+                                resolved_type: UNRESOLVED_INDEX,
                             }),
                             min_occurs,
                             max_occurs,
@@ -1352,6 +1356,8 @@ pub(super) fn parse_attribute_decl(
         prohibited,
         is_ref,
         qualified,
+        resolved_ref: UNRESOLVED_INDEX,
+        resolved_type: UNRESOLVED_INDEX,
     })
 }
 
