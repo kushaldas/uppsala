@@ -1511,3 +1511,389 @@ fn review_r19_imported_notation_uses_expanded_names() {
         assert_eq!(errors.is_empty(), valid, "{xml} {errors:?}");
     }
 }
+
+/// ADR 0034 / XSD 1.1 §4.2.6.2 Note: once a namespace has been loaded by a
+/// resolved `xs:import`, subsequent `xs:import` location hints for that same
+/// namespace are ignored (matching libxml2/Xerces and unblocking pyFF's
+/// duplicate SAML metadata imports).
+#[test]
+fn subsequent_import_for_already_imported_namespace_uses_first_document() {
+    let dir = mkdir_unique("import-first-ns-wins");
+    let b1 = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:b">
+        <xs:simpleType name="entityIDType"><xs:restriction base="xs:int"/></xs:simpleType>
+        <xs:element name="item" type="b:entityIDType" xmlns:b="urn:b"/>
+    </xs:schema>"#;
+    let b2 = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:b">
+        <xs:simpleType name="entityIDType"><xs:restriction base="xs:string"/></xs:simpleType>
+        <xs:element name="item" type="b:entityIDType" xmlns:b="urn:b"/>
+    </xs:schema>"#;
+    let a = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:a">
+        <xs:import namespace="urn:b" schemaLocation="b1.xsd"/>
+    </xs:schema>"#;
+    let main = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+            targetNamespace="urn:root" xmlns:b="urn:b">
+        <xs:import namespace="urn:a" schemaLocation="a.xsd"/>
+        <xs:import namespace=" urn:b " schemaLocation="b2.xsd"/>
+        <xs:element name="root" type="b:entityIDType"/>
+    </xs:schema>"#;
+    fs::write(dir.join("b1.xsd"), b1).unwrap();
+    fs::write(dir.join("b2.xsd"), b2).unwrap();
+    fs::write(dir.join("a.xsd"), a).unwrap();
+    let main_path = dir.join("main.xsd");
+    fs::write(&main_path, main).unwrap();
+
+    let doc = parse(main).unwrap();
+    for base in [main_path.as_path(), dir.as_path()] {
+        let v = XsdValidator::from_schema_with_base_path(&doc, Some(base)).unwrap();
+        // First resolved import (b1.xsd, xs:int) must govern both b:item and root:root.
+        assert!(v
+            .validate(&parse("<b:item xmlns:b='urn:b'>42</b:item>").unwrap())
+            .is_empty());
+        assert!(!v
+            .validate(&parse("<b:item xmlns:b='urn:b'>not-int</b:item>").unwrap())
+            .is_empty());
+        assert!(v
+            .validate(&parse("<r:root xmlns:r='urn:root'>7</r:root>").unwrap())
+            .is_empty());
+        assert!(!v
+            .validate(&parse("<r:root xmlns:r='urn:root'>not-int</r:root>").unwrap())
+            .is_empty());
+    }
+
+    // Control: removing main's own xs:import still fails per-document licensing (§3.17.6.2).
+    let unlicensed = main.replace(
+        r#"<xs:import namespace=" urn:b " schemaLocation="b2.xsd"/>"#,
+        "",
+    );
+    let err = XsdValidator::from_schema_with_base_path(&parse(&unlicensed).unwrap(), Some(&dir))
+        .err()
+        .expect("missing import must fail");
+    assert!(
+        err.to_string().contains("requires an import"),
+        "unexpected error: {err}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn no_namespace_import_deduplicates_by_first_resolved_document() {
+    let dir = mkdir_unique("import-first-no-ns");
+    fs::write(
+        dir.join("b1.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="item" type="xs:int"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b2.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="item" type="xs:string"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("a.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:a">
+            <xs:import schemaLocation="b1.xsd"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    let main = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:root">
+        <xs:import namespace="urn:a" schemaLocation="a.xsd"/>
+        <xs:import schemaLocation="b2.xsd"/>
+    </xs:schema>"#;
+    let v = XsdValidator::from_schema_with_base_path(&parse(main).unwrap(), Some(&dir)).unwrap();
+    assert!(v.validate(&parse("<item>9</item>").unwrap()).is_empty());
+    assert!(!v.validate(&parse("<item>bad</item>").unwrap()).is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unloaded_import_hints_do_not_suppress_later_resolvable_import() {
+    let dir = mkdir_unique("import-unloaded-hints");
+    fs::write(
+        dir.join("b1.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:b">
+            <xs:element name="item" type="xs:int"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("a.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:a">
+            <xs:import namespace="urn:b"/>
+            <xs:import namespace="urn:b" schemaLocation="classpath:/schema/b.xsd"/>
+            <xs:import namespace="urn:b" schemaLocation="does-not-exist.xsd"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    let main = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:root">
+        <xs:import namespace="urn:a" schemaLocation="a.xsd"/>
+        <xs:import namespace="urn:b"/>
+        <xs:import namespace="urn:b" schemaLocation="classpath:/schema/missing.xsd"/>
+        <xs:import namespace="urn:b" schemaLocation="b1.xsd"/>
+    </xs:schema>"#;
+    let v = XsdValidator::from_schema_with_base_path(&parse(main).unwrap(), Some(&dir)).unwrap();
+    assert!(v
+        .validate(&parse("<b:item xmlns:b='urn:b'>12</b:item>").unwrap())
+        .is_empty());
+    assert!(!v
+        .validate(&parse("<b:item xmlns:b='urn:b'>bad</b:item>").unwrap())
+        .is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn first_resolvable_import_still_validates_target_and_well_formedness() {
+    let dir = mkdir_unique("import-first-strict");
+    fs::write(
+        dir.join("b1.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:b">
+            <xs:element name="item" type="xs:int"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    fs::write(dir.join("broken.xsd"), "<xs:schema><unclosed").unwrap();
+    fs::write(
+        dir.join("wrong_ns.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:wrong"/>"#,
+    )
+    .unwrap();
+
+    // Malformed first import must fail even if a valid second import follows.
+    let malformed_first = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:root">
+        <xs:import namespace="urn:b" schemaLocation="broken.xsd"/>
+        <xs:import namespace="urn:b" schemaLocation="b1.xsd"/>
+    </xs:schema>"#;
+    let err =
+        XsdValidator::from_schema_with_base_path(&parse(malformed_first).unwrap(), Some(&dir))
+            .err()
+            .expect("malformed first import must fail");
+    assert!(
+        err.to_string().contains("not well-formed"),
+        "unexpected error: {err}"
+    );
+
+    // Mismatched targetNamespace on first import must fail.
+    let wrong_ns_first = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:root">
+        <xs:import namespace="urn:b" schemaLocation="wrong_ns.xsd"/>
+        <xs:import namespace="urn:b" schemaLocation="b1.xsd"/>
+    </xs:schema>"#;
+    let err = XsdValidator::from_schema_with_base_path(&parse(wrong_ns_first).unwrap(), Some(&dir))
+        .err()
+        .expect("mismatched targetNamespace on first import must fail");
+    assert!(
+        err.to_string().contains("different targetNamespace"),
+        "unexpected error: {err}"
+    );
+
+    // Entry schema's own targetNamespace is not pre-seeded as an imported namespace:
+    // importing a distinct file with conflicting declarations in the entry namespace still fails.
+    fs::write(
+        dir.join("bridge.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:bridge">
+            <xs:import namespace="urn:root" schemaLocation="root_dup.xsd"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("root_dup.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:root">
+            <xs:element name="foo" type="xs:string"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    let root_conflict = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:root">
+        <xs:import namespace="urn:bridge" schemaLocation="bridge.xsd"/>
+        <xs:element name="foo" type="xs:int"/>
+    </xs:schema>"#;
+    let err = XsdValidator::from_schema_with_base_path(&parse(root_conflict).unwrap(), Some(&dir))
+        .err()
+        .expect("conflicting declaration in entry namespace must fail");
+    assert!(
+        err.to_string().contains("Duplicate schema component"),
+        "unexpected error: {err}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn imported_module_includes_remain_loaded_and_strict() {
+    let dir = mkdir_unique("import-nested-include");
+    fs::write(
+        dir.join("b1_part2.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:b">
+            <xs:element name="extra" type="xs:int"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b1.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:b">
+            <xs:include schemaLocation="b1_part2.xsd"/>
+            <xs:simpleType name="entityIDType"><xs:restriction base="xs:int"/></xs:simpleType>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b2.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:b">
+            <xs:simpleType name="entityIDType"><xs:restriction base="xs:string"/></xs:simpleType>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    let main = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:root">
+        <xs:import namespace="urn:b" schemaLocation="b1.xsd"/>
+        <xs:import namespace="urn:b" schemaLocation="b2.xsd"/>
+    </xs:schema>"#;
+    let v = XsdValidator::from_schema_with_base_path(&parse(main).unwrap(), Some(&dir)).unwrap();
+    assert!(v
+        .validate(&parse("<b:extra xmlns:b='urn:b'>5</b:extra>").unwrap())
+        .is_empty());
+    assert!(!v
+        .validate(&parse("<b:extra xmlns:b='urn:b'>bad</b:extra>").unwrap())
+        .is_empty());
+
+    // Control: duplicate component across xs:include inside the imported module still fails.
+    fs::write(
+        dir.join("b1_part2.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:b">
+            <xs:simpleType name="entityIDType"><xs:restriction base="xs:int"/></xs:simpleType>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    let err = XsdValidator::from_schema_with_base_path(&parse(main).unwrap(), Some(&dir))
+        .err()
+        .expect("duplicate across xs:include must fail");
+    assert!(
+        err.to_string().contains("Duplicate schema component"),
+        "unexpected error: {err}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cached_import_records_namespace_for_named_and_no_namespace_imports() {
+    // Named namespace: entry includes a1.xsd, then imports b.xsd which imports
+    // the already-composed a1.xsd followed by a conflicting a2.xsd.
+    let dir = mkdir_unique("cached-import-named");
+    fs::write(
+        dir.join("a1.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:a">
+            <xs:element name="item" type="xs:int"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("a2.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:a">
+            <xs:element name="item" type="xs:string"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:b">
+            <xs:import namespace="urn:a" schemaLocation="a1.xsd"/>
+            <xs:import namespace="urn:a" schemaLocation="a2.xsd"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    let main_named = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:a">
+        <xs:include schemaLocation="a1.xsd"/>
+        <xs:import namespace="urn:b" schemaLocation="b.xsd"/>
+    </xs:schema>"#;
+    let v =
+        XsdValidator::from_schema_with_base_path(&parse(main_named).unwrap(), Some(&dir)).unwrap();
+    assert!(v
+        .validate(&parse("<a:item xmlns:a='urn:a'>42</a:item>").unwrap())
+        .is_empty());
+    assert!(!v
+        .validate(&parse("<a:item xmlns:a='urn:a'>bad</a:item>").unwrap())
+        .is_empty());
+
+    // Entry schema file itself cached at depth 0: b.xsd imports main.xsd then a2.xsd.
+    let main_self = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:a">
+        <xs:import namespace="urn:b" schemaLocation="b_self.xsd"/>
+        <xs:element name="item" type="xs:int"/>
+    </xs:schema>"#;
+    let main_self_path = dir.join("main_self.xsd");
+    fs::write(&main_self_path, main_self).unwrap();
+    fs::write(
+        dir.join("b_self.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:b">
+            <xs:import namespace="urn:a" schemaLocation="main_self.xsd"/>
+            <xs:import namespace="urn:a" schemaLocation="a2.xsd"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    let v = XsdValidator::from_schema_with_base_path(
+        &parse(main_self).unwrap(),
+        Some(main_self_path.as_path()),
+    )
+    .unwrap();
+    assert!(v
+        .validate(&parse("<a:item xmlns:a='urn:a'>7</a:item>").unwrap())
+        .is_empty());
+    assert!(!v
+        .validate(&parse("<a:item xmlns:a='urn:a'>bad</a:item>").unwrap())
+        .is_empty());
+
+    // Control: cached import with mismatched targetNamespace still fails check_target.
+    fs::write(
+        dir.join("b_wrong.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:b">
+            <xs:import namespace="urn:wrong" schemaLocation="a1.xsd"/>
+            <xs:import namespace="urn:wrong" schemaLocation="a2.xsd"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    let main_wrong = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:a">
+        <xs:include schemaLocation="a1.xsd"/>
+        <xs:import namespace="urn:b" schemaLocation="b_wrong.xsd"/>
+    </xs:schema>"#;
+    let err = XsdValidator::from_schema_with_base_path(&parse(main_wrong).unwrap(), Some(&dir))
+        .err()
+        .expect("mismatched cached import must fail");
+    assert!(
+        err.to_string().contains("different targetNamespace"),
+        "unexpected error: {err}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+
+    // No-namespace: entry schema (no targetNamespace) includes n1.xsd, then imports
+    // b.xsd which imports the already-composed n1.xsd followed by a conflicting n2.xsd.
+    let dir = mkdir_unique("cached-import-no-ns");
+    fs::write(
+        dir.join("n1.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="item" type="xs:int"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("n2.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="item" type="xs:string"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b.xsd"),
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:b">
+            <xs:import schemaLocation="n1.xsd"/>
+            <xs:import schemaLocation="n2.xsd"/>
+        </xs:schema>"#,
+    )
+    .unwrap();
+    let main_no_ns = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:include schemaLocation="n1.xsd"/>
+        <xs:import namespace="urn:b" schemaLocation="b.xsd"/>
+    </xs:schema>"#;
+    let v =
+        XsdValidator::from_schema_with_base_path(&parse(main_no_ns).unwrap(), Some(&dir)).unwrap();
+    assert!(v.validate(&parse("<item>9</item>").unwrap()).is_empty());
+    assert!(!v.validate(&parse("<item>bad</item>").unwrap()).is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}

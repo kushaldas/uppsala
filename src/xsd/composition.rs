@@ -54,6 +54,9 @@ pub(super) struct CompositionState {
     targets: HashMap<PathBuf, Option<String>>,
     /// Each chameleon instantiation contributes distinct components.
     composed: HashMap<(PathBuf, Option<String>), usize>,
+    /// Namespaces already supplied by a resolved `xs:import` (§4.2.6.2, ADR 0034).
+    imported_namespaces: HashSet<String>,
+    imported_no_namespace: bool,
     scopes: Vec<ModuleScope>,
     // (referencing module, directive, target module) in source order.
     replacements: Vec<(usize, NodeId, usize)>,
@@ -70,6 +73,22 @@ struct ModuleScope {
 }
 
 impl CompositionState {
+    fn has_imported_namespace(&self, target: Option<&str>) -> bool {
+        match target {
+            Some(ns) => self.imported_namespaces.contains(ns),
+            None => self.imported_no_namespace,
+        }
+    }
+
+    fn record_imported_namespace(&mut self, target: Option<&str>) {
+        match target {
+            Some(ns) => {
+                self.imported_namespaces.insert(ns.to_owned());
+            }
+            None => self.imported_no_namespace = true,
+        }
+    }
+
     /// Section 4.2.4 requires each original in the redefined schema. Walk
     /// only include/redefine edges, including edges to already loaded files.
     /// Check after loading so a cycle cannot hide a later declaration.
@@ -322,6 +341,12 @@ pub(super) fn process_schema_composition(
         let Some(location) = elem.schema_attribute("schemaLocation") else {
             continue;
         };
+        // XSD 1.1 §4.2.6.2 Note (ADR 0034): once a namespace has been loaded
+        // by a resolved `xs:import`, ignore subsequent `xs:import` location
+        // hints for that same namespace.
+        if kind == "import" && state.has_imported_namespace(target) {
+            continue;
+        }
         let required = kind == "redefine" && has_replacements(source.doc, child);
         let missing = || XmlError::validation(format!("Cannot load redefined schema '{location}'"));
         // Unavailable imports remain hints (ADR 0011). A nonempty
@@ -356,7 +381,12 @@ pub(super) fn process_schema_composition(
             redefines.push(child);
             state.replacements.push((id, child, dependency));
         }
-        let Some(contents) = contents else { continue };
+        let Some(contents) = contents else {
+            if kind == "import" {
+                state.record_imported_namespace(target.as_deref());
+            }
+            continue;
+        };
         let mut doc = crate::parse(&contents).map_err(|e| {
             XmlError::validation(format!(
                 "{kind} schema '{location}' is not well-formed: {e}"
@@ -373,6 +403,9 @@ pub(super) fn process_schema_composition(
             .targets
             .insert(resolved.path.clone(), declared.map(str::to_owned));
         state.composed.insert(key, dependency);
+        if kind == "import" {
+            state.record_imported_namespace(target.as_deref());
+        }
         if declared.is_none() {
             if let Some(ns) = &target {
                 bind_chameleon_xpath(&mut doc, ns);
