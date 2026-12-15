@@ -3919,10 +3919,10 @@ impl XsdValidator {
         let batch_elements = team.scope.is_some();
         // A competing wildcard can itself be nested in a group. Choose
         // the branch whose first element matches before trying any wildcard.
-        // Only collect first terms when at least one branch contains a wildcard.
+        // Only collect first terms when at least one branch can start with a wildcard.
         let mut elements = Vec::new();
         let mut has_wildcard = false;
-        if Self::particles_have_wildcard(particles) {
+        if Self::particles_have_first_wildcard(particles) {
             let mut starts = Vec::new();
             for (index, p) in particles.iter().enumerate() {
                 super::attribution::first_terms(p, &mut starts);
@@ -4317,17 +4317,30 @@ impl XsdValidator {
         }
     }
 
-    fn particles_have_wildcard(particles: &[Particle]) -> bool {
-        particles.iter().any(|p| {
-            !matches!(p.max_occurs, MaxOccurs::Bounded(0))
-                && match &p.kind {
-                    ParticleKind::Any { .. } => true,
-                    ParticleKind::Sequence(ps) | ParticleKind::Choice(ps) => {
-                        Self::particles_have_wildcard(ps)
+    fn particles_have_first_wildcard(particles: &[Particle]) -> bool {
+        particles.iter().any(Self::particle_has_first_wildcard)
+    }
+
+    fn particle_has_first_wildcard(p: &Particle) -> bool {
+        if matches!(p.max_occurs, MaxOccurs::Bounded(0)) {
+            return false;
+        }
+        match &p.kind {
+            ParticleKind::Any { .. } => true,
+            ParticleKind::Element(_) => false,
+            ParticleKind::Choice(ps) => ps.iter().any(Self::particle_has_first_wildcard),
+            ParticleKind::Sequence(ps) => {
+                for child in ps {
+                    if Self::particle_has_first_wildcard(child) {
+                        return true;
                     }
-                    ParticleKind::Element(_) => false,
+                    if !Self::particle_is_nullable(child) {
+                        break;
+                    }
                 }
-        })
+                false
+            }
+        }
     }
 
     pub(super) fn choice_is_nullable(particles: &[Particle]) -> bool {
