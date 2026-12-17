@@ -13440,4 +13440,47 @@ mod dom_tests {
             )
         );
     }
+
+    #[test]
+    fn cleanup_namespaces_pr91_unchanged_top_nsmap_does_not_grow_arena() {
+        // Repeatedly cleaning with an identical `top_nsmap` (or a rejected
+        // conflicting default `top_nsmap` on an unnamespaced root) must be a
+        // true no-op with zero `owned_strings` / `namespaces` growth.
+        let mut doc = Parser::new().parse(r#"<p:r xmlns:p="urn:p"/>"#).unwrap();
+        let root = doc.document_element().unwrap();
+        assert!(doc.cleanup_namespaces(root, &[("p", "urn:p")], &[]));
+        let owned_after_first = compact_tree(&doc).owned_strings.len();
+        let ns_after_first = compact_tree(&doc).namespaces.len();
+        for _ in 0..10 {
+            assert!(doc.cleanup_namespaces(root, &[("p", "urn:p")], &[]));
+            assert!(doc.is_compact());
+            assert_eq!(compact_tree(&doc).owned_strings.len(), owned_after_first);
+            assert_eq!(compact_tree(&doc).namespaces.len(), ns_after_first);
+        }
+        assert_eq!(doc.to_xml(), r#"<p:r xmlns:p="urn:p"/>"#);
+
+        // Same check for an unnamespaced root with conflicting default `top_nsmap`.
+        let mut bare = Parser::new().parse("<r/>").unwrap();
+        let bare_root = bare.document_element().unwrap();
+        let bare_owned_0 = compact_tree(&bare).owned_strings.len();
+        let bare_ns_0 = compact_tree(&bare).namespaces.len();
+        for _ in 0..10 {
+            assert!(bare.cleanup_namespaces(bare_root, &[("", "urn:u")], &[""]));
+            assert!(bare.is_compact());
+            assert_eq!(compact_tree(&bare).owned_strings.len(), bare_owned_0);
+            assert_eq!(compact_tree(&bare).namespaces.len(), bare_ns_0);
+        }
+        assert_eq!(bare.to_xml(), "<r/>");
+
+        // Contrast control: changing the URI or order via `top_nsmap` IS detected.
+        let mut changed = Parser::new()
+            .parse(r#"<p:r xmlns:p="urn:p" xmlns:q="urn:q"><q:c/></p:r>"#)
+            .unwrap();
+        let ch_root = changed.document_element().unwrap();
+        assert!(changed.cleanup_namespaces(ch_root, &[("q", "urn:q")], &[]));
+        assert_eq!(
+            changed.to_xml(),
+            r#"<p:r xmlns:q="urn:q" xmlns:p="urn:p"><q:c/></p:r>"#
+        );
+    }
 }

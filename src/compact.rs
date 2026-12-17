@@ -3727,8 +3727,9 @@ impl<'a> CompactTree<'a> {
                                 &mut top_prefix_flags,
                             );
                             if node_idx == root_idx && top_prefix_flags[pfx_id as usize] {
-                                // `top_nsmap` overrides the same prefix on root.
-                                decls_changed = true;
+                                // `top_nsmap` overrides the same prefix on root;
+                                // the original-vs-staged comparison on exit
+                                // detects whether declarations actually changed.
                                 continue;
                             }
                             let slot = cand_slot[pfx_id as usize];
@@ -3756,7 +3757,7 @@ impl<'a> CompactTree<'a> {
                             // An unnamespaced element cannot carry a non-empty
                             // default namespace declaration without changing
                             // its own expanded name or colliding with `xmlns=""`.
-                            decls_changed = true;
+                            // Exit comparison detects if an original decl dropped.
                             continue;
                         }
                         // Check if an identical `(prefix, ns_id)` binding is
