@@ -6,9 +6,9 @@
 //! mutation straightforward.
 
 use crate::compact::{
-    CompactNode, CompactTree, COLON_NONE, FLAG_HAS_CONTENT_CHILD, FLAG_HAS_NS_DECLS, IDX_NONE,
-    KIND_ATTRIBUTE, KIND_CDATA, KIND_COMMENT, KIND_DOCUMENT, KIND_ELEMENT, KIND_PI, KIND_TEXT,
-    NS_NONE,
+    format_ns_prefix, is_valid_cleanup_ns_decl, CompactNode, CompactTree, COLON_NONE,
+    FLAG_HAS_CONTENT_CHILD, FLAG_HAS_NS_DECLS, IDX_NONE, KIND_ATTRIBUTE, KIND_CDATA, KIND_COMMENT,
+    KIND_DOCUMENT, KIND_ELEMENT, KIND_PI, KIND_TEXT, NS_NONE,
 };
 use crate::fasthash::{FastHashMap, FastHashSet};
 use std::borrow::Cow;
@@ -1284,6 +1284,1039 @@ impl<'a> Document<'a> {
             }
             None => false,
         }
+    }
+
+    /// Remove a namespace declaration for `prefix` (`None` or `""` for the
+    /// default namespace) directly on `node`.
+    ///
+    /// Returns `true` if `node` is an element that carried a matching
+    /// declaration (which has been removed), `false` otherwise.
+    pub fn remove_namespace_declaration(&mut self, node: NodeId, prefix: Option<&str>) -> bool {
+        let prefix = prefix.unwrap_or("");
+        if self.node_kind_tag(node) != Some(KIND_ELEMENT) {
+            return false;
+        }
+        let has_match = {
+            let mut found = false;
+            self.for_each_ns_decl(node, |p, _| {
+                if p == prefix {
+                    found = true;
+                }
+            });
+            found
+        };
+        if !has_match {
+            return false;
+        }
+        if let Some(el) = self.element_mut(node) {
+            let before = el.namespace_declarations.len();
+            el.namespace_declarations
+                .retain(|(p, _)| p.as_ref() != prefix);
+            let removed = el.namespace_declarations.len() != before;
+            if removed {
+                self.invalidate_xpath_caches();
+            }
+            removed
+        } else {
+            false
+        }
+    }
+
+    /// Remove unused and redundant namespace declarations in the subtree rooted
+    /// at `root`, consolidating descendant prefixes to in-scope ancestor
+    /// declarations and optional `top_nsmap` bindings.
+    ///
+    /// - `top_nsmap`: optional `(prefix, uri)` pairs to declare on `root` (empty
+    ///   prefix `""` denotes the default namespace). These take precedence on
+    ///   `root` so descendant usages of the same URI consolidate to them; unused
+    ///   entries are still pruned unless also listed in `keep_ns_prefixes`.
+    /// - `keep_ns_prefixes`: prefixes (`""` for the default namespace) whose
+    ///   declarations must be retained even if no element or attribute name in
+    ///   the subtree references them (e.g. prefixes referenced only from QName
+    ///   attribute values such as `xsi:type="xsd:string"`). Duplicate
+    ///   declarations of the exact same `(prefix, uri)` on descendants are still
+    ///   removed.
+    ///
+    /// Operates directly on compact storage when possible without promoting the
+    /// document to mutable storage, falling back to mutable storage only if a
+    /// compact arena limit is exceeded.
+    ///
+    /// Returns `true` if `root` is an element node in this document, `false`
+    /// otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let xml = r#"<md:Root xmlns:md="urn:md" xmlns:unused="urn:u"><ns0:Child xmlns:ns0="urn:md"/></md:Root>"#;
+    /// let mut doc = uppsala::parse(xml).unwrap();
+    /// let root = doc.document_element().unwrap();
+    /// assert!(doc.cleanup_namespaces(root, &[], &[]));
+    /// assert_eq!(
+    ///     doc.to_xml(),
+    ///     r#"<md:Root xmlns:md="urn:md"><md:Child/></md:Root>"#
+    /// );
+    /// ```
+    /// Compute the effective serialized ancestor namespace scope chain up to
+    /// and including `end_elem`, in outermost-first order.
+    ///
+    /// Each entry is `(prefix, uri, is_synthesized)`, where `is_synthesized`
+    /// is `true` for bindings that [`plan_element_namespaces`] synthesizes
+    /// during serialization repair (not stored in `namespace_declarations`).
+    fn effective_serialized_scope_chain(&self, end_elem: NodeId) -> Vec<(String, String, bool)> {
+        let mut ancestors: Vec<NodeId> = Vec::new();
+        let mut cur = Some(end_elem);
+        while let Some(anc) = cur {
+            if self.node_kind_tag(anc) != Some(KIND_ELEMENT) {
+                break;
+            }
+            ancestors.push(anc);
+            cur = self.parent(anc);
+        }
+        let mut accumulated: Vec<NsDecl<'_>> = Vec::new();
+        let mut out: Vec<(String, String, bool)> = Vec::new();
+        for &anc in ancestors.iter().rev() {
+            let transient;
+            let elem = match &self.storage {
+                DocStorage::Compact(t) if anc.0 < t.nodes.len() => {
+                    transient = t.serialization_view(self.input, anc.0);
+                    match &transient {
+                        NodeKind::Element(e) => Some(e),
+                        _ => None,
+                    }
+                }
+                _ => self.element(anc),
+            };
+            let Some(el) = elem else {
+                continue;
+            };
+            let stored_len = el
+                .namespace_declarations
+                .iter()
+                .filter(|(p, u)| serializable_ns_binding(p, u))
+                .count();
+            let scope = NsScope {
+                parent: None,
+                local: &accumulated,
+            };
+            let (_name_override, _attr_overrides, child_local) =
+                plan_element_namespaces(el, &scope);
+            for (idx, (p, u)) in child_local.into_iter().enumerate() {
+                let p_owned = p.into_owned();
+                let u_owned = u.into_owned();
+                let is_synth = idx >= stored_len;
+                out.push((p_owned.clone(), u_owned.clone(), is_synth));
+                accumulated.push((Cow::Owned(p_owned), Cow::Owned(u_owned)));
+            }
+        }
+        out
+    }
+
+    pub fn cleanup_namespaces(
+        &mut self,
+        root: NodeId,
+        top_nsmap: &[(&str, &str)],
+        keep_ns_prefixes: &[&str],
+    ) -> bool {
+        if self.node_kind_tag(root) != Some(KIND_ELEMENT) {
+            return false;
+        }
+        let parent_elem = self
+            .parent(root)
+            .filter(|&pid| self.node_kind_tag(pid) == Some(KIND_ELEMENT));
+        let needs_repaired_ancestors = parent_elem.is_some()
+            && !matches!(
+                &self.storage,
+                DocStorage::Compact(t) if t.compact_serializable && t.namespace_aware
+            );
+        let mut effective_ancestors = if needs_repaired_ancestors {
+            parent_elem.map(|pid| self.effective_serialized_scope_chain(pid))
+        } else {
+            None
+        };
+        let input = self.input;
+        if let DocStorage::Compact(t) = &mut self.storage {
+            if let Some(changed) = t.cleanup_namespaces(
+                root.0,
+                input,
+                top_nsmap,
+                keep_ns_prefixes,
+                effective_ancestors.as_deref(),
+            ) {
+                if changed {
+                    self.invalidate_xpath_caches();
+                }
+                return true;
+            }
+        }
+        if effective_ancestors.is_none() {
+            if let Some(pid) = parent_elem {
+                effective_ancestors = Some(self.effective_serialized_scope_chain(pid));
+            }
+        }
+        self.cleanup_namespaces_mutable(
+            root,
+            top_nsmap,
+            keep_ns_prefixes,
+            effective_ancestors.as_deref(),
+        );
+        true
+    }
+
+    fn cleanup_namespaces_mutable(
+        &mut self,
+        root: NodeId,
+        top_nsmap: &[(&str, &str)],
+        keep_ns_prefixes: &[&str],
+        effective_ancestors: Option<&[(String, String, bool)]>,
+    ) {
+        let mut cur_top = top_nsmap;
+        let mut use_attr_hint = false;
+        loop {
+            let pruned_shadow = self.cleanup_namespaces_mutable_pass(
+                root,
+                cur_top,
+                keep_ns_prefixes,
+                effective_ancestors,
+                use_attr_hint,
+            );
+            if !pruned_shadow {
+                break;
+            }
+            cur_top = &[];
+            use_attr_hint = true;
+        }
+    }
+
+    fn cleanup_namespaces_mutable_pass(
+        &mut self,
+        root: NodeId,
+        top_nsmap: &[(&str, &str)],
+        keep_ns_prefixes: &[&str],
+        effective_ancestors: Option<&[(String, String, bool)]>,
+        use_attr_hint: bool,
+    ) -> bool {
+        use crate::namespace::{XMLNS_NAMESPACE, XML_NAMESPACE};
+
+        struct ScopeEntry {
+            prefix: String,
+            prefix_id: u32,
+            ns_id: usize,
+            owner_depth: u32,
+            used: bool,
+            is_synthesized: bool,
+            prev_same_prefix: Option<usize>,
+            guards_default: Option<usize>,
+            guarded_head: usize,
+            guarded_tail: usize,
+            prev_in_ns: usize,
+            next_in_ns: usize,
+        }
+
+        struct MutDecl {
+            prefix: String,
+            uri: String,
+            dropped: bool,
+            next_guarded: usize,
+        }
+
+        enum WalkStep {
+            Enter { node_idx: usize, depth: u32 },
+            Exit { node_idx: usize, scope_mark: usize },
+        }
+
+        const MUT_NS_NONE: usize = usize::MAX;
+
+        let nodes = self.ensure_mutable();
+        if root.0 >= nodes.len() || !matches!(nodes[root.0].kind, NodeKind::Element(_)) {
+            return false;
+        }
+
+        // Prefix interner (`0` is `""`).
+        let mut prefix_to_id: FastHashMap<String, u32> = FastHashMap::default();
+        prefix_to_id.insert(String::new(), 0);
+        let mut prefix_to_top: Vec<Option<usize>> = vec![None];
+        let mut kept_prefix_flags: Vec<bool> = vec![false];
+        let mut cand_slot: Vec<u32> = vec![u32::MAX];
+        let mut top_prefix_flags: Vec<bool> = vec![false];
+
+        let intern_prefix = |pfx: &str,
+                             prefix_to_id: &mut FastHashMap<String, u32>,
+                             prefix_to_top: &mut Vec<Option<usize>>,
+                             kept_prefix_flags: &mut Vec<bool>,
+                             cand_slot: &mut Vec<u32>,
+                             top_prefix_flags: &mut Vec<bool>|
+         -> u32 {
+            if pfx.is_empty() {
+                return 0;
+            }
+            if let Some(&id) = prefix_to_id.get(pfx) {
+                return id;
+            }
+            let id = prefix_to_top.len() as u32;
+            prefix_to_id.insert(pfx.to_string(), id);
+            prefix_to_top.push(None);
+            kept_prefix_flags.push(false);
+            cand_slot.push(u32::MAX);
+            top_prefix_flags.push(false);
+            id
+        };
+
+        for &kp in keep_ns_prefixes {
+            let pid = intern_prefix(
+                kp,
+                &mut prefix_to_id,
+                &mut prefix_to_top,
+                &mut kept_prefix_flags,
+                &mut cand_slot,
+                &mut top_prefix_flags,
+            );
+            kept_prefix_flags[pid as usize] = true;
+        }
+
+        // Namespace URI interner local to this pass.
+        let mut uri_to_id: FastHashMap<String, usize> = FastHashMap::default();
+        let mut uris: Vec<String> = Vec::new();
+        let mut ns_active: Vec<(usize, usize)> = Vec::new();
+
+        let intern_uri = |uri: &str,
+                          uri_to_id: &mut FastHashMap<String, usize>,
+                          uris: &mut Vec<String>,
+                          ns_active: &mut Vec<(usize, usize)>|
+         -> usize {
+            if uri.is_empty() {
+                return MUT_NS_NONE;
+            }
+            if let Some(&id) = uri_to_id.get(uri) {
+                return id;
+            }
+            let id = uris.len();
+            uris.push(uri.to_string());
+            uri_to_id.insert(uri.to_string(), id);
+            ns_active.push((usize::MAX, usize::MAX));
+            id
+        };
+
+        let mut scope_stack: Vec<ScopeEntry> = Vec::with_capacity(16);
+
+        let push_scope = |scope_stack: &mut Vec<ScopeEntry>,
+                          prefix_to_top: &mut [Option<usize>],
+                          ns_active: &mut [(usize, usize)],
+                          prefix: String,
+                          prefix_id: u32,
+                          ns_id: usize,
+                          owner_depth: u32,
+                          used: bool,
+                          guards_default: Option<usize>,
+                          is_synthesized: bool|
+         -> usize {
+            let idx = scope_stack.len();
+            let prev = prefix_to_top[prefix_id as usize];
+            prefix_to_top[prefix_id as usize] = Some(idx);
+            if let Some(prev_idx) = prev {
+                let pns = scope_stack[prev_idx].ns_id;
+                if pns != MUT_NS_NONE {
+                    let pl = scope_stack[prev_idx].prev_in_ns;
+                    let pr = scope_stack[prev_idx].next_in_ns;
+                    if pl == usize::MAX {
+                        ns_active[pns].0 = pr;
+                    } else {
+                        scope_stack[pl].next_in_ns = pr;
+                    }
+                    if pr == usize::MAX {
+                        ns_active[pns].1 = pl;
+                    } else {
+                        scope_stack[pr].prev_in_ns = pl;
+                    }
+                }
+            }
+            let prev_in_ns = if ns_id != MUT_NS_NONE {
+                let (head, tail) = ns_active[ns_id];
+                if head == usize::MAX {
+                    ns_active[ns_id] = (idx, idx);
+                    usize::MAX
+                } else {
+                    scope_stack[tail].next_in_ns = idx;
+                    ns_active[ns_id].1 = idx;
+                    tail
+                }
+            } else {
+                usize::MAX
+            };
+            scope_stack.push(ScopeEntry {
+                prefix,
+                prefix_id,
+                ns_id,
+                owner_depth,
+                used,
+                is_synthesized,
+                prev_same_prefix: prev,
+                guards_default,
+                guarded_head: usize::MAX,
+                guarded_tail: usize::MAX,
+                prev_in_ns,
+                next_in_ns: usize::MAX,
+            });
+            idx
+        };
+
+        let active_elem_binding = |ns_id: usize, ns_active: &[(usize, usize)]| -> Option<usize> {
+            if ns_id == MUT_NS_NONE {
+                return None;
+            }
+            let head = ns_active[ns_id].0;
+            if head == usize::MAX {
+                None
+            } else {
+                Some(head)
+            }
+        };
+
+        let active_attr_binding = |ns_id: usize,
+                                   ns_active: &[(usize, usize)],
+                                   scope_stack: &[ScopeEntry]|
+         -> Option<usize> {
+            if ns_id == MUT_NS_NONE {
+                return None;
+            }
+            let head = ns_active[ns_id].0;
+            if head == usize::MAX {
+                return None;
+            }
+            if !scope_stack[head].prefix.is_empty() {
+                return Some(head);
+            }
+            let next = scope_stack[head].next_in_ns;
+            if next == usize::MAX {
+                None
+            } else {
+                Some(next)
+            }
+        };
+
+        let synthesize_prefix = |preferred: &str,
+                                 gen_counter: &mut usize,
+                                 prefix_to_id: &mut FastHashMap<String, u32>,
+                                 prefix_to_top: &mut Vec<Option<usize>>,
+                                 kept_prefix_flags: &mut Vec<bool>,
+                                 cand_slot: &mut Vec<u32>,
+                                 top_prefix_flags: &mut Vec<bool>|
+         -> (String, u32) {
+            if !preferred.is_empty()
+                && preferred != "xml"
+                && preferred != "xmlns"
+                && crate::writer::is_valid_xml_ncname(preferred)
+            {
+                let pid_opt = prefix_to_id.get(preferred).copied();
+                let is_free = pid_opt.is_none_or(|pid| prefix_to_top[pid as usize].is_none());
+                if is_free {
+                    let pid = pid_opt.unwrap_or_else(|| {
+                        let id = prefix_to_top.len() as u32;
+                        prefix_to_id.insert(preferred.to_string(), id);
+                        prefix_to_top.push(None);
+                        kept_prefix_flags.push(false);
+                        cand_slot.push(u32::MAX);
+                        top_prefix_flags.push(false);
+                        id
+                    });
+                    return (preferred.to_string(), pid);
+                }
+            }
+            let mut buf = [0u8; 24];
+            loop {
+                let cand = format_ns_prefix(*gen_counter, &mut buf);
+                *gen_counter += 1;
+                let pid_opt = prefix_to_id.get(cand).copied();
+                let is_free = pid_opt.is_none_or(|pid| {
+                    prefix_to_top[pid as usize].is_none() && !kept_prefix_flags[pid as usize]
+                });
+                if is_free {
+                    let pid = pid_opt.unwrap_or_else(|| {
+                        let id = prefix_to_top.len() as u32;
+                        prefix_to_id.insert(cand.to_string(), id);
+                        prefix_to_top.push(None);
+                        kept_prefix_flags.push(false);
+                        cand_slot.push(u32::MAX);
+                        top_prefix_flags.push(false);
+                        id
+                    });
+                    return (cand.to_string(), pid);
+                }
+            }
+        };
+
+        // Pre-resolve `top_nsmap` in O(len) deduplicating duplicate prefixes (last wins).
+        let mut resolved_top: Vec<(&str, u32, usize)> = Vec::with_capacity(top_nsmap.len());
+        for &(pfx, uri) in top_nsmap {
+            if !is_valid_cleanup_ns_decl(pfx, uri) {
+                continue;
+            }
+            let ns_id = intern_uri(uri, &mut uri_to_id, &mut uris, &mut ns_active);
+            let pfx_id = intern_prefix(
+                pfx,
+                &mut prefix_to_id,
+                &mut prefix_to_top,
+                &mut kept_prefix_flags,
+                &mut cand_slot,
+                &mut top_prefix_flags,
+            );
+            let slot = cand_slot[pfx_id as usize];
+            if slot != u32::MAX {
+                resolved_top[slot as usize].2 = ns_id;
+            } else {
+                cand_slot[pfx_id as usize] = resolved_top.len() as u32;
+                top_prefix_flags[pfx_id as usize] = true;
+                resolved_top.push((pfx, pfx_id, ns_id));
+            }
+        }
+        for &(_, pfx_id, _) in &resolved_top {
+            cand_slot[pfx_id as usize] = u32::MAX;
+        }
+
+        // Seed ancestor scope above `root` (outermost-first).
+        if let Some(anc_decls) = effective_ancestors {
+            for (p_str, u_str, is_synthesized) in anc_decls {
+                if !is_valid_cleanup_ns_decl(p_str, u_str) {
+                    continue;
+                }
+                let ns_id = intern_uri(u_str, &mut uri_to_id, &mut uris, &mut ns_active);
+                let pfx_id = intern_prefix(
+                    p_str,
+                    &mut prefix_to_id,
+                    &mut prefix_to_top,
+                    &mut kept_prefix_flags,
+                    &mut cand_slot,
+                    &mut top_prefix_flags,
+                );
+                push_scope(
+                    &mut scope_stack,
+                    &mut prefix_to_top,
+                    &mut ns_active,
+                    p_str.clone(),
+                    pfx_id,
+                    ns_id,
+                    0,
+                    true,
+                    None,
+                    *is_synthesized,
+                );
+            }
+        }
+
+        let mut attr_node_span: FastHashMap<usize, (u32, u32)> = FastHashMap::default();
+        let mut attr_ns_tins: Vec<Vec<u32>> = Vec::new();
+        if use_attr_hint {
+            let mut dfs: Vec<(usize, bool)> = vec![(root.0, false)];
+            let mut ch_tmp: Vec<usize> = Vec::new();
+            let mut timer: u32 = 0;
+            while let Some((nid, exiting)) = dfs.pop() {
+                if exiting {
+                    if let Some(span) = attr_node_span.get_mut(&nid) {
+                        span.1 = timer;
+                    }
+                    continue;
+                }
+                let NodeKind::Element(el) = &nodes[nid].kind else {
+                    continue;
+                };
+                let tin = timer;
+                timer += 1;
+                attr_node_span.insert(nid, (tin, tin));
+                for attr in &el.attributes {
+                    match attr.name.namespace_uri.as_deref() {
+                        None | Some("") | Some(XML_NAMESPACE) | Some(XMLNS_NAMESPACE) => {}
+                        Some(uri) => {
+                            let a_ns = intern_uri(uri, &mut uri_to_id, &mut uris, &mut ns_active);
+                            if attr_ns_tins.len() <= a_ns {
+                                attr_ns_tins.resize_with(a_ns + 1, Vec::new);
+                            }
+                            let list = &mut attr_ns_tins[a_ns];
+                            if list.last().copied() != Some(tin) {
+                                list.push(tin);
+                            }
+                        }
+                    }
+                }
+                dfs.push((nid, true));
+                ch_tmp.clear();
+                let mut c = nodes[nid].first_child.to_option();
+                while let Some(cid) = c {
+                    if matches!(nodes[cid.0].kind, NodeKind::Element(_)) {
+                        ch_tmp.push(cid.0);
+                    }
+                    c = nodes[cid.0].next_sibling.to_option();
+                }
+                for &ci in ch_tmp.iter().rev() {
+                    dfs.push((ci, false));
+                }
+            }
+        }
+
+        let mut staged_decls: Vec<MutDecl> = Vec::new();
+        let mut node_decl_ranges: Vec<(usize, usize, usize)> = Vec::new();
+        let mut candidates: Vec<(String, u32, usize)> = Vec::new();
+        let mut children_buf: Vec<usize> = Vec::new();
+        let mut stack: Vec<WalkStep> = Vec::with_capacity(32);
+        stack.push(WalkStep::Enter {
+            node_idx: root.0,
+            depth: 1,
+        });
+
+        let mut gen_counter: usize = 0;
+        let mut pruned_shadow = false;
+
+        while let Some(step) = stack.pop() {
+            match step {
+                WalkStep::Exit {
+                    node_idx,
+                    scope_mark,
+                } => {
+                    let dstart = staged_decls.len();
+                    for idx in scope_mark..scope_stack.len() {
+                        let entry_used = scope_stack[idx].used;
+                        let entry_is_default = scope_stack[idx].prefix.is_empty();
+                        let is_empty_binding = scope_stack[idx].ns_id == MUT_NS_NONE;
+                        let prev_same_prefix = scope_stack[idx].prev_same_prefix;
+                        let entry_guards_default = scope_stack[idx].guards_default;
+                        let g_head = scope_stack[idx].guarded_head;
+                        let g_tail = scope_stack[idx].guarded_tail;
+                        scope_stack[idx].guarded_head = usize::MAX;
+                        scope_stack[idx].guarded_tail = usize::MAX;
+
+                        if !entry_used
+                            && prev_same_prefix.is_some_and(|p| scope_stack[p].ns_id != MUT_NS_NONE)
+                        {
+                            pruned_shadow = true;
+                        }
+                        if entry_is_default && g_head != usize::MAX {
+                            if entry_used {
+                                if is_empty_binding {
+                                    let mut cur = g_head;
+                                    while cur != usize::MAX {
+                                        staged_decls[cur].dropped = true;
+                                        cur = staged_decls[cur].next_guarded;
+                                    }
+                                }
+                            } else {
+                                match prev_same_prefix {
+                                    Some(outer_idx) if scope_stack[outer_idx].owner_depth > 0 => {
+                                        if scope_stack[outer_idx].guarded_head == usize::MAX {
+                                            scope_stack[outer_idx].guarded_head = g_head;
+                                        } else {
+                                            let prev_tail = scope_stack[outer_idx].guarded_tail;
+                                            staged_decls[prev_tail].next_guarded = g_head;
+                                        }
+                                        scope_stack[outer_idx].guarded_tail = g_tail;
+                                    }
+                                    Some(outer_idx)
+                                        if scope_stack[outer_idx].ns_id != MUT_NS_NONE => {}
+                                    _ => {
+                                        let mut cur = g_head;
+                                        while cur != usize::MAX {
+                                            staged_decls[cur].dropped = true;
+                                            cur = staged_decls[cur].next_guarded;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if entry_used {
+                            let staged_pos = staged_decls.len();
+                            let uri = if is_empty_binding {
+                                String::new()
+                            } else {
+                                uris[scope_stack[idx].ns_id].clone()
+                            };
+                            staged_decls.push(MutDecl {
+                                prefix: scope_stack[idx].prefix.clone(),
+                                uri,
+                                dropped: false,
+                                next_guarded: usize::MAX,
+                            });
+                            if let Some(guarded_idx) = entry_guards_default {
+                                if scope_stack[guarded_idx].guarded_head == usize::MAX {
+                                    scope_stack[guarded_idx].guarded_head = staged_pos;
+                                } else {
+                                    let prev_tail = scope_stack[guarded_idx].guarded_tail;
+                                    staged_decls[prev_tail].next_guarded = staged_pos;
+                                }
+                                scope_stack[guarded_idx].guarded_tail = staged_pos;
+                            }
+                        }
+                    }
+                    let dlen = staged_decls.len() - dstart;
+                    node_decl_ranges.push((node_idx, dstart, dlen));
+
+                    while scope_stack.len() > scope_mark {
+                        let entry = scope_stack.pop().expect("scope_stack.len() > scope_mark");
+                        prefix_to_top[entry.prefix_id as usize] = entry.prev_same_prefix;
+                        if entry.ns_id != MUT_NS_NONE {
+                            let pl = entry.prev_in_ns;
+                            let pr = entry.next_in_ns;
+                            if pl == usize::MAX {
+                                ns_active[entry.ns_id].0 = pr;
+                            } else {
+                                scope_stack[pl].next_in_ns = pr;
+                            }
+                            if pr == usize::MAX {
+                                ns_active[entry.ns_id].1 = pl;
+                            } else {
+                                scope_stack[pr].prev_in_ns = pl;
+                            }
+                        }
+                        if let Some(prev_idx) = entry.prev_same_prefix {
+                            let pns = scope_stack[prev_idx].ns_id;
+                            if pns != MUT_NS_NONE {
+                                let pl = scope_stack[prev_idx].prev_in_ns;
+                                let pr = scope_stack[prev_idx].next_in_ns;
+                                if pl == usize::MAX {
+                                    ns_active[pns].0 = prev_idx;
+                                } else {
+                                    scope_stack[pl].next_in_ns = prev_idx;
+                                }
+                                if pr == usize::MAX {
+                                    ns_active[pns].1 = prev_idx;
+                                } else {
+                                    scope_stack[pr].prev_in_ns = prev_idx;
+                                }
+                            }
+                        }
+                    }
+                }
+                WalkStep::Enter { node_idx, depth } => {
+                    let scope_mark = scope_stack.len();
+
+                    // 1. Collect candidate declarations in O(decls) using `cand_slot`.
+                    candidates.clear();
+                    if node_idx == root.0 {
+                        for &(pfx, pfx_id, ns_id) in &resolved_top {
+                            cand_slot[pfx_id as usize] = candidates.len() as u32;
+                            candidates.push((pfx.to_string(), pfx_id, ns_id));
+                        }
+                    }
+                    if let NodeKind::Element(el) = &nodes[node_idx].kind {
+                        for (p, u) in &el.namespace_declarations {
+                            let p_str = p.as_ref();
+                            let u_str = u.as_ref();
+                            if !is_valid_cleanup_ns_decl(p_str, u_str) {
+                                continue;
+                            }
+                            let pfx_id = intern_prefix(
+                                p_str,
+                                &mut prefix_to_id,
+                                &mut prefix_to_top,
+                                &mut kept_prefix_flags,
+                                &mut cand_slot,
+                                &mut top_prefix_flags,
+                            );
+                            if node_idx == root.0 && top_prefix_flags[pfx_id as usize] {
+                                continue;
+                            }
+                            let ns_id =
+                                intern_uri(u_str, &mut uri_to_id, &mut uris, &mut ns_active);
+                            let slot = cand_slot[pfx_id as usize];
+                            if slot != u32::MAX {
+                                let entry = &mut candidates[slot as usize];
+                                entry.0.clear();
+                                entry.0.push_str(p_str);
+                                entry.2 = ns_id;
+                            } else {
+                                cand_slot[pfx_id as usize] = candidates.len() as u32;
+                                candidates.push((p_str.to_string(), pfx_id, ns_id));
+                            }
+                        }
+                    } else {
+                        for &(_, pfx_id, _) in &candidates {
+                            cand_slot[pfx_id as usize] = u32::MAX;
+                        }
+                        continue;
+                    }
+                    for &(_, pfx_id, _) in &candidates {
+                        cand_slot[pfx_id as usize] = u32::MAX;
+                    }
+
+                    // 2. Push non-redundant candidate declarations.
+                    let elem_is_unnamespaced = match &nodes[node_idx].kind {
+                        NodeKind::Element(el) => {
+                            matches!(el.name.namespace_uri.as_deref(), None | Some(""))
+                        }
+                        _ => false,
+                    };
+                    for (pfx, pfx_id, ns_id) in candidates.drain(..) {
+                        let is_kept = kept_prefix_flags[pfx_id as usize];
+                        if pfx.is_empty() && ns_id != MUT_NS_NONE && elem_is_unnamespaced {
+                            continue;
+                        }
+                        if let Some(active_idx) = prefix_to_top[pfx_id as usize] {
+                            if scope_stack[active_idx].ns_id == ns_id
+                                && !(is_kept && scope_stack[active_idx].is_synthesized)
+                            {
+                                continue;
+                            }
+                        }
+                        if ns_id == MUT_NS_NONE {
+                            if let Some(def_idx) = prefix_to_top[0] {
+                                if scope_stack[def_idx].ns_id != MUT_NS_NONE {
+                                    let guards = if scope_stack[def_idx].owner_depth > 0 {
+                                        Some(def_idx)
+                                    } else {
+                                        None
+                                    };
+                                    push_scope(
+                                        &mut scope_stack,
+                                        &mut prefix_to_top,
+                                        &mut ns_active,
+                                        String::new(),
+                                        0,
+                                        MUT_NS_NONE,
+                                        depth,
+                                        is_kept,
+                                        guards,
+                                        false,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        if is_kept {
+                            push_scope(
+                                &mut scope_stack,
+                                &mut prefix_to_top,
+                                &mut ns_active,
+                                pfx,
+                                pfx_id,
+                                ns_id,
+                                depth,
+                                true,
+                                None,
+                                false,
+                            );
+                            continue;
+                        }
+                        if pfx.is_empty() {
+                            if active_elem_binding(ns_id, &ns_active).is_some() {
+                                continue;
+                            }
+                        } else {
+                            if active_attr_binding(ns_id, &ns_active, &scope_stack).is_some() {
+                                continue;
+                            }
+                            if use_attr_hint {
+                                if let Some(elem_idx) = active_elem_binding(ns_id, &ns_active) {
+                                    if scope_stack[elem_idx].owner_depth < depth {
+                                        let has_attr = attr_node_span.get(&node_idx).is_some_and(
+                                            |&(tin, tout)| {
+                                                attr_ns_tins.get(ns_id).is_some_and(|list| {
+                                                    let pos = list.partition_point(|&t| t < tin);
+                                                    pos < list.len() && list[pos] < tout
+                                                })
+                                            },
+                                        );
+                                        if !has_attr {
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        push_scope(
+                            &mut scope_stack,
+                            &mut prefix_to_top,
+                            &mut ns_active,
+                            pfx,
+                            pfx_id,
+                            ns_id,
+                            depth,
+                            false,
+                            None,
+                            false,
+                        );
+                    }
+
+                    // 3 & 4. Resolve element QName and attribute QNames.
+                    if let NodeKind::Element(el) = &mut nodes[node_idx].kind {
+                        match el.name.namespace_uri.as_deref() {
+                            None | Some("") => {
+                                if let Some(def_idx) = prefix_to_top[0] {
+                                    if scope_stack[def_idx].ns_id == MUT_NS_NONE {
+                                        scope_stack[def_idx].used = true;
+                                    } else {
+                                        let guards = if scope_stack[def_idx].owner_depth > 0 {
+                                            Some(def_idx)
+                                        } else {
+                                            None
+                                        };
+                                        push_scope(
+                                            &mut scope_stack,
+                                            &mut prefix_to_top,
+                                            &mut ns_active,
+                                            String::new(),
+                                            0,
+                                            MUT_NS_NONE,
+                                            depth,
+                                            true,
+                                            guards,
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                            Some(XML_NAMESPACE) => {
+                                if el.name.prefix.as_deref() != Some("xml") {
+                                    el.name.prefix = Some(Cow::Borrowed("xml"));
+                                }
+                            }
+                            Some(XMLNS_NAMESPACE) => {}
+                            Some(uri) => {
+                                let elem_ns =
+                                    intern_uri(uri, &mut uri_to_id, &mut uris, &mut ns_active);
+                                let cur_pfx = el.name.prefix.as_deref().unwrap_or("");
+                                let chosen_idx = if let Some(first_idx) =
+                                    active_elem_binding(elem_ns, &ns_active)
+                                {
+                                    let owner_d = scope_stack[first_idx].owner_depth;
+                                    if owner_d > 1 {
+                                        prefix_to_id
+                                            .get(cur_pfx)
+                                            .and_then(|&pid| prefix_to_top[pid as usize])
+                                            .filter(|&cidx| {
+                                                scope_stack[cidx].ns_id == elem_ns
+                                                    && scope_stack[cidx].owner_depth == owner_d
+                                            })
+                                            .unwrap_or(first_idx)
+                                    } else {
+                                        first_idx
+                                    }
+                                } else {
+                                    let (new_pfx, pfx_id) = synthesize_prefix(
+                                        cur_pfx,
+                                        &mut gen_counter,
+                                        &mut prefix_to_id,
+                                        &mut prefix_to_top,
+                                        &mut kept_prefix_flags,
+                                        &mut cand_slot,
+                                        &mut top_prefix_flags,
+                                    );
+                                    push_scope(
+                                        &mut scope_stack,
+                                        &mut prefix_to_top,
+                                        &mut ns_active,
+                                        new_pfx,
+                                        pfx_id,
+                                        elem_ns,
+                                        depth,
+                                        true,
+                                        None,
+                                        false,
+                                    )
+                                };
+                                scope_stack[chosen_idx].used = true;
+                                let target_pfx = scope_stack[chosen_idx].prefix.as_str();
+                                if target_pfx != cur_pfx {
+                                    el.name.prefix = if target_pfx.is_empty() {
+                                        None
+                                    } else {
+                                        Some(Cow::Owned(target_pfx.to_string()))
+                                    };
+                                }
+                            }
+                        }
+
+                        for attr in &mut el.attributes {
+                            match attr.name.namespace_uri.as_deref() {
+                                None | Some("") | Some(XMLNS_NAMESPACE) => {}
+                                Some(XML_NAMESPACE) => {
+                                    if attr.name.prefix.as_deref() != Some("xml") {
+                                        attr.name.prefix = Some(Cow::Borrowed("xml"));
+                                    }
+                                }
+                                Some(uri) => {
+                                    let a_ns =
+                                        intern_uri(uri, &mut uri_to_id, &mut uris, &mut ns_active);
+                                    let cur_a_pfx = attr.name.prefix.as_deref().unwrap_or("");
+                                    let chosen_idx = if let Some(first_idx) =
+                                        active_attr_binding(a_ns, &ns_active, &scope_stack)
+                                    {
+                                        first_idx
+                                    } else {
+                                        let (new_pfx, pfx_id) = synthesize_prefix(
+                                            cur_a_pfx,
+                                            &mut gen_counter,
+                                            &mut prefix_to_id,
+                                            &mut prefix_to_top,
+                                            &mut kept_prefix_flags,
+                                            &mut cand_slot,
+                                            &mut top_prefix_flags,
+                                        );
+                                        push_scope(
+                                            &mut scope_stack,
+                                            &mut prefix_to_top,
+                                            &mut ns_active,
+                                            new_pfx,
+                                            pfx_id,
+                                            a_ns,
+                                            depth,
+                                            true,
+                                            None,
+                                            false,
+                                        )
+                                    };
+                                    scope_stack[chosen_idx].used = true;
+                                    let target_pfx = scope_stack[chosen_idx].prefix.as_str();
+                                    if target_pfx != cur_a_pfx {
+                                        attr.name.prefix = Some(Cow::Owned(target_pfx.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    stack.push(WalkStep::Exit {
+                        node_idx,
+                        scope_mark,
+                    });
+                    children_buf.clear();
+                    let mut child = nodes[node_idx].first_child.to_option();
+                    while let Some(cid) = child {
+                        if matches!(nodes[cid.0].kind, NodeKind::Element(_)) {
+                            children_buf.push(cid.0);
+                        }
+                        child = nodes[cid.0].next_sibling.to_option();
+                    }
+                    for &ci in children_buf.iter().rev() {
+                        stack.push(WalkStep::Enter {
+                            node_idx: ci,
+                            depth: depth + 1,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Apply surviving declarations to every visited element.
+        for (nid, dstart, dlen) in node_decl_ranges {
+            if let NodeKind::Element(el) = &mut nodes[nid].kind {
+                el.namespace_declarations.clear();
+                for d in &staged_decls[dstart..dstart + dlen] {
+                    if d.dropped {
+                        continue;
+                    }
+                    let p = if d.prefix.is_empty() {
+                        Cow::Borrowed("")
+                    } else {
+                        Cow::Owned(d.prefix.clone())
+                    };
+                    let u = if d.uri.is_empty() {
+                        Cow::Borrowed("")
+                    } else {
+                        Cow::Owned(d.uri.clone())
+                    };
+                    el.namespace_declarations.push((p, u));
+                }
+            }
+        }
+
+        self.invalidate_xpath_caches();
+        pruned_shadow
     }
 
     /// Create a new text node (not yet attached to the tree).
@@ -2840,11 +3873,14 @@ impl<'a> Document<'a> {
         if !src.is_linkable_node(src_id) {
             return None;
         }
-        let extra = if inherit_ns {
+        let mut extra = if inherit_ns {
             src.inherited_ns_nearest_first(src_id)
         } else {
             Vec::new()
         };
+        if let Some(pid) = append_to {
+            self.filter_redundant_inherited_ns(pid, &mut extra);
+        }
         let dst_input = self.input;
         if let (DocStorage::Compact(dst_t), DocStorage::Compact(src_t)) =
             (&mut self.storage, &src.storage)
@@ -2900,7 +3936,8 @@ impl<'a> Document<'a> {
         if !self.is_valid_parent_node(parent) || !src.is_linkable_node(src_id) {
             return None;
         }
-        let extra = src.inherited_ns_nearest_first(src_id);
+        let mut extra = src.inherited_ns_nearest_first(src_id);
+        self.filter_redundant_inherited_ns(parent, &mut extra);
         let dst_input = self.input;
         if let (DocStorage::Compact(dst_t), DocStorage::Compact(src_t)) =
             (&mut self.storage, &src.storage)
@@ -2933,6 +3970,52 @@ impl<'a> Document<'a> {
             None => self.append_child(parent, imported),
         }
         Some(imported)
+    }
+
+    /// Filter inherited `(prefix, uri)` pairs to omit any binding already
+    /// identically in scope at `parent` in `self`.
+    fn filter_redundant_inherited_ns(&self, parent: NodeId, extra: &mut Vec<(&str, &str)>) {
+        if extra.is_empty() || self.node_kind_tag(parent) != Some(KIND_ELEMENT) {
+            return;
+        }
+        if matches!(
+            &self.storage,
+            DocStorage::Compact(t) if t.compact_serializable && t.namespace_aware
+        ) {
+            let mut dst_in_scope: FastHashMap<&str, &str> = FastHashMap::default();
+            let mut cur = Some(parent);
+            while let Some(anc) = cur {
+                if self.node_kind_tag(anc) != Some(KIND_ELEMENT) {
+                    break;
+                }
+                self.for_each_ns_decl(anc, |p, u| {
+                    dst_in_scope.entry(p).or_insert(u);
+                });
+                cur = self.parent(anc);
+            }
+            extra.retain(|&(p, u)| match dst_in_scope.get(p) {
+                Some(&dst_u) => dst_u != u,
+                None => !(p.is_empty() && u.is_empty()),
+            });
+            return;
+        }
+        let chain = self.effective_serialized_scope_chain(parent);
+        // Track the innermost effective binding per prefix: `Some(uri)` when
+        // backed by a stored declaration, or `None` when serializer-synthesized
+        // (which shadows outer stored bindings without being stored in DOM).
+        let mut dst_in_scope: FastHashMap<&str, Option<&str>> = FastHashMap::default();
+        for (p, u, is_synthesized) in &chain {
+            if *is_synthesized {
+                dst_in_scope.insert(p.as_str(), None);
+            } else {
+                dst_in_scope.insert(p.as_str(), Some(u.as_str()));
+            }
+        }
+        extra.retain(|&(p, u)| match dst_in_scope.get(p) {
+            Some(Some(dst_u)) => *dst_u != u,
+            Some(None) => true,
+            None => !(p.is_empty() && u.is_empty()),
+        });
     }
 
     /// Namespace declarations `id` inherits from element ancestors and does not
@@ -10846,5 +11929,1558 @@ mod dom_tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // cleanup_namespaces, remove_namespace_declaration & import dedup tests
+    // -----------------------------------------------------------------------
+
+    /// Independent semantic snapshot of a document (expanded Clark names,
+    /// sorted expanded attributes, text, comments, PIs, CDATA) ignoring
+    /// namespace prefixes and declaration placement.
+    fn expanded_semantic_snapshot(doc: &Document<'_>, root: NodeId) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            match doc.node_kind(id) {
+                Some(NodeKind::Element(el)) => {
+                    let tag = match el.name.namespace_uri.as_deref() {
+                        Some(u) if !u.is_empty() => format!("{{{u}}}{}", el.name.local_name),
+                        _ => el.name.local_name.to_string(),
+                    };
+                    let mut attrs: Vec<(String, String)> = el
+                        .attributes
+                        .iter()
+                        .map(|a| {
+                            let k = match a.name.namespace_uri.as_deref() {
+                                Some(u) if !u.is_empty() => {
+                                    format!("{{{u}}}{}", a.name.local_name)
+                                }
+                                _ => a.name.local_name.to_string(),
+                            };
+                            (k, a.value.to_string())
+                        })
+                        .collect();
+                    attrs.sort();
+                    out.push(format!("E:{tag}:{attrs:?}"));
+                    let children = doc.children(id);
+                    for &c in children.iter().rev() {
+                        stack.push(c);
+                    }
+                }
+                Some(NodeKind::Text(t)) => out.push(format!("T:{t}")),
+                Some(NodeKind::CData(t)) => out.push(format!("CD:{t}")),
+                Some(NodeKind::Comment(t)) => out.push(format!("CM:{t}")),
+                Some(NodeKind::ProcessingInstruction(pi)) => {
+                    out.push(format!("PI:{}:{:?}", pi.target, pi.data));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn c14n_bytes(doc: &Document<'_>, exclusive: bool) -> Vec<u8> {
+        use crate::c14n::C14nStreamOptions;
+        let opts = C14nStreamOptions {
+            exclusive,
+            with_comments: true,
+            include_top_level_misc: true,
+            inclusive_prefixes: &[],
+            skip_node: None,
+            id_attrs: &[],
+            initial_ids: &[],
+            expected_root_id: None,
+        };
+        let mut buf = Vec::new();
+        doc.stream_c14n_chunks(&opts, |chunk| -> Result<(), ()> {
+            buf.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        buf
+    }
+
+    /// Run `cleanup_namespaces` on both Compact and Mutable storage, asserting:
+    /// 1. Compact stays compact and preserves `compact_serializable`.
+    /// 2. Compact and Mutable produce byte-identical XML and C14N bytes.
+    /// 3. Cleanup is one-pass idempotent on both storages.
+    /// 4. Reparsing produces the exact same expanded semantic tree as the input.
+    fn assert_cleanup_parity(
+        xml: &str,
+        top_nsmap: &[(&str, &str)],
+        keep_ns_prefixes: &[&str],
+    ) -> String {
+        let orig = Parser::new().parse(xml).unwrap();
+        let orig_root = orig.document_element().unwrap();
+        let orig_sem = expanded_semantic_snapshot(&orig, orig_root);
+
+        let mut compact_doc = Parser::new().parse(xml).unwrap();
+        assert!(compact_doc.is_compact());
+        let c_root = compact_doc.document_element().unwrap();
+        assert!(compact_doc.cleanup_namespaces(c_root, top_nsmap, keep_ns_prefixes));
+        assert!(
+            compact_doc.is_compact(),
+            "cleanup_namespaces unexpectedly promoted compact document to Mutable"
+        );
+        assert!(
+            compact_tree(&compact_doc).compact_serializable,
+            "cleanup_namespaces unexpectedly cleared compact_serializable"
+        );
+        let c_xml = compact_doc.to_xml();
+
+        // Idempotence on compact.
+        assert!(compact_doc.cleanup_namespaces(c_root, top_nsmap, keep_ns_prefixes));
+        assert_eq!(
+            compact_doc.to_xml(),
+            c_xml,
+            "compact cleanup_namespaces was not one-pass idempotent"
+        );
+
+        let mut mut_doc = Parser::new().parse(xml).unwrap();
+        mut_doc.ensure_mutable();
+        assert!(!mut_doc.is_compact());
+        let m_root = mut_doc.document_element().unwrap();
+        assert!(mut_doc.cleanup_namespaces(m_root, top_nsmap, keep_ns_prefixes));
+        let m_xml = mut_doc.to_xml();
+        assert_eq!(
+            c_xml, m_xml,
+            "compact vs mutable cleanup_namespaces mismatch"
+        );
+
+        // Idempotence on mutable.
+        assert!(mut_doc.cleanup_namespaces(m_root, top_nsmap, keep_ns_prefixes));
+        assert_eq!(
+            mut_doc.to_xml(),
+            m_xml,
+            "mutable cleanup_namespaces was not one-pass idempotent"
+        );
+
+        // C14N parity (both inclusive and exclusive).
+        assert_eq!(
+            c14n_bytes(&compact_doc, false),
+            c14n_bytes(&mut_doc, false),
+            "inclusive C14N compact vs mutable mismatch"
+        );
+        assert_eq!(
+            c14n_bytes(&compact_doc, true),
+            c14n_bytes(&mut_doc, true),
+            "exclusive C14N compact vs mutable mismatch"
+        );
+
+        // Round-trip semantic equivalence after reparse.
+        let reparsed = Parser::new()
+            .parse(&c_xml)
+            .unwrap_or_else(|e| panic!("cleaned XML failed to reparse: {e}\n{c_xml}"));
+        let r_root = reparsed.document_element().unwrap();
+        assert_eq!(
+            expanded_semantic_snapshot(&reparsed, r_root),
+            orig_sem,
+            "expanded semantic tree changed after cleanup + reparse:\n{c_xml}"
+        );
+        c_xml
+    }
+
+    #[test]
+    fn cleanup_namespaces_pyff_364_saml_aggregate_compact_and_mutable() {
+        let md = "urn:oasis:names:tc:SAML:2.0:metadata";
+        let ds = "http://www.w3.org/2000/09/xmldsig#";
+        let mdui = "urn:oasis:names:tc:SAML:metadata:ui";
+        let mdattr = "urn:oasis:names:tc:SAML:metadata:attribute";
+        let mdrpi = "urn:oasis:names:tc:SAML:metadata:rpi";
+        let shibmd = "urn:mace:shibboleth:metadata:1.0";
+        let saml = "urn:oasis:names:tc:SAML:2.0:assertion";
+        let xs = "http://www.w3.org/2001/XMLSchema";
+        let xsi = "http://www.w3.org/2001/XMLSchema-instance";
+
+        let src_xml = concat!(
+            r#"<EntitiesDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata">"#,
+            r#"<ns0:EntityDescriptor xmlns:ns0="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ns1="urn:oasis:names:tc:SAML:metadata:rpi" xmlns:ns2="urn:oasis:names:tc:SAML:metadata:ui" xmlns:ns3="http://www.w3.org/2000/09/xmldsig#" xmlns:ns4="urn:mace:shibboleth:metadata:1.0" entityID="https://idp.example.org/idp">"#,
+            r#"<ns0:Extensions><ns1:RegistrationInfo registrationAuthority="https://fed.example.org/"/></ns0:Extensions>"#,
+            r#"<ns0:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">"#,
+            r#"<ns0:Extensions><ns4:Scope regexp="false">example.org</ns4:Scope><ns2:UIInfo><ns2:DisplayName xml:lang="en">Example IdP</ns2:DisplayName></ns2:UIInfo></ns0:Extensions>"#,
+            r#"<ns0:KeyDescriptor use="signing"><ns3:KeyInfo><ns3:KeyName>k</ns3:KeyName></ns3:KeyInfo></ns0:KeyDescriptor>"#,
+            r#"</ns0:IDPSSODescriptor></ns0:EntityDescriptor>"#,
+            r#"<ns0:EntityDescriptor xmlns:ns0="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ns1="urn:oasis:names:tc:SAML:metadata:attribute" xmlns:ns2="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ns3="urn:oasis:names:tc:SAML:metadata:rpi" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" entityID="https://sp.example.org/sp">"#,
+            r#"<ns0:Extensions><ns3:RegistrationInfo registrationAuthority="https://fed.example.org/"/><ns1:EntityAttributes><ns2:Attribute Name="ec"><ns2:AttributeValue xsi:type="xs:string">rs</ns2:AttributeValue></ns2:Attribute></ns1:EntityAttributes></ns0:Extensions>"#,
+            r#"<ns0:ContactPerson xmlns:remd="http://refeds.org/metadata" contactType="other" remd:contactType="sec"><ns0:EmailAddress>mailto:sec@example.org</ns0:EmailAddress></ns0:ContactPerson>"#,
+            r#"</ns0:EntityDescriptor></EntitiesDescriptor>"#
+        );
+        let src = Parser::new().parse(src_xml).unwrap();
+        let entities = src.children(src.document_element().unwrap());
+        assert_eq!(entities.len(), 2);
+
+        // Build aggregate root with pyFF's NS first, followed by entity namespaces
+        // (matching `entitiesdescriptor()` in pyFF).
+        let root_decls = [
+            ("md", md),
+            ("ds", ds),
+            ("mdui", mdui),
+            ("mdattr", mdattr),
+            ("mdrpi", mdrpi),
+            ("shibmd", shibmd),
+            ("saml", saml),
+            ("xs", xs),
+            ("xsi", xsi),
+            ("unused_pyff", "urn:example:unused-pyff"),
+            ("", md),
+            ("ns0", md),
+            ("ns1", mdattr),
+            ("ns2", saml),
+            ("ns3", mdrpi),
+            ("ns4", shibmd),
+        ];
+
+        let mut agg = Document::create_compact_root_element(
+            "EntitiesDescriptor",
+            Some(md),
+            Some("md"),
+            &root_decls,
+        );
+        let agg_root = agg.document_element().unwrap();
+        for &e in &entities {
+            agg.import_subtree_with_ns(&src, e, true, Some(agg_root))
+                .unwrap();
+        }
+        assert!(agg.is_compact());
+        let pre_xml = agg.to_xml();
+        assert!(pre_xml.contains("ns0:EntityDescriptor"));
+
+        assert!(agg.cleanup_namespaces(agg_root, &[], &["xs"]));
+        assert!(agg.is_compact());
+        assert!(compact_tree(&agg).compact_serializable);
+
+        let cleaned = agg.to_xml();
+        assert!(!cleaned.contains("ns0"));
+        assert!(!cleaned.contains("ns1"));
+        assert!(!cleaned.contains("ns2"));
+        assert!(!cleaned.contains("ns3"));
+        assert!(!cleaned.contains("ns4"));
+        assert!(!cleaned.contains("unused_pyff"));
+        assert!(cleaned.starts_with("<md:EntitiesDescriptor "));
+        assert!(cleaned.contains("<md:EntityDescriptor "));
+        assert!(cleaned.contains("<mdrpi:RegistrationInfo "));
+        assert!(cleaned.contains("<mdui:UIInfo>"));
+        assert!(cleaned.contains("<ds:KeyInfo>"));
+        assert!(cleaned.contains("<shibmd:Scope "));
+        assert!(cleaned.contains("<mdattr:EntityAttributes>"));
+        assert!(cleaned.contains("<saml:AttributeValue xsi:type=\"xs:string\">"));
+        // Root keeps xs (via keep_ns_prefixes) and xsi (via xsi:type).
+        let mut root_decls_after: Vec<(&str, &str)> = Vec::new();
+        agg.for_each_ns_decl(agg_root, |p, u| root_decls_after.push((p, u)));
+        assert_eq!(
+            root_decls_after,
+            vec![
+                ("md", md),
+                ("ds", ds),
+                ("mdui", mdui),
+                ("mdattr", mdattr),
+                ("mdrpi", mdrpi),
+                ("shibmd", shibmd),
+                ("saml", saml),
+                ("xs", xs),
+                ("xsi", xsi),
+            ]
+        );
+        // Only ContactPerson below root still declares a namespace (`remd`).
+        assert!(cleaned.contains(r#"<md:ContactPerson xmlns:remd="http://refeds.org/metadata""#));
+
+        // Verify parity against Mutable path on the same pre-cleaned XML.
+        let mut_out = assert_cleanup_parity(&pre_xml, &[], &["xs"]);
+        assert_eq!(cleaned, mut_out);
+    }
+
+    #[test]
+    fn cleanup_namespaces_nested_redundant_and_unused_declarations() {
+        let xml = concat!(
+            r#"<md:EntitiesDescriptor xmlns:md="urn:md" xmlns:ds="urn:ds" xmlns:mdrpi="urn:rpi" xmlns:unused="urn:unused">"#,
+            r#"<md:EntityDescriptor>"#,
+            r#"<md:Extensions xmlns:unused2="urn:u2">"#,
+            r#"<mdrpi:RegistrationInfo xmlns:mdrpi="urn:rpi"/>"#,
+            r#"<x:RegistrationInfo xmlns:x="urn:rpi"/>"#,
+            r#"</md:Extensions>"#,
+            r#"<ds:KeyInfo xmlns:ds="urn:ds"><ds:KeyName>k</ds:KeyName></ds:KeyInfo>"#,
+            r#"<md:ContactPerson xmlns:remd="urn:remd" remd:type="sec"/>"#,
+            r#"</md:EntityDescriptor></md:EntitiesDescriptor>"#
+        );
+        let out = assert_cleanup_parity(xml, &[], &[]);
+        assert_eq!(
+            out,
+            concat!(
+                r#"<md:EntitiesDescriptor xmlns:md="urn:md" xmlns:ds="urn:ds" xmlns:mdrpi="urn:rpi">"#,
+                r#"<md:EntityDescriptor>"#,
+                r#"<md:Extensions>"#,
+                r#"<mdrpi:RegistrationInfo/>"#,
+                r#"<mdrpi:RegistrationInfo/>"#,
+                r#"</md:Extensions>"#,
+                r#"<ds:KeyInfo><ds:KeyName>k</ds:KeyName></ds:KeyInfo>"#,
+                r#"<md:ContactPerson xmlns:remd="urn:remd" remd:type="sec"/>"#,
+                r#"</md:EntityDescriptor></md:EntitiesDescriptor>"#
+            )
+        );
+    }
+
+    #[test]
+    fn cleanup_namespaces_keep_ns_prefixes_qnames_and_shadowing() {
+        // Case 1: keep `xs`, prune genuinely unused `xsd`, drop redundant `xs` on child.
+        let xml1 = concat!(
+            r#"<md:Root xmlns:md="urn:md" xmlns:xs="urn:xs" xmlns:xsd="urn:xs" xmlns:xsi="urn:xsi">"#,
+            r#"<md:Val xmlns:xs="urn:xs" xmlns:xsi="urn:xsi" xsi:type="xs:string">a</md:Val>"#,
+            r#"</md:Root>"#
+        );
+        let out1 = assert_cleanup_parity(xml1, &[], &["xs"]);
+        assert_eq!(
+            out1,
+            r#"<md:Root xmlns:md="urn:md" xmlns:xs="urn:xs" xmlns:xsi="urn:xsi"><md:Val xsi:type="xs:string">a</md:Val></md:Root>"#
+        );
+
+        // Case 2: keep `xsd` on root and `local` on child; prune unused `xs` on root.
+        let xml2 = concat!(
+            r#"<md:Root xmlns:md="urn:md" xmlns:xs="urn:xs" xmlns:xsd="urn:xs" xmlns:xsi="urn:xsi">"#,
+            r#"<md:Val xsi:type="xsd:string">a</md:Val>"#,
+            r#"<md:Val xmlns:local="urn:xs" xsi:type="local:string">b</md:Val>"#,
+            r#"</md:Root>"#
+        );
+        let out2 = assert_cleanup_parity(xml2, &[], &["xsd", "local"]);
+        assert_eq!(
+            out2,
+            concat!(
+                r#"<md:Root xmlns:md="urn:md" xmlns:xsd="urn:xs" xmlns:xsi="urn:xsi">"#,
+                r#"<md:Val xsi:type="xsd:string">a</md:Val>"#,
+                r#"<md:Val xmlns:local="urn:xs" xsi:type="local:string">b</md:Val>"#,
+                r#"</md:Root>"#
+            )
+        );
+
+        // Case 3: kept prefix shadowed with a different URI on descendant.
+        let xml3 = r#"<r xmlns:p="urn:one"><c xmlns:p="urn:two"><v/></c></r>"#;
+        let out3 = assert_cleanup_parity(xml3, &[], &["p"]);
+        assert_eq!(out3, xml3);
+    }
+
+    #[test]
+    fn cleanup_namespaces_prefix_conflicts_and_shadowing() {
+        // Conflicting prefixes across sibling entities consolidated onto root.
+        let xml = concat!(
+            r#"<md:Root xmlns:md="urn:md" xmlns:p="urn:two" xmlns:q="urn:two" xmlns:r="urn:one">"#,
+            r#"<md:E1 xmlns:p="urn:one" xmlns:q="urn:two"><p:One q:attr="1"/><q:Two/></md:E1>"#,
+            r#"<md:E2 xmlns:p="urn:two" xmlns:r="urn:one"><p:Two/><r:One p:attr="2"/></md:E2>"#,
+            r#"</md:Root>"#
+        );
+        let out = assert_cleanup_parity(xml, &[], &[]);
+        assert_eq!(
+            out,
+            concat!(
+                r#"<md:Root xmlns:md="urn:md" xmlns:p="urn:two" xmlns:r="urn:one">"#,
+                r#"<md:E1><r:One p:attr="1"/><p:Two/></md:E1>"#,
+                r#"<md:E2><p:Two/><r:One p:attr="2"/></md:E2>"#,
+                r#"</md:Root>"#
+            )
+        );
+
+        // Inner shadowing of an ancestor prefix must keep the alternate binding
+        // for the shadowed URI inside the inner subtree.
+        let shadow_xml = concat!(
+            r#"<root xmlns:p="urn:one">"#,
+            r#"<p:Before/>"#,
+            r#"<child xmlns:p="urn:three"><p:Three/><a:One xmlns:a="urn:one"/></child>"#,
+            r#"<p:After/>"#,
+            r#"</root>"#
+        );
+        let shadow_out = assert_cleanup_parity(shadow_xml, &[], &[]);
+        assert_eq!(shadow_out, shadow_xml);
+    }
+
+    #[test]
+    fn cleanup_namespaces_default_namespaces_and_undeclaration() {
+        // Local default + prefixed alias below root + `xmlns=""` undeclaration.
+        let xml = concat!(
+            r#"<md:Root xmlns:md="urn:md" xmlns="urn:md">"#,
+            r#"<Entity><Info xmlns="urn:info" xmlns:i="urn:info"><i:Detail kind="x"/><Detail/><bare xmlns=""><child/></bare></Info></Entity>"#,
+            r#"</md:Root>"#
+        );
+        let out = assert_cleanup_parity(xml, &[], &[]);
+        assert_eq!(
+            out,
+            concat!(
+                r#"<md:Root xmlns:md="urn:md">"#,
+                r#"<md:Entity><Info xmlns="urn:info" xmlns:i="urn:info"><i:Detail kind="x"/><Detail/><bare xmlns=""><child/></bare></Info></md:Entity>"#,
+                r#"</md:Root>"#
+            )
+        );
+
+        // Unused non-empty default namespace above `<bare xmlns=""/>`: both
+        // declarations drop in a single pass.
+        let unused_default =
+            r#"<p:root xmlns:p="urn:p" xmlns="urn:unused"><bare xmlns=""/></p:root>"#;
+        let out_unused = assert_cleanup_parity(unused_default, &[], &[]);
+        assert_eq!(out_unused, r#"<p:root xmlns:p="urn:p"><bare/></p:root>"#);
+
+        // Nested default namespaces where middle default is genuinely unused
+        // (middle element is in `urn:p`, not `urn:unused`) while outer default
+        // is active: middle's `xmlns="urn:unused"` drops, `<bare xmlns=""/>`
+        // MUST stay!
+        let nested_default = concat!(
+            r#"<outer xmlns="urn:outer" xmlns:p="urn:p">"#,
+            r#"<p:mid xmlns="urn:unused"><bare xmlns=""/></p:mid>"#,
+            r#"</outer>"#
+        );
+        let out_nested = assert_cleanup_parity(nested_default, &[], &[]);
+        assert_eq!(
+            out_nested,
+            r#"<outer xmlns="urn:outer" xmlns:p="urn:p"><p:mid><bare xmlns=""/></p:mid></outer>"#
+        );
+
+        // Sibling default-namespace index reuse: first sibling's default ns is
+        // used (so `bare1` MUST keep `xmlns=""`), second sibling's default ns is
+        // unused (so `bare2` drops `xmlns=""`).
+        let sibling_reuse = concat!(
+            r#"<r xmlns:p="urn:p">"#,
+            r#"<p:a xmlns="urn:used"><u/><bare1 xmlns=""/></p:a>"#,
+            r#"<p:b xmlns="urn:unused"><bare2 xmlns=""/></p:b>"#,
+            r#"</r>"#
+        );
+        let out_sib = assert_cleanup_parity(sibling_reuse, &[], &[]);
+        assert_eq!(
+            out_sib,
+            concat!(
+                r#"<r xmlns:p="urn:p">"#,
+                r#"<p:a xmlns="urn:used"><u/><bare1 xmlns=""/></p:a>"#,
+                r#"<p:b><bare2/></p:b>"#,
+                r#"</r>"#
+            )
+        );
+
+        // Entity hijacking `md` prefix while root uses default namespace for metadata.
+        let hijack = concat!(
+            r#"<EntitiesDescriptor xmlns="urn:md" xmlns:md="urn:other">"#,
+            r#"<EntityDescriptor xmlns="urn:md" xmlns:md="urn:other"><Extensions><md:Other md:attr="1"/></Extensions></EntityDescriptor>"#,
+            r#"</EntitiesDescriptor>"#
+        );
+        let out_hijack = assert_cleanup_parity(hijack, &[], &[]);
+        assert_eq!(
+            out_hijack,
+            concat!(
+                r#"<EntitiesDescriptor xmlns="urn:md" xmlns:md="urn:other">"#,
+                r#"<EntityDescriptor><Extensions><md:Other md:attr="1"/></Extensions></EntityDescriptor>"#,
+                r#"</EntitiesDescriptor>"#
+            )
+        );
+    }
+
+    #[test]
+    fn cleanup_namespaces_attributes_never_use_default_namespace() {
+        let xml1 = r#"<root xmlns="urn:a" xmlns:a="urn:a" a:k="1"><child xmlns:p="urn:a" p:k="2"/></root>"#;
+        let out1 = assert_cleanup_parity(xml1, &[], &[]);
+        assert_eq!(
+            out1,
+            r#"<root xmlns="urn:a" xmlns:a="urn:a" a:k="1"><child a:k="2"/></root>"#
+        );
+
+        let xml2 = r#"<root xmlns="urn:a"><child xmlns:p="urn:a" p:k="2"/></root>"#;
+        let out2 = assert_cleanup_parity(xml2, &[], &[]);
+        assert_eq!(out2, xml2);
+    }
+
+    #[test]
+    fn cleanup_namespaces_reserved_xml_and_top_nsmap() {
+        // Explicit `xmlns:xml` is pruned while `xml:lang` stays intact.
+        let xml = r#"<r xmlns:xml="http://www.w3.org/XML/1998/namespace" xml:lang="en"><c/></r>"#;
+        let out = assert_cleanup_parity(xml, &[], &[]);
+        assert_eq!(out, r#"<r xml:lang="en"><c/></r>"#);
+
+        // `top_nsmap` hoists and rewrites generated prefix `ns0` -> `a`, ignores
+        // forbidden/invalid bindings, and prunes unused `top_nsmap` entries
+        // unless also listed in `keep_ns_prefixes`.
+        let hoist = r#"<ns0:root xmlns:ns0="urn:a"><ns0:child/></ns0:root>"#;
+        let out_hoist = assert_cleanup_parity(
+            hoist,
+            &[
+                ("a", "urn:a"),
+                ("unused", "urn:unused"),
+                ("keepme", "urn:keep"),
+                ("xmlns", "urn:bad"),
+                ("xml", "urn:bad"),
+                ("bad pfx", "urn:bad"),
+                ("baduri", "http://www.w3.org/2000/xmlns/"),
+            ],
+            &["keepme"],
+        );
+        assert_eq!(
+            out_hoist,
+            r#"<a:root xmlns:a="urn:a" xmlns:keepme="urn:keep"><a:child/></a:root>"#
+        );
+
+        // `top_nsmap` colliding with existing prefix on root must NOT silently
+        // hijack child elements into the new URI.
+        let collide = r#"<root xmlns:a="urn:old"><a:child a:attr="1"/></root>"#;
+        let out_collide = assert_cleanup_parity(collide, &[("a", "urn:new")], &["a"]);
+        assert_eq!(
+            out_collide,
+            r#"<root xmlns:a="urn:new"><ns0:child xmlns:ns0="urn:old" ns0:attr="1"/></root>"#
+        );
+
+        // `top_nsmap` converting prefixed elements into default namespace while
+        // preserving a non-empty prefix for an attribute in the same namespace.
+        let to_default = r#"<p:root xmlns:p="urn:a"><p:child p:k="1"/></p:root>"#;
+        let out_to_default = assert_cleanup_parity(to_default, &[("", "urn:a")], &[]);
+        assert_eq!(
+            out_to_default,
+            r#"<root xmlns="urn:a" xmlns:p="urn:a"><child p:k="1"/></root>"#
+        );
+        let to_default_no_attr = r#"<p:root xmlns:p="urn:a"><p:child/></p:root>"#;
+        let out_to_default_no_attr =
+            assert_cleanup_parity(to_default_no_attr, &[("", "urn:a")], &[]);
+        assert_eq!(
+            out_to_default_no_attr,
+            r#"<root xmlns="urn:a"><child/></root>"#
+        );
+    }
+
+    #[test]
+    fn cleanup_namespaces_preserves_detached_nodes_in_compact_arena() {
+        let src = Parser::new()
+            .parse(r#"<outer xmlns:d="urn:d"><d:detached/></outer>"#)
+            .unwrap();
+        let src_detached = src.first_child(src.document_element().unwrap()).unwrap();
+
+        let mut dst = Parser::new()
+            .parse(r#"<md:Root xmlns:md="urn:md" xmlns:unused="urn:u"><ns0:C xmlns:ns0="urn:md"/></md:Root>"#)
+            .unwrap();
+        let root = dst.document_element().unwrap();
+        // Import a detached subtree into `dst`'s compact arena (`append_to = None`).
+        let detached = dst
+            .import_subtree_with_ns(&src, src_detached, true, None)
+            .unwrap();
+        assert!(dst.is_compact());
+
+        assert!(dst.cleanup_namespaces(root, &[], &[]));
+        assert!(dst.is_compact());
+        assert_eq!(
+            dst.to_xml(),
+            r#"<md:Root xmlns:md="urn:md"><md:C/></md:Root>"#
+        );
+        // Detached node's namespace declaration MUST still be intact!
+        let mut decls = Vec::new();
+        dst.for_each_ns_decl(detached, |p, u| decls.push((p, u)));
+        assert_eq!(decls, vec![("d", "urn:d")]);
+        assert_eq!(
+            dst.node_to_xml(detached),
+            r#"<d:detached xmlns:d="urn:d"/>"#
+        );
+    }
+
+    #[test]
+    fn cleanup_namespaces_preserves_comments_pis_cdata_and_escapes() {
+        let xml = concat!(
+            r#"<md:Root xmlns:md="urn:md" xmlns:unused="urn:u">"#,
+            r#"<!-- a comment -->"#,
+            r#"<?pi target-data?>"#,
+            r#"<ns0:Item xmlns:ns0="urn:md" attr="a&amp;b&lt;&quot;c&quot;">"#,
+            r#"R&amp;D &lt;Smörgåsbord&gt; <![CDATA[<b>bold</b> & ]]>plain"#,
+            r#"</ns0:Item>"#,
+            r#"</md:Root>"#
+        );
+        let out = assert_cleanup_parity(xml, &[], &[]);
+        assert_eq!(
+            out,
+            concat!(
+                r#"<md:Root xmlns:md="urn:md">"#,
+                r#"<!-- a comment -->"#,
+                r#"<?pi target-data?>"#,
+                r#"<md:Item attr="a&amp;b&lt;&quot;c&quot;">"#,
+                r#"R&amp;D &lt;Smörgåsbord&gt; <![CDATA[<b>bold</b> & ]]>plain"#,
+                r#"</md:Item>"#,
+                r#"</md:Root>"#
+            )
+        );
+    }
+
+    #[test]
+    fn cleanup_namespaces_non_root_subtree_preserves_parent_and_siblings() {
+        let xml = concat!(
+            r#"<root xmlns:p="urn:p" xmlns:unused_root="urn:ur">"#,
+            r#"<sib xmlns:keep_sib="urn:ks"><p:s/></sib>"#,
+            r#"<target xmlns:x="urn:p" xmlns:unused_t="urn:ut"><x:child/></target>"#,
+            r#"</root>"#
+        );
+        for use_mutable in [false, true] {
+            let mut doc = Parser::new().parse(xml).unwrap();
+            if use_mutable {
+                doc.ensure_mutable();
+            }
+            let root = doc.document_element().unwrap();
+            let children = doc.children(root);
+            let target = children[1];
+            assert!(doc.cleanup_namespaces(target, &[], &[]));
+            assert_eq!(doc.is_compact(), !use_mutable);
+            assert_eq!(
+                doc.to_xml(),
+                concat!(
+                    r#"<root xmlns:p="urn:p" xmlns:unused_root="urn:ur">"#,
+                    r#"<sib xmlns:keep_sib="urn:ks"><p:s/></sib>"#,
+                    r#"<target><p:child/></target>"#,
+                    r#"</root>"#
+                )
+            );
+            // Verify sibling declarations remain searchable via sorted `ns_decl_ranges`.
+            let mut sib_decls = Vec::new();
+            doc.for_each_ns_decl(children[0], |p, u| sib_decls.push((p, u)));
+            assert_eq!(sib_decls, vec![("keep_sib", "urn:ks")]);
+        }
+    }
+
+    #[test]
+    fn cleanup_namespaces_detached_and_programmatic_missing_declarations() {
+        // Programmatically built elements missing declarations receive valid
+        // local declarations, reusing preferred prefix when free.
+        let mut doc = Document::new();
+        let root = doc.create_element(QName::full("md", "urn:md", "Root"));
+        doc.append_child(doc.root(), root);
+        let child = doc.create_element(QName::full("x", "urn:x", "Child"));
+        doc.element_mut(child)
+            .unwrap()
+            .set_attribute(QName::full("y", "urn:y", "id"), Cow::Borrowed("1"));
+        let bare = doc.create_element(QName::local("bare"));
+        doc.append_child(root, child);
+        doc.append_child(child, bare);
+
+        assert!(doc.cleanup_namespaces(root, &[], &[]));
+        let xml = doc.to_xml();
+        assert_eq!(
+            xml,
+            r#"<md:Root xmlns:md="urn:md"><x:Child xmlns:x="urn:x" xmlns:y="urn:y" y:id="1"><bare/></x:Child></md:Root>"#
+        );
+        let reparsed = Parser::new().parse(&xml).unwrap();
+        assert_eq!(
+            expanded_semantic_snapshot(&reparsed, reparsed.document_element().unwrap()),
+            expanded_semantic_snapshot(&doc, root)
+        );
+
+        // Non-element node returns false.
+        let text = doc.create_text("hello");
+        assert!(!doc.cleanup_namespaces(doc.root(), &[], &[]));
+        assert!(!doc.cleanup_namespaces(text, &[], &[]));
+    }
+
+    #[test]
+    fn cleanup_namespaces_xpath_view_cache_and_compact_attr_edit() {
+        let xml = r#"<md:Root xmlns:md="urn:md" xmlns:u="urn:u"><ns0:Item xmlns:ns0="urn:md" k="1"/></md:Root>"#;
+        let mut doc = Parser::new().parse(xml).unwrap();
+        let root = doc.document_element().unwrap();
+        let item = doc.first_child(root).unwrap();
+
+        // Populate view_cache, edit an attribute in compact storage, and
+        // populate XPath caches before running cleanup_namespaces.
+        assert_eq!(
+            doc.element(item).unwrap().name.prefix.as_deref(),
+            Some("ns0")
+        );
+        doc.set_attribute_compact(item, "k", None, None, "2")
+            .unwrap();
+        doc.prepare_xpath();
+
+        assert!(doc.cleanup_namespaces(root, &[], &[]));
+        assert!(doc.is_compact());
+        // view_cache was invalidated: `element(item)` now reports `md`.
+        assert_eq!(
+            doc.element(item).unwrap().name.prefix.as_deref(),
+            Some("md")
+        );
+        assert_eq!(
+            doc.to_xml(),
+            r#"<md:Root xmlns:md="urn:md"><md:Item k="2"/></md:Root>"#
+        );
+        // XPath works cleanly after cleanup.
+        doc.prepare_xpath();
+        let mut eval = crate::xpath::XPathEvaluator::new();
+        eval.add_namespace("m", "urn:md");
+        let val = eval
+            .evaluate(&doc, doc.root(), "string(/m:Root/m:Item/@k)")
+            .unwrap();
+        assert_eq!(val.to_string_value(&doc), "2");
+    }
+
+    #[test]
+    fn cleanup_namespaces_deep_tree_iterative_no_stack_overflow() {
+        let mut xml = String::from(r#"<md:R xmlns:md="urn:md" xmlns:unused="urn:u">"#);
+        let depth = 400;
+        for _ in 0..depth {
+            xml.push_str(r#"<ns0:E xmlns:ns0="urn:md">"#);
+        }
+        xml.push_str("leaf");
+        for _ in 0..depth {
+            xml.push_str("</ns0:E>");
+        }
+        xml.push_str("</md:R>");
+        let parser = Parser::new().with_max_depth(512);
+        let mut doc = parser.parse(&xml).unwrap();
+        let root = doc.document_element().unwrap();
+        assert!(doc.cleanup_namespaces(root, &[], &[]));
+        assert!(doc.is_compact());
+        let out = doc.to_xml();
+        assert!(!out.contains("ns0"));
+        assert!(!out.contains("unused"));
+        assert!(out.contains("<md:E>leaf</md:E>"));
+    }
+
+    #[test]
+    fn remove_namespace_declaration_basic_and_edges() {
+        let mut doc = Parser::new()
+            .parse(r#"<root xmlns="urn:d" xmlns:a="urn:a" xmlns:b="urn:b"/>"#)
+            .unwrap();
+        let root = doc.document_element().unwrap();
+        assert!(doc.remove_namespace_declaration(root, Some("a")));
+        assert!(!doc.remove_namespace_declaration(root, Some("a")));
+        assert!(!doc.remove_namespace_declaration(root, Some("missing")));
+        assert!(doc.remove_namespace_declaration(root, None));
+        assert!(!doc.remove_namespace_declaration(doc.root(), Some("b")));
+        let mut rem = Vec::new();
+        doc.for_each_ns_decl(root, |p, u| rem.push((p.to_string(), u.to_string())));
+        assert_eq!(rem, vec![("b".to_string(), "urn:b".to_string())]);
+    }
+
+    #[test]
+    fn import_subtree_with_ns_deduplicates_matching_dst_bindings() {
+        let src = Parser::new()
+            .parse(
+                r#"<md:EntitiesDescriptor xmlns:md="urn:md" xmlns:ds="urn:ds" xmlns:x="urn:x1"><md:EntityDescriptor><ds:KeyInfo/><x:Tag/></md:EntityDescriptor></md:EntitiesDescriptor>"#,
+            )
+            .unwrap();
+        let entity = src.first_child(src.document_element().unwrap()).unwrap();
+
+        // Destination already declares `md -> urn:md` and `ds -> urn:ds`, but
+        // binds `x` to a DIFFERENT URI `urn:x2`.
+        let mut dst = Document::create_compact_root_element(
+            "EntitiesDescriptor",
+            Some("urn:md"),
+            Some("md"),
+            &[("md", "urn:md"), ("ds", "urn:ds"), ("x", "urn:x2")],
+        );
+        let dst_root = dst.document_element().unwrap();
+        let imported = dst
+            .import_subtree_with_ns(&src, entity, true, Some(dst_root))
+            .unwrap();
+        assert!(dst.is_compact());
+        let mut decls = Vec::new();
+        dst.for_each_ns_decl(imported, |p, u| decls.push((p, u)));
+        // `md` and `ds` are omitted (already identically in scope on `dst_root`),
+        // while `x -> urn:x1` IS preserved because `dst_root` binds `x -> urn:x2`.
+        assert_eq!(decls, vec![("x", "urn:x1")]);
+
+        // Prepend path behaves identically.
+        let prepended = dst.import_subtree_prepend(&src, entity, dst_root).unwrap();
+        let mut pdecls = Vec::new();
+        dst.for_each_ns_decl(prepended, |p, u| pdecls.push((p, u)));
+        assert_eq!(pdecls, vec![("x", "urn:x1")]);
+
+        // Reparse confirms exact expanded namespaces.
+        let out = dst.to_xml();
+        let reparsed = Parser::new().parse(&out).unwrap();
+        let r_children = reparsed.children(reparsed.document_element().unwrap());
+        assert_eq!(r_children.len(), 2);
+        for &c in &r_children {
+            assert_eq!(
+                expanded_semantic_snapshot(&reparsed, c),
+                expanded_semantic_snapshot(&src, entity)
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_namespaces_pr91_removable_empty_binding_guards_undeclaration() {
+        // PR #91 review comment 4958803113: `<p:a xmlns="">` is removable and
+        // pruned; `<bare xmlns=""/>` must survive because `<outer xmlns="urn:outer">`
+        // survives.
+        let xml = concat!(
+            r#"<outer xmlns="urn:outer" xmlns:p="urn:p">"#,
+            r#"<p:a xmlns=""><p:b xmlns="urn:unused"><bare xmlns=""/></p:b></p:a>"#,
+            r#"</outer>"#
+        );
+        let out = assert_cleanup_parity(xml, &[], &[]);
+        assert_eq!(
+            out,
+            concat!(
+                r#"<outer xmlns="urn:outer" xmlns:p="urn:p">"#,
+                r#"<p:a><p:b><bare xmlns=""/></p:b></p:a>"#,
+                r#"</outer>"#
+            )
+        );
+
+        // When `<p:a xmlns="">` survives due to a following sibling `<bare_after/>`,
+        // `<bare>` drops its now-redundant `xmlns=""`.
+        let surviving_empty = concat!(
+            r#"<outer xmlns="urn:outer" xmlns:p="urn:p">"#,
+            r#"<p:a xmlns=""><p:b xmlns="urn:unused"><bare xmlns=""/></p:b><bare_after/></p:a>"#,
+            r#"</outer>"#
+        );
+        let out_surv = assert_cleanup_parity(surviving_empty, &[], &[]);
+        assert_eq!(
+            out_surv,
+            concat!(
+                r#"<outer xmlns="urn:outer" xmlns:p="urn:p">"#,
+                r#"<p:a xmlns=""><p:b><bare/></p:b><bare_after/></p:a>"#,
+                r#"</outer>"#
+            )
+        );
+
+        // When outer default is also unused, all empty/unused defaults drop in one pass.
+        let all_unused = concat!(
+            r#"<p:outer xmlns:p="urn:p" xmlns="urn:u1">"#,
+            r#"<p:a xmlns=""><p:b xmlns="urn:u2"><bare xmlns=""/></p:b></p:a>"#,
+            r#"</p:outer>"#
+        );
+        let out_all = assert_cleanup_parity(all_unused, &[], &[]);
+        assert_eq!(
+            out_all,
+            r#"<p:outer xmlns:p="urn:p"><p:a><p:b><bare/></p:b></p:a></p:outer>"#
+        );
+
+        // Deeper alternating chain preserves `<bare xmlns=""/>`.
+        let deep_chain = concat!(
+            r#"<outer xmlns="urn:outer" xmlns:p="urn:p">"#,
+            r#"<p:a xmlns=""><p:b xmlns="urn:u1"><p:c xmlns=""><p:d xmlns="urn:u2"><bare xmlns=""/></p:d></p:c></p:b></p:a>"#,
+            r#"</outer>"#
+        );
+        let out_deep = assert_cleanup_parity(deep_chain, &[], &[]);
+        assert_eq!(
+            out_deep,
+            concat!(
+                r#"<outer xmlns="urn:outer" xmlns:p="urn:p">"#,
+                r#"<p:a><p:b><p:c><p:d><bare xmlns=""/></p:d></p:c></p:b></p:a>"#,
+                r#"</outer>"#
+            )
+        );
+
+        // Non-root subtree cleanup under an immutable outer default keeps `<bare xmlns=""/>`.
+        for use_mutable in [false, true] {
+            let mut doc = Parser::new().parse(xml).unwrap();
+            if use_mutable {
+                doc.ensure_mutable();
+            }
+            let p_a = doc.first_child(doc.document_element().unwrap()).unwrap();
+            assert!(doc.cleanup_namespaces(p_a, &[], &[]));
+            if !use_mutable {
+                assert!(doc.is_compact());
+                assert!(compact_tree(&doc).compact_serializable);
+            }
+            assert_eq!(
+                doc.to_xml(),
+                concat!(
+                    r#"<outer xmlns="urn:outer" xmlns:p="urn:p">"#,
+                    r#"<p:a><p:b><bare xmlns=""/></p:b></p:a>"#,
+                    r#"</outer>"#
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_namespaces_pr91_unnamespaced_element_rejects_conflicting_default_top_nsmap() {
+        // PR #91 review comment 4958803168: `<r/>` is unnamespaced, so
+        // `top_nsmap = &[("", "urn:u")]` + `keep_ns_prefixes = &[""]` must NOT
+        // emit duplicate `xmlns="urn:u" xmlns=""` or clear `compact_serializable`.
+        let out = assert_cleanup_parity("<r/>", &[("", "urn:u")], &[""]);
+        assert_eq!(out, "<r/>");
+
+        // Unnamespaced `<r>` with a namespaced child keeps `<r>` unnamespaced
+        // and preserves `<a xmlns="urn:u"/>`.
+        let out_child =
+            assert_cleanup_parity(r#"<r><a xmlns="urn:u"/></r>"#, &[("", "urn:u")], &[""]);
+        assert_eq!(out_child, r#"<r><a xmlns="urn:u"/></r>"#);
+
+        // Non-root unnamespaced `<r>` under an active default namespace gets a
+        // single `xmlns=""` (no duplicate `xmlns`).
+        for use_mutable in [false, true] {
+            let mut doc = Parser::new()
+                .parse(r#"<outer xmlns="urn:outer"><r xmlns=""/></outer>"#)
+                .unwrap();
+            if use_mutable {
+                doc.ensure_mutable();
+            }
+            let r = doc.first_child(doc.document_element().unwrap()).unwrap();
+            assert!(doc.cleanup_namespaces(r, &[("", "urn:u")], &[""]));
+            if !use_mutable {
+                assert!(doc.is_compact());
+                assert!(compact_tree(&doc).compact_serializable);
+            }
+            assert_eq!(
+                doc.to_xml(),
+                r#"<outer xmlns="urn:outer"><r xmlns=""/></outer>"#
+            );
+        }
+
+        // Control: prefixed namespaced root `<p:r>` CAN hold kept `xmlns="urn:u"`
+        // because `<p:r>` itself is prefixed (`p:`), so there is no conflict.
+        let out_prefixed =
+            assert_cleanup_parity(r#"<p:r xmlns:p="urn:p"/>"#, &[("", "urn:u")], &[""]);
+        assert_eq!(out_prefixed, r#"<p:r xmlns="urn:u" xmlns:p="urn:p"/>"#);
+    }
+
+    #[test]
+    fn cleanup_namespaces_pr91_pruned_shadow_consolidates_in_one_call() {
+        // PR #91 review comment 4958803214: pruning an unused shadow `p -> urn:unused`
+        // must immediately consolidate `<q:x xmlns:q="urn:one"/>` to `<p:x/>` in
+        // a single call (one-pass idempotent).
+        let xml =
+            r#"<p:r xmlns:p="urn:one"><c xmlns:p="urn:unused"><q:x xmlns:q="urn:one"/></c></p:r>"#;
+        let out = assert_cleanup_parity(xml, &[], &[]);
+        assert_eq!(out, r#"<p:r xmlns:p="urn:one"><c><p:x/></c></p:r>"#);
+
+        // Multi-level chain of unused shadows consolidates in one call.
+        let chain = concat!(
+            r#"<p:r xmlns:p="urn:one">"#,
+            r#"<a xmlns:p="urn:u1"><b xmlns:p="urn:u2"><q:x xmlns:q="urn:one"/></b></a>"#,
+            r#"</p:r>"#
+        );
+        let out_chain = assert_cleanup_parity(chain, &[], &[]);
+        assert_eq!(
+            out_chain,
+            r#"<p:r xmlns:p="urn:one"><a><b><p:x/></b></a></p:r>"#
+        );
+
+        // Unused default-namespace shadow also consolidates in one call.
+        let def_shadow = concat!(
+            r#"<r xmlns="urn:one">"#,
+            r#"<p:c xmlns:p="urn:p" xmlns="urn:unused"><q:x xmlns:q="urn:one"/></p:c>"#,
+            r#"</r>"#
+        );
+        let out_def = assert_cleanup_parity(def_shadow, &[], &[]);
+        assert_eq!(
+            out_def,
+            r#"<r xmlns="urn:one"><p:c xmlns:p="urn:p"><x/></p:c></r>"#
+        );
+
+        // Control: when the shadow IS used (`<p:y/>`), `<q:x>` must keep `xmlns:q="urn:one"`.
+        let used_shadow = concat!(
+            r#"<p:r xmlns:p="urn:one">"#,
+            r#"<c xmlns:p="urn:two"><p:y/><q:x xmlns:q="urn:one"/></c>"#,
+            r#"</p:r>"#
+        );
+        let out_used = assert_cleanup_parity(used_shadow, &[], &[]);
+        assert_eq!(out_used, used_shadow);
+
+        // Non-root subtree with unused `top_nsmap` shadowing parent's `p`:
+        // consolidates in one call and is idempotent on repeat call.
+        for use_mutable in [false, true] {
+            let mut doc = Parser::new()
+                .parse(r#"<p:parent xmlns:p="urn:one"><child><q:x xmlns:q="urn:one"/></child></p:parent>"#)
+                .unwrap();
+            if use_mutable {
+                doc.ensure_mutable();
+            }
+            let child = doc.first_child(doc.document_element().unwrap()).unwrap();
+            assert!(doc.cleanup_namespaces(child, &[("p", "urn:unused")], &[]));
+            let first = doc.to_xml();
+            assert_eq!(
+                first,
+                r#"<p:parent xmlns:p="urn:one"><child><p:x/></child></p:parent>"#
+            );
+            assert!(doc.cleanup_namespaces(child, &[("p", "urn:unused")], &[]));
+            assert_eq!(doc.to_xml(), first);
+        }
+    }
+
+    #[test]
+    fn cleanup_namespaces_pr91_later_pass_overflow_is_atomic() {
+        // PR #91 review comment 4959308955: if pass 1 prunes an unused shadow
+        // and pass 2 overflows a compact limit (255-byte prefix exposed to an
+        // attribute exceeds ATTR_COLON_NONE = 255), fallback to Mutable must
+        // run against the UNMUTATED original tree and match direct Mutable
+        // cleanup byte-for-byte.
+        let p255 = "p".repeat(255);
+        let xml = format!(
+            r#"<r xmlns:{p}="urn:one" xmlns:u="urn:orig"><{p}:keep/><c xmlns:{p}="urn:unused"><x xmlns:q="urn:one" q:a="1"/></c></r>"#,
+            p = p255
+        );
+        let top = [("u", "urn:override"), ("kept", "urn:kept")];
+        let keep = ["kept"];
+
+        let mut compact_doc = Parser::new().parse(&xml).unwrap();
+        let c_root = compact_doc.document_element().unwrap();
+        assert!(compact_doc.is_compact());
+        assert!(compact_doc.cleanup_namespaces(c_root, &top, &keep));
+        // Pass 2 overflowed compact attribute prefix length and promoted cleanly.
+        assert!(!compact_doc.is_compact());
+
+        let mut mutable_doc = Parser::new().parse(&xml).unwrap();
+        mutable_doc.ensure_mutable();
+        let m_root = mutable_doc.document_element().unwrap();
+        assert!(mutable_doc.cleanup_namespaces(m_root, &top, &keep));
+
+        let c_out = compact_doc.to_xml();
+        let m_out = mutable_doc.to_xml();
+        assert_eq!(c_out, m_out);
+        assert_eq!(
+            c_out,
+            format!(
+                r#"<r xmlns:kept="urn:kept" xmlns:{p}="urn:one"><{p}:keep/><c><x {p}:a="1"/></c></r>"#,
+                p = p255
+            )
+        );
+        let reparsed = Parser::new().parse(&c_out).unwrap();
+        assert_eq!(
+            expanded_semantic_snapshot(&reparsed, reparsed.document_element().unwrap()),
+            expanded_semantic_snapshot(&mutable_doc, m_root)
+        );
+
+        // Non-root subtree where `top_nsmap` itself provides the unused shadow
+        // that pass 1 prunes, exposing outer `p255` on pass 2.
+        let sub_xml = format!(
+            r#"<{p}:outer xmlns:{p}="urn:one"><child><x xmlns:q="urn:one" q:a="1"/></child></{p}:outer>"#,
+            p = p255
+        );
+        let sub_top = [(p255.as_str(), "urn:unused")];
+        let mut c_sub = Parser::new().parse(&sub_xml).unwrap();
+        let c_child = c_sub
+            .first_child(c_sub.document_element().unwrap())
+            .unwrap();
+        assert!(c_sub.cleanup_namespaces(c_child, &sub_top, &[]));
+        assert!(!c_sub.is_compact());
+
+        let mut m_sub = Parser::new().parse(&sub_xml).unwrap();
+        m_sub.ensure_mutable();
+        let m_child = m_sub
+            .first_child(m_sub.document_element().unwrap())
+            .unwrap();
+        assert!(m_sub.cleanup_namespaces(m_child, &sub_top, &[]));
+        assert_eq!(c_sub.to_xml(), m_sub.to_xml());
+        assert_eq!(
+            c_sub.to_xml(),
+            format!(
+                r#"<{p}:outer xmlns:{p}="urn:one"><child><x {p}:a="1"/></child></{p}:outer>"#,
+                p = p255
+            )
+        );
+
+        // Contrast control: 254-byte prefix is just below ATTR_COLON_NONE (255),
+        // so pass 2 succeeds in-place on compact storage without promoting.
+        let p254 = "p".repeat(254);
+        let xml_ok = format!(
+            r#"<r xmlns:{p}="urn:one"><{p}:keep/><c xmlns:{p}="urn:unused"><x xmlns:q="urn:one" q:a="1"/></c></r>"#,
+            p = p254
+        );
+        let out_ok = assert_cleanup_parity(&xml_ok, &[], &[]);
+        assert_eq!(
+            out_ok,
+            format!(
+                r#"<r xmlns:{p}="urn:one"><{p}:keep/><c><x {p}:a="1"/></c></r>"#,
+                p = p254
+            )
+        );
+    }
+
+    #[test]
+    fn cleanup_namespaces_pr91_guarded_undecls_wide_fanout() {
+        // PR #91 review comment 4959309020: wide sibling fan-out of `xmlns=""`
+        // under a default namespace must be O(N), not O(N^2), on both Compact
+        // and Mutable, whether the outer default survives or is pruned.
+        let n = 2000usize;
+        let mut kept_xml = String::with_capacity(n * 24 + 64);
+        kept_xml.push_str(r#"<r xmlns="urn:r">"#);
+        for _ in 0..n {
+            kept_xml.push_str(r#"<bare xmlns=""/>"#);
+        }
+        kept_xml.push_str("</r>");
+
+        let mut dropped_xml = String::with_capacity(n * 24 + 80);
+        dropped_xml.push_str(r#"<p:r xmlns:p="urn:p" xmlns="urn:unused">"#);
+        for _ in 0..n {
+            dropped_xml.push_str(r#"<bare xmlns=""/>"#);
+        }
+        dropped_xml.push_str("</p:r>");
+
+        let out_kept = assert_cleanup_parity(&kept_xml, &[], &[]);
+        assert_eq!(out_kept, kept_xml);
+
+        let out_dropped = assert_cleanup_parity(&dropped_xml, &[], &[]);
+        let mut expected_dropped = String::with_capacity(n * 8 + 40);
+        expected_dropped.push_str(r#"<p:r xmlns:p="urn:p">"#);
+        for _ in 0..n {
+            expected_dropped.push_str("<bare/>");
+        }
+        expected_dropped.push_str("</p:r>");
+        assert_eq!(out_dropped, expected_dropped);
+    }
+
+    #[test]
+    fn cleanup_namespaces_pr91_many_declarations_dedup_and_prune() {
+        // PR #91 review comment 4959309081: collecting/deduplicating many
+        // declarations on a single element and in `top_nsmap` must be O(D).
+        let d = 2000usize;
+        let mut xml = String::with_capacity(d * 32 + 64);
+        xml.push_str("<p0:r");
+        for i in 0..d {
+            xml.push_str(&format!(r#" xmlns:p{i}="urn:u{i}""#));
+        }
+        xml.push_str(r#"><p1999:leaf/></p0:r>"#);
+
+        // `top_nsmap` with many entries including duplicate prefixes (last wins).
+        let top_pairs: Vec<(String, String)> = (0..400)
+            .map(|i| (format!("t{i}"), format!("urn:t{i}")))
+            .chain(std::iter::once((
+                "t0".to_string(),
+                "urn:t0-override".to_string(),
+            )))
+            .collect();
+        let top_refs: Vec<(&str, &str)> = top_pairs
+            .iter()
+            .map(|(p, u)| (p.as_str(), u.as_str()))
+            .collect();
+
+        let out = assert_cleanup_parity(&xml, &top_refs, &["t0"]);
+        assert_eq!(
+            out,
+            r#"<p0:r xmlns:t0="urn:t0-override" xmlns:p0="urn:u0" xmlns:p1999="urn:u1999"><p1999:leaf/></p0:r>"#
+        );
+
+        // Mutable path with duplicate declarations on one element (last wins)
+        // and >4095 distinct URIs (exceeding compact's u16 namespace cap).
+        let mut doc = Document::new();
+        let mut decls: Vec<(Cow<'static, str>, Cow<'static, str>)> = Vec::with_capacity(4502);
+        for i in 0..4500 {
+            decls.push((Cow::Owned(format!("k{i}")), Cow::Owned(format!("urn:m{i}"))));
+        }
+        decls.push((Cow::Borrowed("k0"), Cow::Borrowed("urn:m0-final")));
+        let root = doc.create_element(QName {
+            prefix: Some(Cow::Borrowed("k0")),
+            local_name: Cow::Borrowed("r"),
+            namespace_uri: Some(Cow::Borrowed("urn:m0-final")),
+        });
+        doc.element_mut(root).unwrap().namespace_declarations = decls;
+        doc.append_child(doc.root(), root);
+        assert!(doc.cleanup_namespaces(root, &[], &[]));
+        assert_eq!(doc.to_xml(), r#"<k0:r xmlns:k0="urn:m0-final"/>"#);
+    }
+
+    #[test]
+    fn cleanup_namespaces_pr91_repaired_ancestor_scope() {
+        // PR #91 review comment 4959309146: ancestor scope must reflect
+        // serializer-repaired bindings on ancestors lacking stored declarations.
+        // Build both a non-compact-serializable Compact tree and a Mutable tree
+        // with `<outer xmlns:p="urn:one">`, undeclared `<p:parent>` in `urn:two`,
+        // and `<child xmlns:p="urn:one" type="p:T"/>`.
+        let src = Parser::new()
+            .parse(
+                r#"<wrap xmlns:p="urn:two"><p:parent><child xmlns:p="urn:one" type="p:T"/></p:parent></wrap>"#,
+            )
+            .unwrap();
+        let src_parent = src.first_child(src.document_element().unwrap()).unwrap();
+
+        for use_mutable in [false, true] {
+            let mut doc = Parser::new()
+                .parse(r#"<outer xmlns:p="urn:one"/>"#)
+                .unwrap();
+            let outer = doc.document_element().unwrap();
+            let parent = doc
+                .import_subtree_with_ns(&src, src_parent, false, Some(outer))
+                .unwrap();
+            if use_mutable {
+                doc.ensure_mutable();
+            } else {
+                assert!(doc.is_compact());
+                assert!(!compact_tree(&doc).compact_serializable);
+            }
+            let child = doc.first_child(parent).unwrap();
+            assert!(doc.cleanup_namespaces(child, &[], &["p"]));
+            let out = doc.to_xml();
+            assert_eq!(
+                out,
+                r#"<outer xmlns:p="urn:one"><p:parent xmlns:p="urn:two"><child xmlns:p="urn:one" type="p:T"/></p:parent></outer>"#
+            );
+            let reparsed = Parser::new().parse(&out).unwrap();
+            let r_parent = reparsed
+                .first_child(reparsed.document_element().unwrap())
+                .unwrap();
+            let r_child = reparsed.first_child(r_parent).unwrap();
+            assert_eq!(
+                reparsed
+                    .element(r_parent)
+                    .unwrap()
+                    .name
+                    .namespace_uri
+                    .as_deref(),
+                Some("urn:two")
+            );
+            let mut child_p = None;
+            reparsed.for_each_ns_decl(r_child, |p, u| {
+                if p == "p" {
+                    child_p = Some(u.to_string());
+                }
+            });
+            assert_eq!(child_p.as_deref(), Some("urn:one"));
+        }
+
+        // Descendant `<x:One xmlns:x="urn:one"/>` under repaired `p:parent` in
+        // `urn:two` must NOT be hijacked to `<p:One/>`.
+        let hijack_src = Parser::new()
+            .parse(
+                r#"<wrap xmlns:p="urn:two"><p:parent><child><x:One xmlns:x="urn:one"/></child></p:parent></wrap>"#,
+            )
+            .unwrap();
+        let hijack_parent = hijack_src
+            .first_child(hijack_src.document_element().unwrap())
+            .unwrap();
+        for use_mutable in [false, true] {
+            let mut doc = Parser::new()
+                .parse(r#"<outer xmlns:p="urn:one"/>"#)
+                .unwrap();
+            let outer = doc.document_element().unwrap();
+            let parent = doc
+                .import_subtree_with_ns(&hijack_src, hijack_parent, false, Some(outer))
+                .unwrap();
+            if use_mutable {
+                doc.ensure_mutable();
+            }
+            let child = doc.first_child(parent).unwrap();
+            assert!(doc.cleanup_namespaces(child, &[], &[]));
+            let out = doc.to_xml();
+            assert_eq!(
+                out,
+                r#"<outer xmlns:p="urn:one"><p:parent xmlns:p="urn:two"><child><x:One xmlns:x="urn:one"/></child></p:parent></outer>"#
+            );
+            let reparsed = Parser::new().parse(&out).unwrap();
+            let r_one = reparsed
+                .first_child(
+                    reparsed
+                        .first_child(
+                            reparsed
+                                .first_child(reparsed.document_element().unwrap())
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                reparsed
+                    .element(r_one)
+                    .unwrap()
+                    .name
+                    .namespace_uri
+                    .as_deref(),
+                Some("urn:one")
+            );
+        }
+
+        // Under repaired `p:parent` in `urn:two`:
+        // 1) `<child><p:sub/></child>` reuses `p` cleanly without synthesizing `ns0`.
+        // 2) `<child xmlns:p="urn:two" type="p:T"/>` with `keep_ns_prefixes = &["p"]`
+        //    retains explicit `xmlns:p="urn:two"` on `child` because parent's binding
+        //    is only synthesized (not stored in DOM).
+        let same_uri_src = Parser::new()
+            .parse(
+                r#"<wrap xmlns:p="urn:two"><p:parent><child xmlns:p="urn:two" type="p:T"><p:sub/></child></p:parent></wrap>"#,
+            )
+            .unwrap();
+        let same_uri_parent = same_uri_src
+            .first_child(same_uri_src.document_element().unwrap())
+            .unwrap();
+        for use_mutable in [false, true] {
+            let mut doc = Parser::new().parse("<outer/>").unwrap();
+            let outer = doc.document_element().unwrap();
+            let parent = doc
+                .import_subtree_with_ns(&same_uri_src, same_uri_parent, false, Some(outer))
+                .unwrap();
+            if use_mutable {
+                doc.ensure_mutable();
+            }
+            let child = doc.first_child(parent).unwrap();
+            assert!(doc.cleanup_namespaces(child, &[], &["p"]));
+            assert_eq!(
+                doc.to_xml(),
+                r#"<outer><p:parent xmlns:p="urn:two"><child xmlns:p="urn:two" type="p:T"><p:sub/></child></p:parent></outer>"#
+            );
+            // Without `keep_ns_prefixes`, `<p:sub/>` still reuses `p` (no `ns0`).
+            assert!(doc.cleanup_namespaces(child, &[], &[]));
+            assert_eq!(
+                doc.to_xml(),
+                r#"<outer><p:parent xmlns:p="urn:two"><child type="p:T"><p:sub/></child></p:parent></outer>"#
+            );
+        }
+
+        // Contrast control: when `parent` does NOT rebind `p`, redundant
+        // `xmlns:p="urn:one"` on `child` is still removed.
+        let mut ctrl = Parser::new()
+            .parse(r#"<outer xmlns:p="urn:one"><plain><child xmlns:p="urn:one" type="p:T"/></plain></outer>"#)
+            .unwrap();
+        let plain = ctrl.first_child(ctrl.document_element().unwrap()).unwrap();
+        let ctrl_child = ctrl.first_child(plain).unwrap();
+        assert!(ctrl.cleanup_namespaces(ctrl_child, &[], &["p"]));
+        assert_eq!(
+            ctrl.to_xml(),
+            r#"<outer xmlns:p="urn:one"><plain><child type="p:T"/></plain></outer>"#
+        );
+    }
+
+    #[test]
+    fn import_subtree_with_ns_preserves_ns_under_repaired_ancestor() {
+        // PR #91 review comment 4959309214: `filter_redundant_inherited_ns` must
+        // respect serializer-repaired bindings on destination ancestors.
+        let parent_src = Parser::new()
+            .parse(r#"<wrap xmlns:p="urn:two"><p:parent/></wrap>"#)
+            .unwrap();
+        let parent_src_id = parent_src
+            .first_child(parent_src.document_element().unwrap())
+            .unwrap();
+
+        let child_src = Parser::new()
+            .parse(r#"<wrap xmlns:p="urn:one"><child type="p:T"/></wrap>"#)
+            .unwrap();
+        let child_src_id = child_src
+            .first_child(child_src.document_element().unwrap())
+            .unwrap();
+
+        let child_src_two = Parser::new()
+            .parse(r#"<wrap xmlns:p="urn:two"><child2 type="p:T"/></wrap>"#)
+            .unwrap();
+        let child_src_two_id = child_src_two
+            .first_child(child_src_two.document_element().unwrap())
+            .unwrap();
+
+        for use_mutable in [false, true] {
+            let mut dst = Parser::new()
+                .parse(r#"<outer xmlns:p="urn:one"/>"#)
+                .unwrap();
+            let outer = dst.document_element().unwrap();
+            let parent = dst
+                .import_subtree_with_ns(&parent_src, parent_src_id, false, Some(outer))
+                .unwrap();
+            if use_mutable {
+                dst.ensure_mutable();
+            } else {
+                assert!(dst.is_compact());
+                assert!(!compact_tree(&dst).compact_serializable);
+            }
+
+            // Append path preserves `xmlns:p="urn:one"` because `p:parent`
+            // synthesizes `p -> urn:two`, shadowing `outer`'s `p -> urn:one`.
+            let imported = dst
+                .import_subtree_with_ns(&child_src, child_src_id, true, Some(parent))
+                .unwrap();
+            let mut decls = Vec::new();
+            dst.for_each_ns_decl(imported, |p, u| decls.push((p, u)));
+            assert_eq!(decls, vec![("p", "urn:one")]);
+
+            // Prepend path also preserves `xmlns:p="urn:one"`.
+            let prepended = dst
+                .import_subtree_prepend(&child_src, child_src_id, parent)
+                .unwrap();
+            let mut pdecls = Vec::new();
+            dst.for_each_ns_decl(prepended, |p, u| pdecls.push((p, u)));
+            assert_eq!(pdecls, vec![("p", "urn:one")]);
+
+            // Importing `p -> urn:two` under repaired `p:parent` (unstored
+            // `p -> urn:two`) also keeps `xmlns:p="urn:two"` on the child so
+            // DOM queries and subtree serialization do not lose it.
+            let imported_two = dst
+                .import_subtree_with_ns(&child_src_two, child_src_two_id, true, Some(parent))
+                .unwrap();
+            let mut decls_two = Vec::new();
+            dst.for_each_ns_decl(imported_two, |p, u| decls_two.push((p, u)));
+            assert_eq!(decls_two, vec![("p", "urn:two")]);
+
+            let out = dst.to_xml();
+            assert_eq!(
+                out,
+                r#"<outer xmlns:p="urn:one"><p:parent xmlns:p="urn:two"><child xmlns:p="urn:one" type="p:T"/><child xmlns:p="urn:one" type="p:T"/><child2 xmlns:p="urn:two" type="p:T"/></p:parent></outer>"#
+            );
+            let reparsed = Parser::new().parse(&out).unwrap();
+            let r_parent = reparsed
+                .first_child(reparsed.document_element().unwrap())
+                .unwrap();
+            assert_eq!(
+                reparsed
+                    .element(r_parent)
+                    .unwrap()
+                    .name
+                    .namespace_uri
+                    .as_deref(),
+                Some("urn:two")
+            );
+        }
+
+        // Contrast control: when destination ancestor does NOT rebind `p`,
+        // `xmlns:p="urn:one"` is still deduplicated on both Mutable and Compact.
+        for use_mutable in [false, true] {
+            let mut dst = Parser::new()
+                .parse(r#"<outer xmlns:p="urn:one"><plain/></outer>"#)
+                .unwrap();
+            if use_mutable {
+                dst.ensure_mutable();
+            }
+            let plain = dst.first_child(dst.document_element().unwrap()).unwrap();
+            let imported = dst
+                .import_subtree_with_ns(&child_src, child_src_id, true, Some(plain))
+                .unwrap();
+            let mut decls = Vec::new();
+            dst.for_each_ns_decl(imported, |p, u| decls.push((p, u)));
+            assert!(decls.is_empty());
+        }
+    }
+
+    #[test]
+    fn cleanup_namespaces_pr91_namespace_unaware_compact_mutable_parity() {
+        // PR #91 review comment 4959309280: `Parser::with_namespace_aware(false)`
+        // must behave identically on Compact and Mutable storage instead of
+        // silently ignoring `top_nsmap` / `keep_ns_prefixes` on Compact.
+        type CleanupCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str], &'a str);
+        let cases: &[CleanupCase<'_>] = &[
+            ("<r/>", &[("p", "urn:p")], &["p"], r#"<r xmlns:p="urn:p"/>"#),
+            ("<r/>", &[("p", "urn:p")], &[], "<r/>"),
+            (r#"<r xmlns:unused="urn:u"/>"#, &[], &[], "<r/>"),
+            (
+                r#"<r xmlns:unused="urn:u"/>"#,
+                &[],
+                &["unused"],
+                r#"<r xmlns:unused="urn:u"/>"#,
+            ),
+            (
+                r#"<r a="1"><c/></r>"#,
+                &[("p", "urn:p")],
+                &["p"],
+                r#"<r xmlns:p="urn:p" a="1"><c/></r>"#,
+            ),
+        ];
+        for &(xml, top, keep, expected) in cases {
+            let mut compact_doc = Parser::with_namespace_aware(false).parse(xml).unwrap();
+            let c_root = compact_doc.document_element().unwrap();
+            assert!(compact_doc.cleanup_namespaces(c_root, top, keep));
+
+            let mut mutable_doc = Parser::with_namespace_aware(false).parse(xml).unwrap();
+            mutable_doc.ensure_mutable();
+            let m_root = mutable_doc.document_element().unwrap();
+            assert!(mutable_doc.cleanup_namespaces(m_root, top, keep));
+
+            assert_eq!(compact_doc.to_xml(), mutable_doc.to_xml(), "xml={xml}");
+            assert_eq!(compact_doc.to_xml(), expected, "xml={xml}");
+        }
+    }
+
+    #[test]
+    fn cleanup_namespaces_pr91_shadowed_same_uri_and_cascading_default_chain() {
+        // Adversarial complexity regression #1: N kept prefixes all bound to
+        // `urn:same`, all shadowed on `<mid>` by `urn:other`, followed by M
+        // descendants in `urn:same` (Dancing Links keeps active lookup O(1)).
+        let n_pfx = 200usize;
+        let m_leaves = 400usize;
+        let keep_owned: Vec<String> = (0..n_pfx).map(|i| format!("p{i}")).collect();
+        let keep_refs: Vec<&str> = keep_owned.iter().map(String::as_str).collect();
+        let mut xml = String::from("<r");
+        for i in 0..n_pfx {
+            xml.push_str(&format!(r#" xmlns:p{i}="urn:same""#));
+        }
+        xml.push_str("><mid");
+        for i in 0..n_pfx {
+            xml.push_str(&format!(r#" xmlns:p{i}="urn:other""#));
+        }
+        xml.push('>');
+        for _ in 0..m_leaves {
+            xml.push_str(r#"<x:leaf xmlns:x="urn:same"/>"#);
+        }
+        xml.push_str("</mid><after><x:leaf xmlns:x=\"urn:same\"/></after></r>");
+        let out = assert_cleanup_parity(&xml, &[], &keep_refs);
+        // Inside `<mid>`, all `p0..p199` are shadowed, so `<x:leaf>` keeps `x`.
+        assert!(out.contains(r#"<x:leaf xmlns:x="urn:same"/>"#));
+        // After `</mid>`, Dancing Links restored `p0 -> urn:same`, so `<after>`
+        // consolidates `<x:leaf>` back to `<p0:leaf/>`.
+        assert!(out.ends_with("<after><p0:leaf/></after></r>"));
+
+        // Adversarial complexity regression #2: cascading default + prefixed
+        // shadow chain (`r0 -> m0 -> r1 -> m1 -> a2 -> ... -> aK`) where
+        // pass-2 attribute-URI Euler-tour hint collapses the entire chain in
+        // 2 passes instead of K+1 passes.
+        let k = 30usize;
+        let mut chain = String::from(r#"<r0 xmlns:p0="urn:0""#);
+        for i in 1..=k {
+            chain.push_str(&format!(r#" xmlns:p{i}="urn:{}""#, i * 2));
+        }
+        chain.push('>');
+        for i in 0..=k {
+            chain.push_str(&format!("<p{i}:k{i}/>"));
+        }
+        chain.push_str(r#"<m0 xmlns:p0="urn:unused">"#);
+        for i in 1..=k {
+            let odd = i * 2 - 1;
+            let prev_even = (i - 1) * 2;
+            chain.push_str(&format!(
+                r#"<r{i} xmlns="urn:{odd}"><e{i}/><m{i} xmlns="urn:{prev_even}"><u{i}/><a{i} xmlns:p{i}="urn:{odd}"><p{i}:v{i}/>"#
+            ));
+        }
+        for i in (1..=k).rev() {
+            chain.push_str(&format!("</a{i}></m{i}></r{i}>"));
+        }
+        chain.push_str("</m0></r0>");
+        let out_chain = assert_cleanup_parity(&chain, &[], &[]);
+        // Every intermediate `m_i` and `a_i` shadow was pruned cleanly; `e_i`
+        // and `v_i` stay in `urn:odd` via `r_i`'s default namespace, and `u_i`
+        // consolidated to `p{i-1}:u{i}` via `r0`.
+        assert!(!out_chain.contains("urn:unused"));
+        assert!(out_chain.contains("<v1/>"));
+        assert!(out_chain.contains(&format!("<v{k}/>")));
+        assert!(out_chain.contains("<p0:u1/>"));
+        assert!(out_chain.contains(&format!("<p{}:u{k}/>", k - 1)));
+
+        // Contrast control: when `a1` DOES have an attribute in `urn:1`, its
+        // prefixed `xmlns:p1="urn:1"` MUST survive (attributes cannot use default).
+        let with_attr = concat!(
+            r#"<r0 xmlns:p0="urn:0" xmlns:p1="urn:2"><p0:k0/><p1:k1/>"#,
+            r#"<m0 xmlns:p0="urn:unused">"#,
+            r#"<r1 xmlns="urn:1"><e1/><m1 xmlns="urn:0"><u1/>"#,
+            r#"<a1 xmlns:p1="urn:1" p1:k="1"><p1:v1/></a1>"#,
+            r#"</m1></r1></m0></r0>"#
+        );
+        let out_attr = assert_cleanup_parity(with_attr, &[], &[]);
+        assert_eq!(
+            out_attr,
+            concat!(
+                r#"<r0 xmlns:p0="urn:0" xmlns:p1="urn:2"><p0:k0/><p1:k1/>"#,
+                r#"<m0><r1 xmlns="urn:1"><e1/><p0:m1><p0:u1/>"#,
+                r#"<p0:a1 xmlns:p1="urn:1" p1:k="1"><v1/></p0:a1>"#,
+                r#"</p0:m1></r1></m0></r0>"#
+            )
+        );
+    }
+
+    #[test]
+    fn cleanup_namespaces_pr91_unchanged_top_nsmap_does_not_grow_arena() {
+        // Repeatedly cleaning with an identical `top_nsmap` (or a rejected
+        // conflicting default `top_nsmap` on an unnamespaced root) must be a
+        // true no-op with zero `owned_strings` / `namespaces` growth.
+        let mut doc = Parser::new().parse(r#"<p:r xmlns:p="urn:p"/>"#).unwrap();
+        let root = doc.document_element().unwrap();
+        assert!(doc.cleanup_namespaces(root, &[("p", "urn:p")], &[]));
+        let owned_after_first = compact_tree(&doc).owned_strings.len();
+        let ns_after_first = compact_tree(&doc).namespaces.len();
+        for _ in 0..10 {
+            assert!(doc.cleanup_namespaces(root, &[("p", "urn:p")], &[]));
+            assert!(doc.is_compact());
+            assert_eq!(compact_tree(&doc).owned_strings.len(), owned_after_first);
+            assert_eq!(compact_tree(&doc).namespaces.len(), ns_after_first);
+        }
+        assert_eq!(doc.to_xml(), r#"<p:r xmlns:p="urn:p"/>"#);
+
+        // Same check for an unnamespaced root with conflicting default `top_nsmap`.
+        let mut bare = Parser::new().parse("<r/>").unwrap();
+        let bare_root = bare.document_element().unwrap();
+        let bare_owned_0 = compact_tree(&bare).owned_strings.len();
+        let bare_ns_0 = compact_tree(&bare).namespaces.len();
+        for _ in 0..10 {
+            assert!(bare.cleanup_namespaces(bare_root, &[("", "urn:u")], &[""]));
+            assert!(bare.is_compact());
+            assert_eq!(compact_tree(&bare).owned_strings.len(), bare_owned_0);
+            assert_eq!(compact_tree(&bare).namespaces.len(), bare_ns_0);
+        }
+        assert_eq!(bare.to_xml(), "<r/>");
+
+        // Contrast control: changing the URI or order via `top_nsmap` IS detected.
+        let mut changed = Parser::new()
+            .parse(r#"<p:r xmlns:p="urn:p" xmlns:q="urn:q"><q:c/></p:r>"#)
+            .unwrap();
+        let ch_root = changed.document_element().unwrap();
+        assert!(changed.cleanup_namespaces(ch_root, &[("q", "urn:q")], &[]));
+        assert_eq!(
+            changed.to_xml(),
+            r#"<p:r xmlns:q="urn:q" xmlns:p="urn:p"><q:c/></p:r>"#
+        );
     }
 }

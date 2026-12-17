@@ -76,6 +76,135 @@ const NS_CACHE_MIN_TABLE: usize = 8;
 /// Source of `CompactTree::ns_cache_token` values (0 means "never bound").
 static NEXT_NS_CACHE_TOKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
+/// Returns `true` if `(prefix, uri)` is a valid, non-reserved namespace
+/// declaration that `cleanup_namespaces` may keep or emit (ADR 0017).
+///
+/// Reserved bindings (`xmlns` prefix, `xml` prefix, XML namespace URI, XMLNS
+/// namespace URI) are always filtered out: `xml:` is implicitly bound by the
+/// XML Namespaces specification and never requires an explicit declaration.
+pub(crate) fn is_valid_cleanup_ns_decl(prefix: &str, uri: &str) -> bool {
+    if prefix == "xmlns" || prefix == "xml" {
+        return false;
+    }
+    if uri == XML_NAMESPACE || uri == XMLNS_NAMESPACE {
+        return false;
+    }
+    if !uri.chars().all(crate::writer::is_xml_char) {
+        return false;
+    }
+    if !prefix.is_empty() && (uri.is_empty() || !crate::writer::is_valid_xml_ncname(prefix)) {
+        return false;
+    }
+    true
+}
+
+/// Format `"ns{n}"` into a caller-supplied stack buffer without heap allocation.
+pub(crate) fn format_ns_prefix(mut n: usize, buf: &mut [u8; 24]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    pos -= 2;
+    buf[pos] = b'n';
+    buf[pos + 1] = b's';
+    std::str::from_utf8(&buf[pos..]).expect("ASCII ns prefix")
+}
+
+#[derive(Clone, Copy)]
+enum CleanupPrefixRef {
+    Empty,
+    Input { start: u32, len: u32 },
+    Owned { start: u32, len: u32 },
+    Staged { start: u32, len: u32 },
+}
+
+impl CleanupPrefixRef {
+    #[inline]
+    fn is_empty(self) -> bool {
+        matches!(self, CleanupPrefixRef::Empty)
+    }
+
+    #[inline]
+    fn as_str<'s>(self, input: &'s str, owned: &'s str, staged: &'s str) -> &'s str {
+        match self {
+            CleanupPrefixRef::Empty => "",
+            CleanupPrefixRef::Input { start, len } => {
+                let s = start as usize;
+                &input[s..s + len as usize]
+            }
+            CleanupPrefixRef::Owned { start, len } => {
+                let s = start as usize;
+                &owned[s..s + len as usize]
+            }
+            CleanupPrefixRef::Staged { start, len } => {
+                let s = start as usize;
+                &staged[s..s + len as usize]
+            }
+        }
+    }
+}
+
+struct CleanupStagedDecl {
+    prefix: CleanupPrefixRef,
+    ns_id: u16,
+    dropped: bool,
+    /// Intrusive linked-list pointer for `xmlns=""` entries guarded by the same
+    /// ancestor default-namespace slot (`usize::MAX` = end of list).
+    next_guarded: usize,
+}
+
+struct CleanupElemNameEdit {
+    node_idx: usize,
+    staged_off: u32,
+    name_len: u16,
+    colon_off: u16,
+}
+
+struct CleanupAttrNameEdit {
+    attr_idx: usize,
+    staged_off: u32,
+    name_len: usize,
+    colon_off: u8,
+    ns_id: u16,
+}
+
+struct CompactCleanupPlan {
+    any_changed: bool,
+    pruned_shadow: bool,
+    parent_idx: Option<usize>,
+    is_whole_doc: bool,
+    extra_namespaces: Vec<String>,
+    staged_strings: String,
+    staged_elem_edits: Vec<CleanupElemNameEdit>,
+    staged_attr_edits: Vec<CleanupAttrNameEdit>,
+    staged_decls: Vec<CleanupStagedDecl>,
+    visited_decl_ranges: Vec<(u32, u32, u32)>,
+    visited_ids: crate::fasthash::FastHashSet<u32>,
+}
+
+impl CompactCleanupPlan {
+    fn no_op() -> Self {
+        CompactCleanupPlan {
+            any_changed: false,
+            pruned_shadow: false,
+            parent_idx: None,
+            is_whole_doc: false,
+            extra_namespaces: Vec::new(),
+            staged_strings: String::new(),
+            staged_elem_edits: Vec::new(),
+            staged_attr_edits: Vec::new(),
+            staged_decls: Vec::new(),
+            visited_decl_ranges: Vec::new(),
+            visited_ids: crate::fasthash::FastHashSet::default(),
+        }
+    }
+}
+
 /// A fresh, never reused `ns_cache_token`, or `None` once the counter is
 /// exhausted (tokens are never recycled, so a stale cache can never be
 /// mistaken for a bound one).
@@ -2809,6 +2938,1376 @@ impl<'a> CompactTree<'a> {
         // Clear any stale view_cache since `nodes.len()` grew.
         self.view_cache = OnceLock::new();
         Some(dst_base)
+    }
+
+    /// Clean up unused and redundant namespace declarations in the subtree
+    /// rooted at `root_idx`, consolidating descendant prefixes to in-scope
+    /// ancestor declarations and optional `top_nsmap` bindings.
+    ///
+    /// Operates directly on the compact arena without promoting to `Mutable`.
+    /// All mutations across all passes are staged and validated against compact
+    /// arena bounds before committing to `self`, so returning `None` leaves
+    /// `self` completely untouched and allows the caller to promote to
+    /// `Mutable` and retry with the original arguments.
+    pub(crate) fn cleanup_namespaces(
+        &mut self,
+        root_idx: usize,
+        input: &str,
+        top_nsmap: &[(&str, &str)],
+        keep_ns_prefixes: &[&str],
+        effective_ancestors: Option<&[(String, String, bool)]>,
+    ) -> Option<bool> {
+        let plan = self.plan_cleanup_pass(
+            root_idx,
+            input,
+            top_nsmap,
+            keep_ns_prefixes,
+            effective_ancestors,
+            false,
+        )?;
+        if !plan.pruned_shadow {
+            let changed = plan.any_changed;
+            if changed {
+                self.commit_cleanup_plan(root_idx, input, plan);
+            }
+            return Some(changed);
+        }
+        // Multi-pass path (rare: an unused declaration shadowed an active outer
+        // binding and was pruned). Apply all passes to a scratch clone so any
+        // later-pass compact bound overflow returns `None` with `self` untouched.
+        let mut working = self.clone();
+        let mut any_changed = plan.any_changed;
+        if plan.any_changed {
+            working.commit_cleanup_plan(root_idx, input, plan);
+        }
+        loop {
+            let next = working.plan_cleanup_pass(
+                root_idx,
+                input,
+                &[],
+                keep_ns_prefixes,
+                effective_ancestors,
+                true,
+            )?;
+            let changed = next.any_changed;
+            let more = next.pruned_shadow;
+            any_changed |= changed;
+            if changed {
+                working.commit_cleanup_plan(root_idx, input, next);
+            }
+            if !more {
+                *self = working;
+                return Some(any_changed);
+            }
+        }
+    }
+
+    fn plan_cleanup_pass(
+        &self,
+        root_idx: usize,
+        input: &str,
+        top_nsmap: &[(&str, &str)],
+        keep_ns_prefixes: &[&str],
+        effective_ancestors: Option<&[(String, String, bool)]>,
+        use_attr_hint: bool,
+    ) -> Option<CompactCleanupPlan> {
+        if root_idx >= self.tree_node_len as usize || self.nodes[root_idx].kind != KIND_ELEMENT {
+            return Some(CompactCleanupPlan::no_op());
+        }
+        // Delegate namespace-unaware documents to the Mutable path so requested
+        // `top_nsmap` / `keep_ns_prefixes` bindings behave identically across
+        // compact and mutable storage.
+        if !self.namespace_aware {
+            return None;
+        }
+
+        struct ScopeEntry {
+            prefix: CleanupPrefixRef,
+            prefix_id: u32,
+            ns_id: u16,
+            owner_depth: u32,
+            used: bool,
+            is_synthesized: bool,
+            prev_same_prefix: Option<usize>,
+            guards_default: Option<usize>,
+            guarded_head: usize,
+            guarded_tail: usize,
+            prev_in_ns: usize,
+            next_in_ns: usize,
+        }
+
+        enum WalkStep {
+            Enter { node_idx: usize, depth: u32 },
+            Exit { node_idx: usize, scope_mark: usize },
+        }
+
+        // Prefix string interner local to this cleanup pass (`0` is always `""`).
+        let mut prefix_to_id: crate::fasthash::FastHashMap<String, u32> =
+            crate::fasthash::FastHashMap::default();
+        prefix_to_id.insert(String::new(), 0);
+        let mut prefix_to_top: Vec<Option<usize>> = vec![None];
+        let mut kept_prefix_flags: Vec<bool> = vec![false];
+        let mut cand_slot: Vec<u32> = vec![u32::MAX];
+        let mut top_prefix_flags: Vec<bool> = vec![false];
+
+        let intern_prefix = |pfx: &str,
+                             prefix_to_id: &mut crate::fasthash::FastHashMap<String, u32>,
+                             prefix_to_top: &mut Vec<Option<usize>>,
+                             kept_prefix_flags: &mut Vec<bool>,
+                             cand_slot: &mut Vec<u32>,
+                             top_prefix_flags: &mut Vec<bool>|
+         -> u32 {
+            if pfx.is_empty() {
+                return 0;
+            }
+            if let Some(&id) = prefix_to_id.get(pfx) {
+                return id;
+            }
+            let id = prefix_to_top.len() as u32;
+            prefix_to_id.insert(pfx.to_string(), id);
+            prefix_to_top.push(None);
+            kept_prefix_flags.push(false);
+            cand_slot.push(u32::MAX);
+            top_prefix_flags.push(false);
+            id
+        };
+
+        for &kp in keep_ns_prefixes {
+            let pid = intern_prefix(
+                kp,
+                &mut prefix_to_id,
+                &mut prefix_to_top,
+                &mut kept_prefix_flags,
+                &mut cand_slot,
+                &mut top_prefix_flags,
+            );
+            kept_prefix_flags[pid as usize] = true;
+        }
+
+        // Namespace URI interner (borrows `self.namespaces`, stages any new URIs
+        // introduced by `top_nsmap` or repaired ancestors so `self` stays
+        // untouched on overflow).
+        let base_ns_len = self.namespaces.len();
+        let mut extra_namespaces: Vec<String> = Vec::new();
+        let mut ns_uri_map: crate::fasthash::FastHashMap<String, u16> =
+            crate::fasthash::FastHashMap::default();
+        let mut xml_ns_id: Option<u16> = None;
+        let mut xmlns_ns_id: Option<u16> = None;
+        for (i, u) in self.namespaces.iter().enumerate() {
+            let s = u.as_ref();
+            ns_uri_map.insert(s.to_string(), i as u16);
+            if s == XML_NAMESPACE {
+                xml_ns_id = Some(i as u16);
+            } else if s == XMLNS_NAMESPACE {
+                xmlns_ns_id = Some(i as u16);
+            }
+        }
+        let mut ns_active: Vec<(usize, usize)> = vec![(usize::MAX, usize::MAX); base_ns_len];
+
+        let intern_ns_uri = |uri: &str,
+                             ns_uri_map: &mut crate::fasthash::FastHashMap<String, u16>,
+                             extra_namespaces: &mut Vec<String>,
+                             ns_active: &mut Vec<(usize, usize)>|
+         -> Option<u16> {
+            if uri.is_empty() {
+                return Some(NS_NONE);
+            }
+            if let Some(&existing) = ns_uri_map.get(uri) {
+                return Some(existing);
+            }
+            let next_id = base_ns_len + extra_namespaces.len();
+            if next_id >= NS_NONE as usize {
+                return None;
+            }
+            let id = next_id as u16;
+            extra_namespaces.push(uri.to_string());
+            ns_uri_map.insert(uri.to_string(), id);
+            ns_active.push((usize::MAX, usize::MAX));
+            Some(id)
+        };
+
+        let compact_decl_prefix_ref = |d: CompactNsDecl| -> CleanupPrefixRef {
+            if d.prefix_len == 0 {
+                CleanupPrefixRef::Empty
+            } else if (d.prefix_start & NS_PREFIX_OWNED_BIT) == 0 {
+                CleanupPrefixRef::Input {
+                    start: d.prefix_start,
+                    len: d.prefix_len,
+                }
+            } else {
+                CleanupPrefixRef::Owned {
+                    start: d.prefix_start & !NS_PREFIX_OWNED_BIT,
+                    len: d.prefix_len,
+                }
+            }
+        };
+
+        let synthesize_compact_prefix =
+            |preferred: &str,
+             staged_strings: &mut String,
+             gen_counter: &mut usize,
+             prefix_to_id: &mut crate::fasthash::FastHashMap<String, u32>,
+             prefix_to_top: &mut Vec<Option<usize>>,
+             kept_prefix_flags: &mut Vec<bool>,
+             cand_slot: &mut Vec<u32>,
+             top_prefix_flags: &mut Vec<bool>|
+             -> (CleanupPrefixRef, u32) {
+                if !preferred.is_empty()
+                    && preferred != "xml"
+                    && preferred != "xmlns"
+                    && crate::writer::is_valid_xml_ncname(preferred)
+                {
+                    let pid_opt = prefix_to_id.get(preferred).copied();
+                    let is_free = pid_opt.is_none_or(|pid| prefix_to_top[pid as usize].is_none());
+                    if is_free {
+                        let pid = pid_opt.unwrap_or_else(|| {
+                            let id = prefix_to_top.len() as u32;
+                            prefix_to_id.insert(preferred.to_string(), id);
+                            prefix_to_top.push(None);
+                            kept_prefix_flags.push(false);
+                            cand_slot.push(u32::MAX);
+                            top_prefix_flags.push(false);
+                            id
+                        });
+                        let start = staged_strings.len();
+                        staged_strings.push_str(preferred);
+                        return (
+                            CleanupPrefixRef::Staged {
+                                start: start as u32,
+                                len: preferred.len() as u32,
+                            },
+                            pid,
+                        );
+                    }
+                }
+                let mut buf = [0u8; 24];
+                loop {
+                    let cand = format_ns_prefix(*gen_counter, &mut buf);
+                    *gen_counter += 1;
+                    let pid_opt = prefix_to_id.get(cand).copied();
+                    let is_free = pid_opt.is_none_or(|pid| {
+                        prefix_to_top[pid as usize].is_none() && !kept_prefix_flags[pid as usize]
+                    });
+                    if is_free {
+                        let pid = pid_opt.unwrap_or_else(|| {
+                            let id = prefix_to_top.len() as u32;
+                            prefix_to_id.insert(cand.to_string(), id);
+                            prefix_to_top.push(None);
+                            kept_prefix_flags.push(false);
+                            cand_slot.push(u32::MAX);
+                            top_prefix_flags.push(false);
+                            id
+                        });
+                        let start = staged_strings.len();
+                        staged_strings.push_str(cand);
+                        return (
+                            CleanupPrefixRef::Staged {
+                                start: start as u32,
+                                len: cand.len() as u32,
+                            },
+                            pid,
+                        );
+                    }
+                }
+            };
+
+        let owned = self.owned_strings.as_str();
+        let edit_str = self.edit_str();
+        let mut staged_strings = String::new();
+        let mut staged_elem_edits: Vec<CleanupElemNameEdit> = Vec::new();
+        let mut staged_attr_edits: Vec<CleanupAttrNameEdit> = Vec::new();
+        let mut staged_decls: Vec<CleanupStagedDecl> = Vec::new();
+        let mut visited_decl_ranges: Vec<(u32, u32, u32)> = Vec::new();
+        let mut decls_changed = false;
+        let mut pruned_shadow = false;
+
+        let mut scope_stack: Vec<ScopeEntry> = Vec::with_capacity(16);
+
+        let push_scope = |scope_stack: &mut Vec<ScopeEntry>,
+                          prefix_to_top: &mut [Option<usize>],
+                          ns_active: &mut [(usize, usize)],
+                          prefix: CleanupPrefixRef,
+                          prefix_id: u32,
+                          ns_id: u16,
+                          owner_depth: u32,
+                          used: bool,
+                          guards_default: Option<usize>,
+                          is_synthesized: bool|
+         -> usize {
+            let idx = scope_stack.len();
+            let prev = prefix_to_top[prefix_id as usize];
+            prefix_to_top[prefix_id as usize] = Some(idx);
+            // Unlink any shadowed binding from `ns_active` (Dancing Links) so
+            // `ns_active[ns]` holds only active bindings in outermost-first order.
+            if let Some(prev_idx) = prev {
+                let pns = scope_stack[prev_idx].ns_id;
+                if pns != NS_NONE {
+                    let pl = scope_stack[prev_idx].prev_in_ns;
+                    let pr = scope_stack[prev_idx].next_in_ns;
+                    if pl == usize::MAX {
+                        ns_active[pns as usize].0 = pr;
+                    } else {
+                        scope_stack[pl].next_in_ns = pr;
+                    }
+                    if pr == usize::MAX {
+                        ns_active[pns as usize].1 = pl;
+                    } else {
+                        scope_stack[pr].prev_in_ns = pl;
+                    }
+                }
+            }
+            let prev_in_ns = if ns_id != NS_NONE {
+                let (head, tail) = ns_active[ns_id as usize];
+                if head == usize::MAX {
+                    ns_active[ns_id as usize] = (idx, idx);
+                    usize::MAX
+                } else {
+                    scope_stack[tail].next_in_ns = idx;
+                    ns_active[ns_id as usize].1 = idx;
+                    tail
+                }
+            } else {
+                usize::MAX
+            };
+            scope_stack.push(ScopeEntry {
+                prefix,
+                prefix_id,
+                ns_id,
+                owner_depth,
+                used,
+                is_synthesized,
+                prev_same_prefix: prev,
+                guards_default,
+                guarded_head: usize::MAX,
+                guarded_tail: usize::MAX,
+                prev_in_ns,
+                next_in_ns: usize::MAX,
+            });
+            idx
+        };
+
+        let active_elem_binding = |ns_id: u16, ns_active: &[(usize, usize)]| -> Option<usize> {
+            if ns_id == NS_NONE {
+                return None;
+            }
+            let head = ns_active[ns_id as usize].0;
+            if head == usize::MAX {
+                None
+            } else {
+                Some(head)
+            }
+        };
+
+        let active_attr_binding = |ns_id: u16,
+                                   ns_active: &[(usize, usize)],
+                                   scope_stack: &[ScopeEntry]|
+         -> Option<usize> {
+            if ns_id == NS_NONE {
+                return None;
+            }
+            let head = ns_active[ns_id as usize].0;
+            if head == usize::MAX {
+                return None;
+            }
+            if !scope_stack[head].prefix.is_empty() {
+                return Some(head);
+            }
+            // At most one unshadowed default binding (`prefix_id == 0`) can
+            // exist in `ns_active[ns_id]`, so `next_in_ns` is guaranteed
+            // prefixed when present.
+            let next = scope_stack[head].next_in_ns;
+            if next == usize::MAX {
+                None
+            } else {
+                Some(next)
+            }
+        };
+
+        // Pre-intern URIs and prefixes from `top_nsmap` in O(T) using
+        // `cand_slot` for O(1) duplicate-prefix deduplication (last wins).
+        let mut resolved_top: Vec<(&str, u32, u16)> = Vec::with_capacity(top_nsmap.len());
+        for &(pfx, uri) in top_nsmap {
+            if !is_valid_cleanup_ns_decl(pfx, uri) {
+                continue;
+            }
+            let ns_id = intern_ns_uri(uri, &mut ns_uri_map, &mut extra_namespaces, &mut ns_active)?;
+            let pfx_id = intern_prefix(
+                pfx,
+                &mut prefix_to_id,
+                &mut prefix_to_top,
+                &mut kept_prefix_flags,
+                &mut cand_slot,
+                &mut top_prefix_flags,
+            );
+            let slot = cand_slot[pfx_id as usize];
+            if slot != u32::MAX {
+                resolved_top[slot as usize].2 = ns_id;
+            } else {
+                cand_slot[pfx_id as usize] = resolved_top.len() as u32;
+                resolved_top.push((pfx, pfx_id, ns_id));
+                top_prefix_flags[pfx_id as usize] = true;
+            }
+        }
+        for &(_, pfx_id, _) in &resolved_top {
+            cand_slot[pfx_id as usize] = u32::MAX;
+        }
+
+        // Seed ancestor scope above `root_idx` (outermost-first).
+        let parent_idx = {
+            let p = self.nodes[root_idx].parent;
+            if p != IDX_NONE && self.nodes[p as usize].kind == KIND_ELEMENT {
+                Some(p as usize)
+            } else {
+                None
+            }
+        };
+        if let Some(anc_decls) = effective_ancestors {
+            for (pfx_str, uri_str, is_synthesized) in anc_decls {
+                if !is_valid_cleanup_ns_decl(pfx_str, uri_str) {
+                    continue;
+                }
+                let ns_id = intern_ns_uri(
+                    uri_str,
+                    &mut ns_uri_map,
+                    &mut extra_namespaces,
+                    &mut ns_active,
+                )?;
+                let pfx_id = intern_prefix(
+                    pfx_str,
+                    &mut prefix_to_id,
+                    &mut prefix_to_top,
+                    &mut kept_prefix_flags,
+                    &mut cand_slot,
+                    &mut top_prefix_flags,
+                );
+                let pfx_ref = if pfx_str.is_empty() {
+                    CleanupPrefixRef::Empty
+                } else {
+                    let start = staged_strings.len();
+                    staged_strings.push_str(pfx_str);
+                    CleanupPrefixRef::Staged {
+                        start: start as u32,
+                        len: pfx_str.len() as u32,
+                    }
+                };
+                push_scope(
+                    &mut scope_stack,
+                    &mut prefix_to_top,
+                    &mut ns_active,
+                    pfx_ref,
+                    pfx_id,
+                    ns_id,
+                    0,
+                    true,
+                    None,
+                    *is_synthesized,
+                );
+            }
+        } else if let Some(pid) = parent_idx {
+            let mut ancestors: Vec<usize> = Vec::new();
+            let mut cur = pid;
+            while cur < self.nodes.len() && self.nodes[cur].kind == KIND_ELEMENT {
+                ancestors.push(cur);
+                let p = self.nodes[cur].parent;
+                if p == IDX_NONE {
+                    break;
+                }
+                cur = p as usize;
+            }
+            for &anc in ancestors.iter().rev() {
+                let an = self.nodes[anc];
+                if (an.flags & FLAG_HAS_NS_DECLS) == 0 {
+                    continue;
+                }
+                for &d in self.elem_ns_decls(anc as u32, an) {
+                    let pfx_ref = compact_decl_prefix_ref(d);
+                    let pfx_str = pfx_ref.as_str(input, owned, &staged_strings);
+                    let uri_str = if d.ns_id == NS_NONE {
+                        ""
+                    } else {
+                        self.namespaces[d.ns_id as usize].as_ref()
+                    };
+                    if !is_valid_cleanup_ns_decl(pfx_str, uri_str) {
+                        continue;
+                    }
+                    let pfx_id = intern_prefix(
+                        pfx_str,
+                        &mut prefix_to_id,
+                        &mut prefix_to_top,
+                        &mut kept_prefix_flags,
+                        &mut cand_slot,
+                        &mut top_prefix_flags,
+                    );
+                    push_scope(
+                        &mut scope_stack,
+                        &mut prefix_to_top,
+                        &mut ns_active,
+                        pfx_ref,
+                        pfx_id,
+                        d.ns_id,
+                        0,
+                        true,
+                        None,
+                        false,
+                    );
+                }
+            }
+        }
+
+        // Determine if `root_idx` is the sole element subtree of this document
+        // (including no detached elements sitting elsewhere in the arena) so we
+        // can skip tracking a visited-ID set when rebuilding `ns_decl_ranges`.
+        let is_whole_doc = self.preorder_contiguous
+            && root_idx == 1
+            && self.nodes[1].parent == 0
+            && self.subtree_end(1) == Some(self.tree_node_len as usize);
+        let mut visited_ids: crate::fasthash::FastHashSet<u32> =
+            crate::fasthash::FastHashSet::default();
+
+        // On follow-up passes (`use_attr_hint`), precompute DFS intervals and
+        // per-namespace attribute positions in O(subtree) so prefixed
+        // declarations under an ancestor default namespace are skipped up front
+        // when no attribute in the subtree uses that URI (preventing cascading
+        // multi-pass chains).
+        let mut attr_node_span: crate::fasthash::FastHashMap<usize, (u32, u32)> =
+            crate::fasthash::FastHashMap::default();
+        let mut attr_ns_tins: Vec<Vec<u32>> = Vec::new();
+        if use_attr_hint {
+            attr_ns_tins.resize_with(base_ns_len + extra_namespaces.len(), Vec::new);
+            let mut dfs: Vec<(usize, bool)> = vec![(root_idx, false)];
+            let mut ch_tmp: Vec<usize> = Vec::new();
+            let mut timer: u32 = 0;
+            while let Some((nid, exiting)) = dfs.pop() {
+                if exiting {
+                    if let Some(span) = attr_node_span.get_mut(&nid) {
+                        span.1 = timer;
+                    }
+                    continue;
+                }
+                let node = self.nodes[nid];
+                if node.kind != KIND_ELEMENT {
+                    continue;
+                }
+                let tin = timer;
+                timer += 1;
+                attr_node_span.insert(nid, (tin, tin));
+                let astart = node.elem_attr_start();
+                let alen = node.elem_attr_len();
+                for ai in astart..astart + alen {
+                    let a_ns = self.attrs[ai].ns_id();
+                    if a_ns != NS_NONE && xml_ns_id != Some(a_ns) && xmlns_ns_id != Some(a_ns) {
+                        let list = &mut attr_ns_tins[a_ns as usize];
+                        if list.last().copied() != Some(tin) {
+                            list.push(tin);
+                        }
+                    }
+                }
+                dfs.push((nid, true));
+                ch_tmp.clear();
+                let mut c = node.first_child;
+                while c != IDX_NONE {
+                    let ci = c as usize;
+                    if self.nodes[ci].kind == KIND_ELEMENT {
+                        ch_tmp.push(ci);
+                    }
+                    c = self.nodes[ci].next_sibling;
+                }
+                for &ci in ch_tmp.iter().rev() {
+                    dfs.push((ci, false));
+                }
+            }
+        }
+
+        // Scratch buffers reused per element to avoid per-node allocations.
+        let mut candidates: Vec<(CleanupPrefixRef, u32, u16)> = Vec::new();
+        let mut children_buf: Vec<usize> = Vec::new();
+        let mut stack: Vec<WalkStep> = Vec::with_capacity(32);
+        stack.push(WalkStep::Enter {
+            node_idx: root_idx,
+            depth: 1,
+        });
+
+        let mut gen_counter: usize = 0;
+
+        while let Some(step) = stack.pop() {
+            match step {
+                WalkStep::Exit {
+                    node_idx,
+                    scope_mark,
+                } => {
+                    let decl_start = staged_decls.len() as u32;
+                    for idx in scope_mark..scope_stack.len() {
+                        let entry_used = scope_stack[idx].used;
+                        let entry_prefix = scope_stack[idx].prefix;
+                        let entry_ns_id = scope_stack[idx].ns_id;
+                        let prev_same_prefix = scope_stack[idx].prev_same_prefix;
+                        let entry_guards_default = scope_stack[idx].guards_default;
+                        let g_head = scope_stack[idx].guarded_head;
+                        let g_tail = scope_stack[idx].guarded_tail;
+                        scope_stack[idx].guarded_head = usize::MAX;
+                        scope_stack[idx].guarded_tail = usize::MAX;
+
+                        if !entry_used
+                            && prev_same_prefix.is_some_and(|p| scope_stack[p].ns_id != NS_NONE)
+                        {
+                            // Pruning an unused declaration that shadowed an
+                            // active outer binding can expose that binding for
+                            // descendant consolidation on a follow-up pass.
+                            pruned_shadow = true;
+                        }
+                        if entry_prefix.is_empty() && g_head != usize::MAX {
+                            let is_empty_binding = entry_ns_id == NS_NONE;
+                            if entry_used {
+                                if is_empty_binding {
+                                    let mut cur = g_head;
+                                    while cur != usize::MAX {
+                                        staged_decls[cur].dropped = true;
+                                        cur = staged_decls[cur].next_guarded;
+                                    }
+                                    decls_changed = true;
+                                }
+                            } else {
+                                match prev_same_prefix {
+                                    Some(outer_idx) if scope_stack[outer_idx].owner_depth > 0 => {
+                                        if scope_stack[outer_idx].guarded_head == usize::MAX {
+                                            scope_stack[outer_idx].guarded_head = g_head;
+                                            scope_stack[outer_idx].guarded_tail = g_tail;
+                                        } else {
+                                            let otail = scope_stack[outer_idx].guarded_tail;
+                                            staged_decls[otail].next_guarded = g_head;
+                                            scope_stack[outer_idx].guarded_tail = g_tail;
+                                        }
+                                    }
+                                    Some(outer_idx) if scope_stack[outer_idx].ns_id != NS_NONE => {}
+                                    _ => {
+                                        let mut cur = g_head;
+                                        while cur != usize::MAX {
+                                            staged_decls[cur].dropped = true;
+                                            cur = staged_decls[cur].next_guarded;
+                                        }
+                                        decls_changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if entry_used {
+                            let staged_pos = staged_decls.len();
+                            staged_decls.push(CleanupStagedDecl {
+                                prefix: entry_prefix,
+                                ns_id: entry_ns_id,
+                                dropped: false,
+                                next_guarded: usize::MAX,
+                            });
+                            if let Some(guarded_idx) = entry_guards_default {
+                                if scope_stack[guarded_idx].guarded_head == usize::MAX {
+                                    scope_stack[guarded_idx].guarded_head = staged_pos;
+                                    scope_stack[guarded_idx].guarded_tail = staged_pos;
+                                } else {
+                                    let tail = scope_stack[guarded_idx].guarded_tail;
+                                    staged_decls[tail].next_guarded = staged_pos;
+                                    scope_stack[guarded_idx].guarded_tail = staged_pos;
+                                }
+                            }
+                        }
+                    }
+                    let decl_len = staged_decls.len() as u32 - decl_start;
+
+                    // Detect whether this element's kept declarations differ
+                    // from its original declarations.
+                    if !decls_changed {
+                        let orig = self.elem_ns_decls(node_idx as u32, self.nodes[node_idx]);
+                        if orig.len() != decl_len as usize {
+                            decls_changed = true;
+                        } else {
+                            for (o, s) in orig.iter().zip(
+                                &staged_decls
+                                    [decl_start as usize..decl_start as usize + decl_len as usize],
+                            ) {
+                                if o.ns_id != s.ns_id
+                                    || o.prefix_in(input, owned)
+                                        != s.prefix.as_str(input, owned, &staged_strings)
+                                {
+                                    decls_changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if decl_len > 0 {
+                        visited_decl_ranges.push((node_idx as u32, decl_start, decl_len));
+                    }
+
+                    // Pop scope entries in LIFO order to restore `prefix_to_top`
+                    // and Dancing Links `ns_active`.
+                    while scope_stack.len() > scope_mark {
+                        let entry = scope_stack.pop().expect("scope_stack.len() > scope_mark");
+                        prefix_to_top[entry.prefix_id as usize] = entry.prev_same_prefix;
+                        if entry.ns_id != NS_NONE {
+                            let pl = entry.prev_in_ns;
+                            let pr = entry.next_in_ns;
+                            if pl == usize::MAX {
+                                ns_active[entry.ns_id as usize].0 = pr;
+                            } else {
+                                scope_stack[pl].next_in_ns = pr;
+                            }
+                            if pr == usize::MAX {
+                                ns_active[entry.ns_id as usize].1 = pl;
+                            } else {
+                                scope_stack[pr].prev_in_ns = pl;
+                            }
+                        }
+                        if let Some(prev_idx) = entry.prev_same_prefix {
+                            let pns = scope_stack[prev_idx].ns_id;
+                            if pns != NS_NONE {
+                                let pl = scope_stack[prev_idx].prev_in_ns;
+                                let pr = scope_stack[prev_idx].next_in_ns;
+                                if pl == usize::MAX {
+                                    ns_active[pns as usize].0 = prev_idx;
+                                } else {
+                                    scope_stack[pl].next_in_ns = prev_idx;
+                                }
+                                if pr == usize::MAX {
+                                    ns_active[pns as usize].1 = prev_idx;
+                                } else {
+                                    scope_stack[pr].prev_in_ns = prev_idx;
+                                }
+                            }
+                        }
+                    }
+                }
+                WalkStep::Enter { node_idx, depth } => {
+                    let n = self.nodes[node_idx];
+                    if n.kind != KIND_ELEMENT {
+                        continue;
+                    }
+                    if !is_whole_doc {
+                        visited_ids.insert(node_idx as u32);
+                    }
+                    let scope_mark = scope_stack.len();
+
+                    // 1. Collect deduplicated valid candidate declarations for
+                    // this element in O(decls) using `cand_slot` (`top_nsmap`
+                    // first when `node_idx == root_idx`).
+                    candidates.clear();
+                    if node_idx == root_idx {
+                        for &(pfx, pfx_id, ns_id) in &resolved_top {
+                            let pfx_ref = if pfx.is_empty() {
+                                CleanupPrefixRef::Empty
+                            } else {
+                                let start = staged_strings.len();
+                                staged_strings.push_str(pfx);
+                                CleanupPrefixRef::Staged {
+                                    start: start as u32,
+                                    len: pfx.len() as u32,
+                                }
+                            };
+                            cand_slot[pfx_id as usize] = candidates.len() as u32;
+                            candidates.push((pfx_ref, pfx_id, ns_id));
+                        }
+                    }
+                    if (n.flags & FLAG_HAS_NS_DECLS) != 0 {
+                        for &d in self.elem_ns_decls(node_idx as u32, n) {
+                            let pfx_ref = compact_decl_prefix_ref(d);
+                            let pfx_str = pfx_ref.as_str(input, owned, &staged_strings);
+                            let uri_str = if d.ns_id == NS_NONE {
+                                ""
+                            } else {
+                                self.namespaces[d.ns_id as usize].as_ref()
+                            };
+                            if !is_valid_cleanup_ns_decl(pfx_str, uri_str) {
+                                decls_changed = true;
+                                continue;
+                            }
+                            let pfx_id = intern_prefix(
+                                pfx_str,
+                                &mut prefix_to_id,
+                                &mut prefix_to_top,
+                                &mut kept_prefix_flags,
+                                &mut cand_slot,
+                                &mut top_prefix_flags,
+                            );
+                            if node_idx == root_idx && top_prefix_flags[pfx_id as usize] {
+                                // `top_nsmap` overrides the same prefix on root;
+                                // the original-vs-staged comparison on exit
+                                // detects whether declarations actually changed.
+                                continue;
+                            }
+                            let slot = cand_slot[pfx_id as usize];
+                            if slot != u32::MAX {
+                                // Duplicate prefix on one element: last wins.
+                                let entry = &mut candidates[slot as usize];
+                                entry.0 = pfx_ref;
+                                entry.2 = d.ns_id;
+                                decls_changed = true;
+                            } else {
+                                cand_slot[pfx_id as usize] = candidates.len() as u32;
+                                candidates.push((pfx_ref, pfx_id, d.ns_id));
+                            }
+                        }
+                    }
+                    for &(_, pfx_id, _) in &candidates {
+                        cand_slot[pfx_id as usize] = u32::MAX;
+                    }
+
+                    // 2. Push non-redundant candidate declarations onto scope.
+                    let elem_ns = n.ns_id;
+                    for &(pfx_ref, pfx_id, ns_id) in &candidates {
+                        let is_kept = kept_prefix_flags[pfx_id as usize];
+                        if pfx_ref.is_empty() && ns_id != NS_NONE && elem_ns == NS_NONE {
+                            // An unnamespaced element cannot carry a non-empty
+                            // default namespace declaration without changing
+                            // its own expanded name or colliding with `xmlns=""`.
+                            // Exit comparison detects if an original decl dropped.
+                            continue;
+                        }
+                        // Check if an identical `(prefix, ns_id)` binding is
+                        // already active in scope. Keep explicit declarations
+                        // for `keep_ns_prefixes` when the ancestor binding was
+                        // only serializer-synthesized (not stored in DOM).
+                        if let Some(active_idx) = prefix_to_top[pfx_id as usize] {
+                            if scope_stack[active_idx].ns_id == ns_id
+                                && !(is_kept && scope_stack[active_idx].is_synthesized)
+                            {
+                                continue;
+                            }
+                        }
+                        if ns_id == NS_NONE {
+                            // `xmlns=""`: only meaningful if a non-empty
+                            // default namespace is currently active in scope.
+                            if let Some(def_idx) = prefix_to_top[0] {
+                                if scope_stack[def_idx].ns_id != NS_NONE {
+                                    let guards = if scope_stack[def_idx].owner_depth > 0 {
+                                        Some(def_idx)
+                                    } else {
+                                        None
+                                    };
+                                    push_scope(
+                                        &mut scope_stack,
+                                        &mut prefix_to_top,
+                                        &mut ns_active,
+                                        CleanupPrefixRef::Empty,
+                                        0,
+                                        NS_NONE,
+                                        depth,
+                                        is_kept,
+                                        guards,
+                                        false,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        if is_kept {
+                            // Prefix is explicitly protected (e.g. QName value):
+                            // keep it even if another prefix binds the same URI.
+                            push_scope(
+                                &mut scope_stack,
+                                &mut prefix_to_top,
+                                &mut ns_active,
+                                pfx_ref,
+                                pfx_id,
+                                ns_id,
+                                depth,
+                                true,
+                                None,
+                                false,
+                            );
+                            continue;
+                        }
+                        if pfx_ref.is_empty() {
+                            if active_elem_binding(ns_id, &ns_active).is_some() {
+                                continue;
+                            }
+                        } else {
+                            if active_attr_binding(ns_id, &ns_active, &scope_stack).is_some() {
+                                continue;
+                            }
+                            if use_attr_hint {
+                                if let Some(elem_idx) = active_elem_binding(ns_id, &ns_active) {
+                                    if scope_stack[elem_idx].owner_depth < depth {
+                                        let has_attr = attr_node_span.get(&node_idx).is_some_and(
+                                            |&(tin, tout)| {
+                                                let list = &attr_ns_tins[ns_id as usize];
+                                                let pos = list.partition_point(|&t| t < tin);
+                                                pos < list.len() && list[pos] < tout
+                                            },
+                                        );
+                                        if !has_attr {
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        push_scope(
+                            &mut scope_stack,
+                            &mut prefix_to_top,
+                            &mut ns_active,
+                            pfx_ref,
+                            pfx_id,
+                            ns_id,
+                            depth,
+                            false,
+                            None,
+                            false,
+                        );
+                    }
+
+                    // 3. Resolve this element's own QName.
+                    let elem_raw = self.elem_raw_name(n, input);
+                    let elem_colon = n.elem_colon_off();
+                    let (cur_elem_pfx, elem_local) = if elem_colon == COLON_NONE {
+                        ("", elem_raw)
+                    } else {
+                        (
+                            &elem_raw[..elem_colon as usize],
+                            &elem_raw[elem_colon as usize + 1..],
+                        )
+                    };
+
+                    if elem_ns == NS_NONE {
+                        // Unnamespaced element: ensure it is not captured by an
+                        // active non-empty default namespace.
+                        if let Some(def_idx) = prefix_to_top[0] {
+                            if scope_stack[def_idx].ns_id == NS_NONE {
+                                scope_stack[def_idx].used = true;
+                            } else {
+                                let guards = if scope_stack[def_idx].owner_depth > 0 {
+                                    Some(def_idx)
+                                } else {
+                                    None
+                                };
+                                push_scope(
+                                    &mut scope_stack,
+                                    &mut prefix_to_top,
+                                    &mut ns_active,
+                                    CleanupPrefixRef::Empty,
+                                    0,
+                                    NS_NONE,
+                                    depth,
+                                    true,
+                                    guards,
+                                    false,
+                                );
+                            }
+                        }
+                    } else if xml_ns_id == Some(elem_ns) {
+                        if cur_elem_pfx != "xml" {
+                            let new_len = 4usize.checked_add(elem_local.len())?;
+                            if new_len > u16::MAX as usize {
+                                return None;
+                            }
+                            let staged_off = staged_strings.len() as u32;
+                            staged_strings.push_str("xml:");
+                            staged_strings.push_str(elem_local);
+                            staged_elem_edits.push(CleanupElemNameEdit {
+                                node_idx,
+                                staged_off,
+                                name_len: new_len as u16,
+                                colon_off: 3,
+                            });
+                        }
+                    } else if xmlns_ns_id != Some(elem_ns) {
+                        let chosen_idx =
+                            if let Some(first_idx) = active_elem_binding(elem_ns, &ns_active) {
+                                // Preserve intentional local aliasing on descendants
+                                // below `root` (e.g. `<Info xmlns="u" xmlns:i="u">`).
+                                let owner_d = scope_stack[first_idx].owner_depth;
+                                if owner_d > 1 {
+                                    prefix_to_id
+                                        .get(cur_elem_pfx)
+                                        .and_then(|&pid| prefix_to_top[pid as usize])
+                                        .filter(|&cidx| {
+                                            scope_stack[cidx].ns_id == elem_ns
+                                                && scope_stack[cidx].owner_depth == owner_d
+                                        })
+                                        .unwrap_or(first_idx)
+                                } else {
+                                    first_idx
+                                }
+                            } else {
+                                // Unbound in active scope (e.g. detached subtree or
+                                // `top_nsmap` collision): synthesize a declaration.
+                                let (pfx_ref, pfx_id) = synthesize_compact_prefix(
+                                    cur_elem_pfx,
+                                    &mut staged_strings,
+                                    &mut gen_counter,
+                                    &mut prefix_to_id,
+                                    &mut prefix_to_top,
+                                    &mut kept_prefix_flags,
+                                    &mut cand_slot,
+                                    &mut top_prefix_flags,
+                                );
+                                push_scope(
+                                    &mut scope_stack,
+                                    &mut prefix_to_top,
+                                    &mut ns_active,
+                                    pfx_ref,
+                                    pfx_id,
+                                    elem_ns,
+                                    depth,
+                                    true,
+                                    None,
+                                    false,
+                                )
+                            };
+                        scope_stack[chosen_idx].used = true;
+                        let target_ref = scope_stack[chosen_idx].prefix;
+                        let (target_len, differs) = {
+                            let target_pfx = target_ref.as_str(input, owned, &staged_strings);
+                            (target_pfx.len(), target_pfx != cur_elem_pfx)
+                        };
+                        if differs {
+                            let (new_len, new_colon) = if target_len == 0 {
+                                (elem_local.len(), COLON_NONE)
+                            } else {
+                                if target_len >= COLON_NONE as usize {
+                                    return None;
+                                }
+                                (
+                                    target_len.checked_add(1)?.checked_add(elem_local.len())?,
+                                    target_len as u16,
+                                )
+                            };
+                            if new_len > u16::MAX as usize {
+                                return None;
+                            }
+                            let staged_off = staged_strings.len() as u32;
+                            if target_len > 0 {
+                                staged_strings.reserve(target_len + 1 + elem_local.len());
+                                match target_ref {
+                                    CleanupPrefixRef::Empty => {}
+                                    CleanupPrefixRef::Input { start, len } => {
+                                        let s = start as usize;
+                                        staged_strings.push_str(&input[s..s + len as usize]);
+                                    }
+                                    CleanupPrefixRef::Owned { start, len } => {
+                                        let s = start as usize;
+                                        staged_strings.push_str(&owned[s..s + len as usize]);
+                                    }
+                                    CleanupPrefixRef::Staged { start, len } => {
+                                        let s = start as usize;
+                                        let len = len as usize;
+                                        if len <= 64 {
+                                            let mut tmp = [0u8; 64];
+                                            tmp[..len].copy_from_slice(
+                                                &staged_strings.as_bytes()[s..s + len],
+                                            );
+                                            let p = std::str::from_utf8(&tmp[..len])
+                                                .expect("staged prefix is valid UTF-8");
+                                            staged_strings.push_str(p);
+                                        } else {
+                                            let p = staged_strings[s..s + len].to_string();
+                                            staged_strings.push_str(&p);
+                                        }
+                                    }
+                                }
+                                staged_strings.push(':');
+                            }
+                            staged_strings.push_str(elem_local);
+                            staged_elem_edits.push(CleanupElemNameEdit {
+                                node_idx,
+                                staged_off,
+                                name_len: new_len as u16,
+                                colon_off: new_colon,
+                            });
+                        }
+                    }
+
+                    // 4. Resolve attributes on this element.
+                    let attr_start = n.elem_attr_start();
+                    let attr_len = n.elem_attr_len();
+                    for attr_idx in attr_start..attr_start + attr_len {
+                        let a = self.attrs[attr_idx];
+                        let a_ns = a.ns_id();
+                        if a_ns == NS_NONE || xmlns_ns_id == Some(a_ns) {
+                            continue;
+                        }
+                        let a_raw = a.raw_name_in(input, owned, edit_str);
+                        let a_colon = a.colon_off();
+                        let (cur_a_pfx, a_local) = if a_colon == ATTR_COLON_NONE {
+                            ("", a_raw)
+                        } else {
+                            (&a_raw[..a_colon as usize], &a_raw[a_colon as usize + 1..])
+                        };
+
+                        if xml_ns_id == Some(a_ns) {
+                            if cur_a_pfx != "xml" {
+                                let new_len = 4usize.checked_add(a_local.len())?;
+                                if new_len > ATTR_NAME_LEN_MAX {
+                                    return None;
+                                }
+                                let staged_off = staged_strings.len() as u32;
+                                staged_strings.push_str("xml:");
+                                staged_strings.push_str(a_local);
+                                staged_attr_edits.push(CleanupAttrNameEdit {
+                                    attr_idx,
+                                    staged_off,
+                                    name_len: new_len,
+                                    colon_off: 3,
+                                    ns_id: a_ns,
+                                });
+                            }
+                            continue;
+                        }
+
+                        let chosen_idx = if let Some(first_idx) =
+                            active_attr_binding(a_ns, &ns_active, &scope_stack)
+                        {
+                            first_idx
+                        } else {
+                            let (pfx_ref, pfx_id) = synthesize_compact_prefix(
+                                cur_a_pfx,
+                                &mut staged_strings,
+                                &mut gen_counter,
+                                &mut prefix_to_id,
+                                &mut prefix_to_top,
+                                &mut kept_prefix_flags,
+                                &mut cand_slot,
+                                &mut top_prefix_flags,
+                            );
+                            push_scope(
+                                &mut scope_stack,
+                                &mut prefix_to_top,
+                                &mut ns_active,
+                                pfx_ref,
+                                pfx_id,
+                                a_ns,
+                                depth,
+                                true,
+                                None,
+                                false,
+                            )
+                        };
+                        scope_stack[chosen_idx].used = true;
+                        let target_ref = scope_stack[chosen_idx].prefix;
+                        let (target_len, differs) = {
+                            let target_pfx = target_ref.as_str(input, owned, &staged_strings);
+                            (target_pfx.len(), target_pfx != cur_a_pfx)
+                        };
+                        if differs {
+                            if target_len >= ATTR_COLON_NONE as usize {
+                                return None;
+                            }
+                            let new_len = target_len.checked_add(1)?.checked_add(a_local.len())?;
+                            if new_len > ATTR_NAME_LEN_MAX {
+                                return None;
+                            }
+                            let staged_off = staged_strings.len() as u32;
+                            staged_strings.reserve(target_len + 1 + a_local.len());
+                            match target_ref {
+                                CleanupPrefixRef::Empty => {}
+                                CleanupPrefixRef::Input { start, len } => {
+                                    let s = start as usize;
+                                    staged_strings.push_str(&input[s..s + len as usize]);
+                                }
+                                CleanupPrefixRef::Owned { start, len } => {
+                                    let s = start as usize;
+                                    staged_strings.push_str(&owned[s..s + len as usize]);
+                                }
+                                CleanupPrefixRef::Staged { start, len } => {
+                                    let s = start as usize;
+                                    let len = len as usize;
+                                    if len <= 64 {
+                                        let mut tmp = [0u8; 64];
+                                        tmp[..len].copy_from_slice(
+                                            &staged_strings.as_bytes()[s..s + len],
+                                        );
+                                        let p = std::str::from_utf8(&tmp[..len])
+                                            .expect("staged prefix is valid UTF-8");
+                                        staged_strings.push_str(p);
+                                    } else {
+                                        let p = staged_strings[s..s + len].to_string();
+                                        staged_strings.push_str(&p);
+                                    }
+                                }
+                            }
+                            staged_strings.push(':');
+                            staged_strings.push_str(a_local);
+                            staged_attr_edits.push(CleanupAttrNameEdit {
+                                attr_idx,
+                                staged_off,
+                                name_len: new_len,
+                                colon_off: target_len as u8,
+                                ns_id: a_ns,
+                            });
+                        }
+                    }
+
+                    // Push Exit before children (reversed) so children execute
+                    // in document order before post-order scope unwinding.
+                    stack.push(WalkStep::Exit {
+                        node_idx,
+                        scope_mark,
+                    });
+                    if (n.flags & FLAG_HAS_CONTENT_CHILD) != 0 {
+                        children_buf.clear();
+                        let mut c = n.first_child;
+                        while c != IDX_NONE {
+                            let ci = c as usize;
+                            if self.nodes[ci].kind == KIND_ELEMENT {
+                                children_buf.push(ci);
+                            }
+                            c = self.nodes[ci].next_sibling;
+                        }
+                        for &ci in children_buf.iter().rev() {
+                            stack.push(WalkStep::Enter {
+                                node_idx: ci,
+                                depth: depth + 1,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let any_change =
+            decls_changed || !staged_elem_edits.is_empty() || !staged_attr_edits.is_empty();
+        if !any_change {
+            return Some(CompactCleanupPlan {
+                any_changed: false,
+                pruned_shadow,
+                parent_idx,
+                is_whole_doc,
+                extra_namespaces: Vec::new(),
+                staged_strings: String::new(),
+                staged_elem_edits: Vec::new(),
+                staged_attr_edits: Vec::new(),
+                staged_decls: Vec::new(),
+                visited_decl_ranges: Vec::new(),
+                visited_ids: crate::fasthash::FastHashSet::default(),
+            });
+        }
+
+        // Verify `owned_strings` capacity before returning the commit plan.
+        if self.owned_strings.len().checked_add(staged_strings.len())? >= OWNED_STR_LIMIT {
+            return None;
+        }
+
+        Some(CompactCleanupPlan {
+            any_changed: true,
+            pruned_shadow,
+            parent_idx,
+            is_whole_doc,
+            extra_namespaces,
+            staged_strings,
+            staged_elem_edits,
+            staged_attr_edits,
+            staged_decls,
+            visited_decl_ranges,
+            visited_ids,
+        })
+    }
+
+    fn commit_cleanup_plan(&mut self, root_idx: usize, input: &str, plan: CompactCleanupPlan) {
+        let str_base = self.owned_strings.len();
+        if !plan.extra_namespaces.is_empty() {
+            let owned_extra: Vec<Cow<'a, str>> =
+                plan.extra_namespaces.into_iter().map(Cow::Owned).collect();
+            self.namespaces.extend(owned_extra);
+            self.ns_cache_token = 0;
+        }
+        self.owned_strings.push_str(&plan.staged_strings);
+        let str_base_u32 = str_base as u32;
+
+        for edit in plan.staged_elem_edits {
+            let node = &mut self.nodes[edit.node_idx];
+            node.byte_pos = str_base_u32 + edit.staged_off;
+            node.byte_end_pos = 0;
+            node.flags |= FLAG_NAME_OWNED;
+            node.aux2 = CompactNode::pack_elem_name(edit.name_len, edit.colon_off);
+        }
+
+        for edit in plan.staged_attr_edits {
+            let attr = &mut self.attrs[edit.attr_idx];
+            if (attr.name_start & (ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT))
+                == (ATTR_NAME_OWNED_BIT | ATTR_NAME_EDIT_BIT)
+            {
+                self.edit_dead_bytes = self.edit_dead_bytes.saturating_add(attr.name_len() as u32);
+            }
+            attr.name_start = (str_base_u32 + edit.staged_off) | ATTR_NAME_OWNED_BIT;
+            attr.meta = (edit.name_len as u32)
+                | ((edit.colon_off as u32) << 12)
+                | ((edit.ns_id as u32) << 20);
+        }
+
+        // Rebuild `ns_decls` and `ns_decl_ranges` (sorted by `node_id`).
+        let mut final_ns_decls: Vec<CompactNsDecl> = Vec::with_capacity(plan.staged_decls.len());
+        let mut final_ns_ranges: Vec<NsDeclRange> =
+            Vec::with_capacity(plan.visited_decl_ranges.len());
+
+        if !plan.is_whole_doc {
+            for &r in &self.ns_decl_ranges {
+                if !plan.visited_ids.contains(&r.node_id) {
+                    let start = final_ns_decls.len() as u32;
+                    final_ns_decls.extend_from_slice(
+                        &self.ns_decls[r.start as usize..r.start as usize + r.len as usize],
+                    );
+                    final_ns_ranges.push(NsDeclRange {
+                        node_id: r.node_id,
+                        start,
+                        len: r.len,
+                    });
+                }
+            }
+            for &nid in &plan.visited_ids {
+                self.nodes[nid as usize].flags &= !FLAG_HAS_NS_DECLS;
+            }
+        } else {
+            for node in &mut self.nodes[..self.tree_node_len as usize] {
+                if node.kind == KIND_ELEMENT {
+                    node.flags &= !FLAG_HAS_NS_DECLS;
+                }
+            }
+        }
+
+        for (nid, sstart, slen) in plan.visited_decl_ranges {
+            let start = final_ns_decls.len() as u32;
+            for d in &plan.staged_decls[sstart as usize..sstart as usize + slen as usize] {
+                if d.dropped {
+                    continue;
+                }
+                let (pstart, plen) = match d.prefix {
+                    CleanupPrefixRef::Empty => (0u32, 0u32),
+                    CleanupPrefixRef::Input { start, len } => (start, len),
+                    CleanupPrefixRef::Owned { start, len } => (start | NS_PREFIX_OWNED_BIT, len),
+                    CleanupPrefixRef::Staged { start, len } => {
+                        ((str_base_u32 + start) | NS_PREFIX_OWNED_BIT, len)
+                    }
+                };
+                final_ns_decls.push(CompactNsDecl {
+                    prefix_start: pstart,
+                    prefix_len: plen,
+                    ns_id: d.ns_id,
+                    _pad: 0,
+                });
+            }
+            let len = final_ns_decls.len() as u32 - start;
+            if len > 0 {
+                self.nodes[nid as usize].flags |= FLAG_HAS_NS_DECLS;
+                final_ns_ranges.push(NsDeclRange {
+                    node_id: nid,
+                    start,
+                    len,
+                });
+            }
+        }
+
+        if !final_ns_ranges
+            .windows(2)
+            .all(|w| w[0].node_id < w[1].node_id)
+        {
+            final_ns_ranges.sort_unstable_by_key(|r| r.node_id);
+        }
+
+        self.ns_decls = final_ns_decls;
+        self.ns_decl_ranges = final_ns_ranges;
+        self.has_source_ranges = false;
+        self.view_cache = OnceLock::new();
+        if self.compact_serializable {
+            self.compact_serializable =
+                !self.subtree_needs_ns_repair(root_idx, plan.parent_idx, input);
+        }
     }
 
     #[cold]
