@@ -2865,11 +2865,31 @@ impl<'a> CompactTree<'a> {
         top_nsmap: &[(&str, &str)],
         keep_ns_prefixes: &[&str],
     ) -> Option<bool> {
+        let mut any_changed = false;
+        let mut cur_top = top_nsmap;
+        loop {
+            let (changed, pruned_shadow) =
+                self.cleanup_namespaces_pass(root_idx, input, cur_top, keep_ns_prefixes)?;
+            any_changed |= changed;
+            if !pruned_shadow {
+                return Some(any_changed);
+            }
+            cur_top = &[];
+        }
+    }
+
+    fn cleanup_namespaces_pass(
+        &mut self,
+        root_idx: usize,
+        input: &str,
+        top_nsmap: &[(&str, &str)],
+        keep_ns_prefixes: &[&str],
+    ) -> Option<(bool, bool)> {
         if root_idx >= self.tree_node_len as usize || self.nodes[root_idx].kind != KIND_ELEMENT {
-            return Some(false);
+            return Some((false, false));
         }
         if !self.namespace_aware {
-            return Some(false);
+            return Some((false, false));
         }
 
         #[derive(Clone, Copy)]
@@ -3084,6 +3104,7 @@ impl<'a> CompactTree<'a> {
         let mut visited_decl_ranges: Vec<(u32, u32, u32)> = Vec::new();
         let mut guarded_undecls: Vec<(usize, usize)> = Vec::new();
         let mut decls_changed = false;
+        let mut pruned_shadow = false;
 
         let mut scope_stack: Vec<ScopeEntry> = Vec::with_capacity(16);
 
@@ -3259,6 +3280,66 @@ impl<'a> CompactTree<'a> {
                     let decl_start = staged_decls.len() as u32;
                     for idx in scope_mark..scope_stack.len() {
                         let entry = &scope_stack[idx];
+                        if !entry.used
+                            && entry
+                                .prev_same_prefix
+                                .is_some_and(|p| scope_stack[p].ns_id != NS_NONE)
+                        {
+                            // Pruning an unused declaration that shadowed an
+                            // active outer binding can expose that binding for
+                            // descendant consolidation on a follow-up pass.
+                            pruned_shadow = true;
+                        }
+                        if entry.prefix.is_empty() {
+                            let entry_used = entry.used;
+                            let is_empty_binding = entry.ns_id == NS_NONE;
+                            let prev_default = entry.prev_same_prefix;
+                            // Resolve every descendant `xmlns=""` guarded by
+                            // this scope slot before `idx` can be reused by a
+                            // later sibling:
+                            // - Non-empty default that survived: keep permanently.
+                            // - Empty `xmlns=""` that survived: descendant
+                            //   `xmlns=""` is now redundant -> drop it.
+                            // - Any pruned default slot (empty or non-empty):
+                            //   propagate guard to `prev_default` (drop if none
+                            //   or immutable empty; keep permanently if immutable
+                            //   non-empty; re-parent if removable in this pass).
+                            let mut wi = 0usize;
+                            for ri in 0..guarded_undecls.len() {
+                                let (g_idx, s_pos) = guarded_undecls[ri];
+                                if g_idx != idx {
+                                    guarded_undecls[wi] = (g_idx, s_pos);
+                                    wi += 1;
+                                } else if entry_used {
+                                    if is_empty_binding {
+                                        staged_decls[s_pos].dropped = true;
+                                        decls_changed = true;
+                                    }
+                                    // Else: non-empty default survived; keep
+                                    // dependent `xmlns=""` permanently.
+                                } else {
+                                    match prev_default {
+                                        Some(outer_idx)
+                                            if scope_stack[outer_idx].owner_depth > 0 =>
+                                        {
+                                            guarded_undecls[wi] = (outer_idx, s_pos);
+                                            wi += 1;
+                                        }
+                                        Some(outer_idx)
+                                            if scope_stack[outer_idx].ns_id != NS_NONE =>
+                                        {
+                                            // Outer default is an immutable non-empty
+                                            // ancestor above root: keep permanently.
+                                        }
+                                        _ => {
+                                            staged_decls[s_pos].dropped = true;
+                                            decls_changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            guarded_undecls.truncate(wi);
+                        }
                         if entry.used {
                             let staged_pos = staged_decls.len();
                             staged_decls.push(StagedDecl {
@@ -3269,46 +3350,6 @@ impl<'a> CompactTree<'a> {
                             if let Some(guarded_idx) = entry.guards_default {
                                 guarded_undecls.push((guarded_idx, staged_pos));
                             }
-                        }
-                        if entry.prefix.is_empty() && entry.ns_id != NS_NONE {
-                            let default_used = entry.used;
-                            let outer_nonempty_default = entry
-                                .prev_same_prefix
-                                .filter(|&p| scope_stack[p].ns_id != NS_NONE);
-                            // Resolve every `xmlns=""` guarded by this scope slot
-                            // before `idx` can be reused by a later sibling:
-                            // - If this default binding survived, keep them.
-                            // - If pruned and an outer non-empty default binding
-                            //   remains in scope, re-parent the guard to it (or
-                            //   keep permanently if the outer binding is above root).
-                            // - If pruned and no non-empty default remains, drop
-                            //   the now-redundant `xmlns=""`.
-                            let mut wi = 0usize;
-                            for ri in 0..guarded_undecls.len() {
-                                let (g_idx, s_pos) = guarded_undecls[ri];
-                                if g_idx != idx {
-                                    guarded_undecls[wi] = (g_idx, s_pos);
-                                    wi += 1;
-                                } else if !default_used {
-                                    match outer_nonempty_default {
-                                        Some(outer_idx)
-                                            if scope_stack[outer_idx].owner_depth > 0 =>
-                                        {
-                                            guarded_undecls[wi] = (outer_idx, s_pos);
-                                            wi += 1;
-                                        }
-                                        Some(_) => {
-                                            // Outer default is on an immutable ancestor above root;
-                                            // keep `xmlns=""` permanently.
-                                        }
-                                        None => {
-                                            staged_decls[s_pos].dropped = true;
-                                            decls_changed = true;
-                                        }
-                                    }
-                                }
-                            }
-                            guarded_undecls.truncate(wi);
                         }
                     }
                     let decl_len = staged_decls.len() as u32 - decl_start;
@@ -3422,8 +3463,16 @@ impl<'a> CompactTree<'a> {
                     }
 
                     // 2. Push non-redundant candidate declarations onto scope.
+                    let elem_ns = n.ns_id;
                     for &(pfx_ref, pfx_id, ns_id) in &candidates {
                         let is_kept = kept_prefix_flags[pfx_id as usize];
+                        if pfx_ref.is_empty() && ns_id != NS_NONE && elem_ns == NS_NONE {
+                            // An unnamespaced element cannot carry a non-empty
+                            // default namespace declaration without changing
+                            // its own expanded name or colliding with `xmlns=""`.
+                            decls_changed = true;
+                            continue;
+                        }
                         // Check if an identical `(prefix, ns_id)` binding is
                         // already active in scope.
                         if let Some(active_idx) = prefix_to_top[pfx_id as usize] {
@@ -3502,7 +3551,6 @@ impl<'a> CompactTree<'a> {
                     }
 
                     // 3. Resolve this element's own QName.
-                    let elem_ns = n.ns_id;
                     let elem_raw = self.elem_raw_name(n, input);
                     let elem_colon = n.elem_colon_off();
                     let (cur_elem_pfx, elem_local) = if elem_colon == COLON_NONE {
@@ -3807,7 +3855,7 @@ impl<'a> CompactTree<'a> {
         let any_change =
             decls_changed || !staged_elem_edits.is_empty() || !staged_attr_edits.is_empty();
         if !any_change {
-            return Some(false);
+            return Some((false, pruned_shadow));
         }
 
         // Verify `owned_strings` capacity before committing anything.
@@ -3924,7 +3972,7 @@ impl<'a> CompactTree<'a> {
         if self.compact_serializable {
             self.compact_serializable = !self.subtree_needs_ns_repair(root_idx, parent_idx, input);
         }
-        Some(true)
+        Some((true, pruned_shadow))
     }
 
     #[cold]
