@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.4] - 2026-12-17
+
+### Added
+
+- Add `Document::cleanup_namespaces` to prune unused and redundant namespace
+  declarations in a subtree while consolidating descendant prefixes to in-scope
+  ancestor bindings and optional `top_nsmap` declarations. Supports
+  `keep_ns_prefixes` to preserve prefixes referenced only from QName attribute
+  values (such as `xsi:type="xsd:string"`), operates in place on compact
+  storage without promoting to mutable storage or breaking `compact_serializable`,
+  and falls back cleanly to mutable storage if a compact arena limit is reached.
+- Add `Document::remove_namespace_declaration` to remove a namespace
+  declaration directly from an element node.
+
+### Changed
+
+- Skip redeclaring inherited namespace bindings on the imported root in
+  `Document::import_subtree_with_ns` and `Document::import_subtree_prepend`
+  when the destination parent already has the exact same `(prefix, uri)`
+  binding in scope.
+
 ## [0.12.3] - 2026-12-15
 
 ### Added
